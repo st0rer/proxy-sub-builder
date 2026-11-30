@@ -52,9 +52,7 @@ SOURCES = {
     "argh94_hy2":   "Argh94/V2RayAutoConfig/main/configs/Hysteria2.txt",             # только hy2
     "kwinshadow_v": "Kwinshadow/TelegramV2rayCollector/main/sublinks/vless.txt",
     "kwinshadow_m": "Kwinshadow/TelegramV2rayCollector/main/sublinks/mix.txt",
-    "nirevil":      "NiREvil/vless/main/edge/assets/p-all.txt",                       # 77k строк, много мусора
     "aliasghar":    "ALIILAPRO/v2rayNG-Config/main/server.txt",
-    "mahdibland":   "mahdibland/V2RayAggregator/master/Eternity.txt",
     # SS-специфичные пулы: на них сейчас самый высокий выход живых нод
     # (проверка трафиком: ss 14/17 против trojan 0/78 и vmess 0/525)
     "mhd_ss_merge": "mahdibland/ShadowsocksAggregator/master/sub/sub_merge.txt",
@@ -73,7 +71,6 @@ SOURCES = {
     "kort_runsni":  "kort0881/vpn-vless-configs-russia/main/data/githubmirror/ru-sni/vless.txt",
     "lagzian_mix":  "lagzian/SS-Collector/main/configs/psg/mix.txt",
     "lagzian_vless":"lagzian/SS-Collector/main/configs/mixed/vless.txt",
-    "freenode_all": "ripaojiedian/freenode/main/http",
     # Au1rxx: единственный источник, который ПРОВЕРЯЕТ ноды реальным HTTP перед публикацией
     "au1rxx_v1":    "Au1rxx/free-vpn-subscriptions/main/output/all-verified/v2ray-base64-0001.txt",
     "au1rxx_v2":    "Au1rxx/free-vpn-subscriptions/main/output/all-verified/v2ray-base64-0002.txt",
@@ -112,14 +109,12 @@ SOURCES = {
     "barry_vless":      "barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt",
     "barry_trojan":     "barry-far/V2ray-Config/main/Splitted-By-Protocol/trojan.txt",
     "mineral_nodes":    "https://raw.githubusercontent.com/LalatinaHub/Mineral/master/result/nodes",
-    "mahdibland_merge": "mahdibland/V2RayAggregator/master/sub/sub_merge.txt",
     # Новые проверенные источники 2026-11 (33k+ нод, 8.7k Reality, 4.7k SS, 790 Hy2)
     # nikita29a: автообновление каждые 10 мин; ByeWhiteLists: чистый Reality под РФ/ТСПУ
     "nikita_1":         "nikita29a/FreeProxyList/main/mirror/1.txt",
     "nikita_3":         "nikita29a/FreeProxyList/main/mirror/3.txt",
     "byewhitelists":    "ByeWhiteLists/ByeWhiteLists2/main/ByeWhiteLists2.txt",
     "yitong":           "yitong2333/proxy-minging/main/v2ray.txt",
-    "delta_all":        "Delta-Kronecker/V2ray-Config/main/config/all_configs.txt",
     "nomorewalls":      "peasoft/NoMoreWalls/master/list.txt",
     "flat447_white":    "FLAT447/v2ray-lists/main/WHITE_FULL.txt",
     "acymz":            "acymz/AutoVPN/main/data/V2.txt",
@@ -149,8 +144,7 @@ def daily_sources():
     for delta in (0, 1):
         d = now - datetime.timedelta(days=delta)
         tag = d.strftime("%Y%m%d")
-        for host in ("node.clashnode.cc", "node.freeclashnode.com", "node.nodev2ray.com"):
-            out[f"daily_{tag}_{host.split('.')[1]}"] = f"https://{host}/uploads/{d:%Y}/{d:%m}/{tag}.txt"
+        out[f"daily_{tag}_clashnode"] = f"https://node.clashnode.cc/uploads/{d:%Y}/{d:%m}/{tag}.txt"
     return out
 
 
@@ -162,9 +156,11 @@ def dynamic_community_sources():
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=10) as r:
             links = json.loads(r.read().decode("utf-8", "ignore"))
+            known_urls = {v if str(v).startswith("http") else RAW_BASE + v for v in SOURCES.values()}
             for i, l in enumerate(links[:30]):
-                if isinstance(l, str) and l.startswith("http"):
+                if isinstance(l, str) and l.startswith("http") and l not in known_urls:
                     out[f"dyn_tahmaseb_{i:02d}"] = l
+                    known_urls.add(l)
     except Exception:
         pass
     return out
@@ -400,26 +396,33 @@ def collect():
     links = set()
     all_src = list(SOURCES.items()) + list(daily_sources().items()) + list(dynamic_community_sources().items())
 
+    import hashlib
     def fetch_source(item):
         name, path = item
         url = path if str(path).startswith("http") else RAW_BASE + path
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=40) as r:
+            with urllib.request.urlopen(req, timeout=25) as r:
                 raw = r.read()
-            open(os.path.join(RAW, name + ".txt"), "wb").write(raw)
-            found = extract_raw_links(raw)
-            return name, found, len(raw), None
+            return name, raw, None
         except Exception as e:
-            return name, set(), 0, str(e)
+            return name, b"", str(e)
 
+    seen_hashes = set()
     with cf.ThreadPoolExecutor(max_workers=16) as ex:
-        for name, found, raw_len, err in ex.map(fetch_source, all_src):
+        for name, raw, err in ex.map(fetch_source, all_src):
             if err:
                 print(f"{name:14} ERR {err[:60]}")
-            else:
-                links |= found
-                print(f"{name:14} {raw_len:>9}B links={len(found)}")
+                continue
+            h = hashlib.sha256(raw).hexdigest()
+            if h in seen_hashes:
+                print(f"{name:14} {len(raw):>9}B (duplicate mirror skipped)")
+                continue
+            seen_hashes.add(h)
+            open(os.path.join(RAW, name + ".txt"), "wb").write(raw)
+            found = extract_raw_links(raw)
+            links |= found
+            print(f"{name:14} {len(raw):>9}B links={len(found)}")
 
     # ссылки со сайтов-каталогов (bin/scrape_web.py через Scrapling): их нет
     # в GitHub-списках, а часть сайтов отдаёт ключи только в HTML
@@ -431,16 +434,11 @@ def collect():
     # хвосты после '#' — это чужие ссылки/эмодзи, они ломают YAML: отрезаем
     links = {re.split(r"#", l)[0] for l in links}
     links = {ffv.normalize_link(html.unescape(l)) for l in links}   # чиним перепутанные схемы
-    # vmess идёт base64-блоком без "@", ss бывает в legacy-форме — фильтр по схеме,
-    # а не по наличию "@", иначе теряется половина источников
-    # Фильтр по схеме + проверка, что ссылка вообще разбирается в proxy.
-    # Раньше требовался "@", из-за чего молча выпадали ssr (base64), hysteria v1,
-    # tuic/anytls с нестандартной authority-формой.
     ALLOWED = ("vless", "vmess", "hy2", "hysteria2", "hysteria",
                "trojan", "ss", "ssr", "tuic", "anytls", "juicity")
-    links = {l for l in links if l.split("://")[0] in ALLOWED and ffv.link_to_proxy(l, "x")}
+    links = [l for l in sorted(links) if l.split("://")[0] in ALLOWED]
     before = len(links)
-    links = dedupe_connections(sorted(links))
+    links = dedupe_connections(links, drop_unparseable=True)
     print(f"дедуп по конечной точке: {before} -> {len(links)}")
     json.dump(sorted(links), open(LINKS_F, "w"))
     print("unique:", len(links), dict(collections.Counter(l.split('://')[0] for l in links)))
@@ -487,7 +485,7 @@ def _host_of(link):
 
 
 
-def dedupe_connections(links):
+def dedupe_connections(links, drop_unparseable=False):
     """Дедуп по идентичности подключения, а не по адресу.
 
     За CDN (Cloudflare, Fastly) на одном IP:443 живут десятки разных сервисов,
@@ -528,7 +526,10 @@ def dedupe_connections(links):
         if not hp:
             continue
         ip = hostmap.get(hp[0], hp[0])
-        p = ffv.link_to_proxy(l, "x") or {}
+        p = ffv.link_to_proxy(l, "x")
+        if drop_unparseable and not p:
+            continue
+        p = p or {}
         ws = p.get("ws-opts") or {}
         grpc = p.get("grpc-opts") or {}
         cid = (fam(l), ip, hp[1],
@@ -823,8 +824,11 @@ def latency(n_vless=1400):
         rnd.shuffle(tested)
         return untested + tested
 
-    reality = sort_untested_first(reality)
-    plain = sort_untested_first(plain)
+    # Важно: применяем ротацию (непроверенные первыми + shuffle) именно к vless/hy2/rare,
+    # иначе стратификация ниже срабатывает по алфавиту и крутит одни и те же первые 280 нод!
+    hy2 = sort_untested_first(hy2)
+    rare = sort_untested_first(rare)
+    vless = sort_untested_first(vless)
     # Стратификация по транспорту: приоритет reality-over-raw-TCP устарел (с февраля 2026
     # ТСПУ морозит именно его после ~16 КБ), поэтому берём квоты по каждому транспорту.
     def has(l, *needles):
@@ -832,15 +836,18 @@ def latency(n_vless=1400):
     bx = [l for l in vless if has(l, "type=xhttp")]
     bg = [l for l in vless if has(l, "type=grpc")]
     bw = [l for l in vless if has(l, "type=ws", "type=httpupgrade")]
-    br = [l for l in vless if "security=reality" in l and has(l, "type=tcp", "type=raw") or
+    br = [l for l in vless if ("security=reality" in l and has(l, "type=tcp", "type=raw")) or
           ("security=reality" in l and "type=" not in l)]
     bo = [l for l in vless if l not in bx and l not in bg and l not in bw and l not in br]
     per = max(150, n_vless // 5)
     # протоколы, которые понимает YPtun (Xray + sing-box), кроме vless/hy2
-    tjs = [l for l in links if l.startswith(("trojan://", "vmess://", "ss://"))]
-    tjs = sort_untested_first(tjs)
+    # ss и trojan дают заметно больший выход живых, чем vmess — не забиваем бюджет мёртвым vmess
+    t_ss = sort_untested_first([l for l in links if l.startswith("ss://")])
+    t_tr = sort_untested_first([l for l in links if l.startswith("trojan://")])
+    t_vm = sort_untested_first([l for l in links if l.startswith("vmess://")])
     per2 = max(80, n_vless // 8)
-    cand = hy2 + rare + bx[:per] + bg[:per] + bw[:per] + br[:per] + bo[:per] + tjs[:per2 * 3]
+    tjs = t_ss[:per2] + t_tr[:per2] + t_vm[:max(40, per2 // 2)]
+    cand = hy2 + rare + bx[:per] + bg[:per] + bw[:per] + br[:per] + bo[:per] + tjs
     if only:
         # режим одного протокола — квоты не нужны, гоним весь пул
         cand = links
@@ -1014,14 +1021,55 @@ def _exit_ip(port):
     return None
 
 
-def _geo(ip):
-    out = _curl(["-s", "--max-time", "6", f"https://ipinfo.io/{ip}/json"], 9)
+GEO_CACHE_F = os.path.join(CACHE, "ip_geo.json")
+GEO_TTL = 7 * 86400
+
+
+def _load_geo_cache():
     try:
-        j = json.loads(out)
-        return {"cc": j.get("country") or "??", "city": j.get("city") or "",
-                "isp": j.get("org") or ""}
+        data = json.load(open(GEO_CACHE_F, encoding="utf-8"))
+        if isinstance(data, dict):
+            now = time.time()
+            return {k: v for k, v in data.items() if isinstance(v, dict) and now - v.get("ts", 0) < GEO_TTL}
     except Exception:
-        return {"cc": "??", "city": "", "isp": ""}
+        pass
+    return {}
+
+
+def _save_geo_cache(cache):
+    try:
+        os.makedirs(CACHE, exist_ok=True)
+        tmp = GEO_CACHE_F + ".tmp"
+        json.dump(cache, open(tmp, "w", encoding="utf-8"))
+        os.replace(tmp, GEO_CACHE_F)
+    except Exception:
+        pass
+
+
+def _geo(ip, cache=None):
+    if cache is not None and ip in cache:
+        e = cache[ip]
+        if e.get("cc") and e["cc"] != "??":
+            return {"cc": e["cc"], "city": e.get("city", ""), "isp": e.get("isp", "")}
+    for url, parse in (
+        (f"https://ipinfo.io/{ip}/json", lambda j: {"cc": j.get("country") or "??", "city": j.get("city") or "", "isp": j.get("org") or ""}),
+        (f"https://api.ip.sb/geoip/{ip}", lambda j: {"cc": j.get("country_code") or "??", "city": j.get("city") or "", "isp": j.get("organization") or ""}),
+        (f"http://ip-api.com/json/{ip}?fields=status,countryCode,city,isp", lambda j: {"cc": j.get("countryCode") or "??", "city": j.get("city") or "", "isp": j.get("isp") or ""} if j.get("status") == "success" else None),
+    ):
+        out = _curl(["-s", "--max-time", "5", url], 7)
+        if not out:
+            continue
+        try:
+            j = json.loads(out)
+            res = parse(j)
+            if res and res.get("cc") and res["cc"] != "??":
+                res["cc"] = str(res["cc"]).strip().upper()
+                if cache is not None:
+                    cache[ip] = {**res, "ts": int(time.time())}
+                return res
+        except Exception:
+            continue
+    return {"cc": "??", "city": "", "isp": ""}
 
 
 def _speed(port):
@@ -1037,6 +1085,9 @@ def verify_batch(top, base_port=20000, api_port=9097):
     """top: [(link, delay)] -> список проверенных. Один mihomo на пачку."""
     import concurrent.futures as cf
     results = []
+    geo_cache = _load_geo_cache()
+    skip_ccs = {c.strip().upper() for c in os.environ.get("SKIP_EXIT_CC", "RU").split(",") if c.strip()}
+    max_per_exit = int(os.environ.get("MAX_PER_EXIT_IP", "2"))
     kill_stale_mihomo()
     for start in range(0, len(top), VERIFY_BATCH):
         chunk = top[start:start + VERIFY_BATCH]
@@ -1073,18 +1124,44 @@ def verify_batch(top, base_port=20000, api_port=9097):
             live = [(n, v) for n, v in ports.items() if len(v) == 3]
             print(f"  фаза IP: {len(live)}/{len(proxies)} живы", flush=True)
 
+            # фаза 1.5: гео по кэшу/параллельно ДО замера скорости -> сразу отсеиваем RU и дубли по выходному IP
+            unique_ips = {v[2] for _, v in live}
+            missing_ips = [ip for ip in unique_ips if ip not in geo_cache]
+            if missing_ips:
+                with cf.ThreadPoolExecutor(max_workers=12) as ex:
+                    for ip, g in zip(missing_ips, ex.map(lambda x: _geo(x), missing_ips)):
+                        if g.get("cc") and g["cc"] != "??":
+                            geo_cache[ip] = {**g, "ts": int(time.time())}
+
+            filtered_live, skipped_ru, skipped_dup = [], 0, 0
+            exit_ip_cnt = {}
+            for n, v in live:
+                link, delay, ip = v
+                g = _geo(ip, geo_cache)
+                cc = g["cc"]
+                if cc in skip_ccs:
+                    skipped_ru += 1
+                    continue
+                if max_per_exit > 0 and exit_ip_cnt.get(ip, 0) >= max_per_exit:
+                    skipped_dup += 1
+                    continue
+                exit_ip_cnt[ip] = exit_ip_cnt.get(ip, 0) + 1
+                filtered_live.append((n, link, delay, ip, g))
+            if skipped_ru or skipped_dup:
+                print(f"  фильтр до замера скорости: -RU/skip={skipped_ru}, -дубли_IP={skipped_dup}, в замер={len(filtered_live)}", flush=True)
+
             # фаза 2: скорость, узко — иначе потоки делят 500 Мбит и замер врёт
             def worker(idx_name):
                 idx, name = idx_name
                 return name, _speed(base_port + idx)
 
             idx_map = {p["name"]: i for i, p in enumerate(proxies)}
+            meta_map = {n: (link, delay, ip, g) for n, link, delay, ip, g in filtered_live}
             with cf.ThreadPoolExecutor(max_workers=VERIFY_SPEED_PAR) as ex:
-                futs = {ex.submit(worker, (idx_map[n], n)): n for n, _ in live}
+                futs = {ex.submit(worker, (idx_map[n], n)): n for n, _, _, _, _ in filtered_live}
                 for fu in cf.as_completed(futs):
                     name, sp = fu.result()
-                    link, delay, ip = ports[name]
-                    g = _geo(ip)
+                    link, delay, ip, g = meta_map[name]
                     results.append({"link": link, "proto": link.split("://")[0], "ip": ip,
                                     "cc": g["cc"], "city": g["city"], "isp": g["isp"],
                                     "delay": delay, "speed_MBps": round(sp, 2)})
@@ -1097,16 +1174,16 @@ def verify_batch(top, base_port=20000, api_port=9097):
             except Exception:
                 proc.kill()
             lg.close()
+    _save_geo_cache(geo_cache)
     return results
 
 def verify(n=45):
     alive = json.load(open(ALIVE_F))
-    # квота по протоколам: иначе быстрые vless вытесняют hy2 из проверки,
-    # хотя именно hy2 нужен там, где vless режут по отпечатку
+    # квота по протоколам: балансируем hy2 и TCP-протоколы (vless/ss/trojan/anytls/tuic)
     is_h2 = lambda l: l.startswith(("hy2://", "hysteria2://", "hysteria://"))
     h2 = sorted([kv for kv in alive.items() if is_h2(kv[0])], key=lambda kv: kv[1])
     rest = sorted([kv for kv in alive.items() if not is_h2(kv[0])], key=lambda kv: kv[1])
-    quota = n if not rest else max(n // 2, int(n * 0.6))
+    quota = n if not rest else max(n // 2, int(n * 0.5))
 
     def pick(cands, budget, per_addr=2):
         """Сначала по одному-два конфига с адреса, остальное — как добор."""
@@ -1128,7 +1205,9 @@ def verify(n=45):
             out.append((link, d))
         return out
 
-    top = pick(h2, quota) + pick(rest, max(0, n - min(len(h2), quota)))
+    top_h2 = pick(h2, quota)
+    top_rest = pick(rest, max(0, n - len(top_h2)))
+    top = top_h2 + top_rest
 
     # Ротация: часть бюджета уходит на перепроверку уже опубликованных нод,
     # иначе однажды проверенная нода висит в подписке вечно, даже если умерла.
@@ -1140,11 +1219,16 @@ def verify(n=45):
     now = time.time()
     STALE_H = float(os.environ.get("VERIFY_STALE_H", "12"))
     chosen = {l for l, _ in top}
-    stale = sorted(((ts, l) for l, ts in hist.items()
-                    if now - ts > STALE_H * 3600 and l not in chosen),
+
+    def _hist_ts(v):
+        return float(v.get("ts", 0)) if isinstance(v, dict) else float(v or 0)
+
+    stale = sorted(((_hist_ts(v), l) for l, v in hist.items()
+                    if now - _hist_ts(v) > STALE_H * 3600 and l not in chosen),
                    key=lambda x: x[0])
-    budget_stale = max(4, int(n * 0.3))
-    for ts, l in stale[:budget_stale]:
+    budget_stale = max(4, min(40, int(n * 0.25)))
+    stale_picked = [l for _ts, l in stale[:budget_stale]]
+    for l in stale_picked:
         top.append((l, 0))
     if os.environ.get("VERIFY_SEQ", "") == "1":
         out = []
@@ -1158,11 +1242,48 @@ def verify(n=45):
                 print(f"{i:3} dead {link[:55]}", flush=True)
     else:
         out = verify_batch(top)
-    json.dump(out, open(VERIFIED_F, "w"), indent=1)
-    for v in out:
-        hist[v["link"]] = now
-    json.dump(hist, open(HIST_F, "w"))
-    print(f"verified: {len(out)} (перепроверено из старых: {min(len(stale), budget_stale)})")
+    json.dump(out, open(VERIFIED_F, "w"), indent=1, ensure_ascii=False)
+    ok_by_link = {v["link"]: v for v in out}
+    tested_links = {l for l, _ in top}
+    pruned = 0
+    for l in tested_links:
+        prev = hist.get(l)
+        prev_d = prev if isinstance(prev, dict) else ({"ts": prev, "runs_ok": 1, "runs_total": 1, "consecutive_fails": 0} if prev else {})
+        if l in ok_by_link:
+            v = ok_by_link[l]
+            hist[l] = {
+                "ts": now,
+                "cc": v.get("cc") or "??",
+                "city": v.get("city") or "",
+                "isp": v.get("isp") or "",
+                "ip": v.get("ip") or "",
+                "speed": v.get("speed_MBps", 0.0),
+                "delay": v.get("delay", 0),
+                "runs_ok": int(prev_d.get("runs_ok", 0)) + 1,
+                "runs_total": int(prev_d.get("runs_total", 0)) + 1,
+                "consecutive_fails": 0,
+            }
+        elif l in hist:
+            fails = int(prev_d.get("consecutive_fails", 0)) + 1
+            if fails >= 2:
+                hist.pop(l, None)
+                pruned += 1
+            else:
+                hist[l] = {
+                    **prev_d,
+                    "ts": prev_d.get("ts", now),
+                    "runs_total": int(prev_d.get("runs_total", 0)) + 1,
+                    "consecutive_fails": fails,
+                }
+    # Удаляем старые RU записи из history.json если остались
+    skip_ccs = {c.strip().upper() for c in os.environ.get("SKIP_EXIT_CC", "RU").split(",") if c.strip()}
+    for l in list(hist):
+        v = hist[l]
+        if isinstance(v, dict) and str(v.get("cc", "")).upper() in skip_ccs:
+            hist.pop(l, None)
+            pruned += 1
+    json.dump(hist, open(HIST_F, "w"), ensure_ascii=False)
+    print(f"verified: {len(out)} (перепроверено из старых: {len(stale_picked)}, удалено мёртвых/RU из history: {pruned})")
 
 
 def report():
@@ -1203,7 +1324,7 @@ def _router_policy():
                 nets.append(ipaddress.ip_network(m.group(1).strip(), strict=False))
             except Exception:
                 pass  # домены в политике не проверяем офлайн
-        out = _ssh("nft list set inet fw4 pbr_wg0_4_dst_ip_blocked 2>/dev/null")
+        out = _ssh("for s in $(nft -t list sets inet fw4 2>/dev/null | grep -o 'pbr_[^ ]*_4_dst_ip_blocked'); do nft list set inet fw4 $s 2>/dev/null; done")
         dyn = set(re.findall(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", out))
     except Exception as e:
         print(f"  !! роутер недоступен ({str(e)[:40]}) — проверка чистоты пропущена")

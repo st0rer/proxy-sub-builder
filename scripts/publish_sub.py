@@ -17,6 +17,10 @@ SCRIPTS = paths.SCRIPT_DIR
 sys.path.insert(0, SCRIPTS)
 import find_free_vpn as ffv
 import scan_any as sa          # sanitize_proxy/filter_valid: тот же отбор, что в скане
+try:
+    import sb_verify as sbv
+except Exception:
+    sbv = None
 
 
 def awrite(path, text):
@@ -177,10 +181,17 @@ def extra_links():
     max_age = float(os.environ.get("SUB_MAX_AGE_H", "72")) * 3600
     now = time.time()
     keep, aged = [], 0
+    allow_ru = os.environ.get("SUB_ALLOW_RU") == "1"
     for l in (x.strip() for x in open(prev) if x.strip()):
         if l in tested and l not in alive:
             continue          # проверяли в этом прогоне и не ожила
-        ts = hist.get(l)
+        entry = hist.get(l)
+        if isinstance(entry, dict):
+            ts = float(entry.get("ts") or 0)
+            if not allow_ru and str(entry.get("cc", "")).upper() == "RU":
+                continue
+        else:
+            ts = float(entry or 0)
         if ts and now - ts > max_age:
             aged += 1
             continue          # давно не подтверждалась
@@ -509,6 +520,62 @@ def main():
             print(f"деградация: {len(links)} против {prev} в прошлый раз — пропускаю публикацию")
             return 3
 
+    cc_map = {}
+    geo_ip_map = {}
+    try:
+        gf = os.path.join(CACHE, "ip_geo.json")
+        if os.path.exists(gf):
+            for ip_k, gv in json.load(open(gf, encoding="utf-8")).items():
+                if isinstance(gv, dict) and gv.get("cc") and gv["cc"] != "??":
+                    geo_ip_map[ip_k] = str(gv["cc"]).strip().upper()
+    except Exception:
+        pass
+    # 1) history.json (чтобы ноды из extra_links сохраняли страну между прогонами)
+    for lk, hv in hist_data.items():
+        if isinstance(hv, dict):
+            c = str(hv.get("cc") or "").strip().upper()
+            if c and c != "??":
+                cc_map[lk] = c
+            elif hv.get("ip") and hv["ip"] in geo_ip_map:
+                cc_map[lk] = geo_ip_map[hv["ip"]]
+            if not src and speeds.get(lk) is None and hv.get("speed") is not None:
+                speeds[lk] = float(hv.get("speed") or 0.0)
+    # 2) verified.json (свежий домашний прогон перекрывает кэш)
+    try:
+        vf_file = os.path.join(CACHE, "verified.json")
+        if os.path.exists(vf_file):
+            with open(vf_file, encoding="utf-8") as fp:
+                for v in json.load(fp):
+                    if isinstance(v, dict) and v.get("link"):
+                        c = str(v.get("cc") or "").strip().upper()
+                        if c and c != "??":
+                            cc_map[v["link"]] = c
+                        elif v.get("ip") and v["ip"] in geo_ip_map:
+                            cc_map[v["link"]] = geo_ip_map[v["ip"]]
+    except Exception:
+        pass
+    # 3) входной файл src (например, mobile_results.json с обогащённым cc/ip)
+    if src:
+        try:
+            for v in rows:
+                if isinstance(v, dict) and v.get("link"):
+                    c = str(v.get("cc") or "").strip().upper()
+                    if c and c != "??":
+                        cc_map[v["link"]] = c
+                    elif v.get("ip") and v["ip"] in geo_ip_map:
+                        cc_map[v["link"]] = geo_ip_map[v["ip"]]
+        except Exception:
+            pass
+
+    if os.environ.get("SUB_ALLOW_RU") != "1":
+        before_ru = len(links)
+        links = [l for l in links if cc_map.get(l, "") != "RU"]
+        if len(links) != before_ru:
+            print(f"отфильтровано RU-выходов: {before_ru - len(links)}")
+
+    if not links:
+        print('после фильтра RU нод не осталось — старый список не трогаю')
+        return 2
     awrite(os.path.join(out_dir, os.environ.get("SUB_NODES", "nodes.txt")), "\n".join(links) + "\n")
     awrite(os.path.join(out_dir, os.environ.get("SUB_V2RAY", "v2ray.txt")),
            base64.b64encode("\n".join(links).encode()).decode())
@@ -539,17 +606,6 @@ def main():
     if ss_only:
         awrite(os.path.join(out_dir, "ss_nodes.txt"), "\n".join(ss_only) + "\n")
         awrite(os.path.join(out_dir, "ss.txt"), base64.b64encode("\n".join(ss_only).encode()).decode())
-
-    cc_map = {}
-    try:
-        vf_file = os.path.join(CACHE, "verified.json")
-        if os.path.exists(vf_file):
-            with open(vf_file, encoding="utf-8") as fp:
-                for v in json.load(fp):
-                    if isinstance(v, dict) and v.get("link") and v.get("cc"):
-                        cc_map[v["link"]] = v["cc"].strip().upper()
-    except Exception:
-        pass
 
     proxies = []
     for i, l in enumerate(links):
@@ -597,6 +653,112 @@ def main():
     if reality_only: pub_files += ["reality_nodes.txt", "reality.txt"]
     if ss_only: pub_files += ["ss_nodes.txt", "ss.txt"]
 
+    # Генерация готового singbox.json для роутеров (OpenWrt, Keenetic)
+    if sbv is not None:
+        sb_outbounds, sb_tags = [], []
+        for idx, l in enumerate(links):
+            name = f"node-{idx+1}"
+            pr = ffv.link_to_proxy(l, name)
+            pr = sa.sanitize_proxy(pr) if pr else None
+            if not pr:
+                continue
+            ob = sbv.to_singbox(pr, name)
+            if not ob:
+                continue
+            flow = str(ob.get("flow") or "")
+            if flow and flow != "xtls-rprx-vision":
+                continue
+            sb_outbounds.append(ob)
+            sb_tags.append(name)
+
+        if sb_outbounds:
+            sb_cfg = {
+                "log": {"level": "warn", "timestamp": True},
+                "inbounds": [
+                    {"type": "redirect", "tag": "redirect-in", "listen": "0.0.0.0", "listen_port": 12345},
+                    {"type": "socks", "tag": "socks-in", "listen": "0.0.0.0", "listen_port": 10808}
+                ],
+                "outbounds": sb_outbounds + [
+                    {"type": "urltest", "tag": "auto", "outbounds": sb_tags,
+                     "url": "https://www.gstatic.com/generate_204", "interval": "2m", "tolerance": 50},
+                    {"type": "selector", "tag": "proxy", "outbounds": ["auto"] + sb_tags, "default": "auto"},
+                    {"type": "direct", "tag": "direct"}
+                ],
+                "route": {
+                    "rules": [{"network": "udp", "port": 443, "action": "reject"}],
+                    "final": "proxy",
+                    "auto_detect_interface": True
+                },
+                "experimental": {"clash_api": {"external_controller": "127.0.0.1:9090"}}
+            }
+            sb_path = os.path.join(out_dir, "singbox.json")
+            sb_ok = True
+            sb_bin = paths.binary("sing-box")
+            if sb_bin and os.path.exists(sb_bin):
+                try:
+                    ok_chk, err_chk = sbv.check_cfg(sb_cfg, sb_path + ".chk.tmp")
+                    if not ok_chk:
+                        sb_ok = False
+                        print(f"singbox.json пропущен (sing-box check failed): {err_chk[:120]}")
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        os.remove(sb_path + ".chk.tmp")
+                    except OSError:
+                        pass
+            if sb_ok:
+                awrite(sb_path, json.dumps(sb_cfg, indent=2, ensure_ascii=False))
+                pub_files.append("singbox.json")
+
+    # Разбивка рабочих нод по странам: countries/<CC>.txt, countries/<CC>-b64.txt, countries/index.json
+    pub_countries = os.environ.get("SUB_COUNTRIES")
+    if pub_countries is None:
+        pub_countries = "0" if src else "1"
+    countries_summary = {}
+    if pub_countries == "1":
+        c_dir = os.path.join(out_dir, "countries")
+        os.makedirs(c_dir, exist_ok=True)
+        allow_ru = os.environ.get("SUB_ALLOW_RU") == "1"
+        by_cc = {}
+        for l in links:
+            cc = cc_map.get(l, "")
+            if not (cc and len(cc) == 2 and cc.isalpha()) or cc in ("XX", "??"):
+                continue
+            if cc == "RU" and not allow_ru:
+                continue
+            by_cc.setdefault(cc, []).append(l)
+
+        # Чистим устаревшие файлы стран, которых больше нет среди живых
+        keep_files = {"index.json"}
+        for cc, c_links in sorted(by_cc.items()):
+            plain_name = f"{cc}.txt"
+            b64_name = f"{cc}-b64.txt"
+            keep_files.update((plain_name, b64_name))
+            awrite(os.path.join(c_dir, plain_name), chr(10).join(c_links) + chr(10))
+            awrite(os.path.join(c_dir, b64_name), base64.b64encode(chr(10).join(c_links).encode()).decode())
+            top_sp = max((speeds.get(l) or 0.0) for l in c_links)
+            countries_summary[cc] = {
+                "flag": cc_to_flag(cc),
+                "count": len(c_links),
+                "top_speed_MBps": round(top_sp, 2),
+                "files": [plain_name, b64_name],
+            }
+        for existing in os.listdir(c_dir):
+            if existing not in keep_files and existing.endswith(".txt"):
+                try:
+                    os.remove(os.path.join(c_dir, existing))
+                except OSError:
+                    pass
+        awrite(os.path.join(c_dir, "index.json"), json.dumps({
+            "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "total_countries": len(countries_summary),
+            "total_nodes": sum(v["count"] for v in countries_summary.values()),
+            "countries": countries_summary,
+        }, indent=1, ensure_ascii=False))
+        if countries_summary:
+            print(f"по странам: {len(countries_summary)} стран -> " + ", ".join(f"{k}:{v['count']}" for k, v in countries_summary.items()))
+
     awrite(os.path.join(out_dir, "index.json"), json.dumps(
         {"updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
          "count": len(links),
@@ -606,7 +768,8 @@ def main():
          "vless_count": len(vless_only),
          "reality_count": len(reality_only),
          "ss_count": len(ss_only),
-         "hy2_count": len(hy2_only)}, indent=1))
+         "hy2_count": len(hy2_only),
+         "countries": {k: v["count"] for k, v in countries_summary.items()}}, indent=1))
     print(f"опубликовано {len(links)} нод -> {out_dir}")
     return 0
 
