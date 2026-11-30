@@ -44,6 +44,8 @@ LIST_URLS = [
     "https://raw.githubusercontent.com/tahmaseb73/configs-collector-v2ray/HEAD/data/telegram_channels.json",
     "https://raw.githubusercontent.com/mohamadfg-dev/telegram-v2ray-configs-collector/HEAD/telegram_channels.json",
     "https://raw.githubusercontent.com/therealaleph/Shin-TG-V2ray-Collector/HEAD/telegram_channels.json",
+    "https://raw.githubusercontent.com/Argh73/V2Ray-Vault/HEAD/data/Extract/telegram_channels.json",
+    "https://raw.githubusercontent.com/V2RayRoot/V2RayConfig/HEAD/telegram_channels.json",
 ]
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"}
 UAS = [
@@ -176,9 +178,14 @@ def fetch(url):
     return "", last
 
 
+SUB_IGNORE_PATHS = ("/api/qrcode", "cht=qr", "qrcode", "/avatar", "/share?", "/donate")
+
+
 def is_candidate_sub(url):
     u = url.lower()
     if any(d in u for d in SUB_IGNORE_DOMAINS):
+        return False
+    if any(p in u for p in SUB_IGNORE_PATHS):
         return False
     path = u.split("?")[0].split("#")[0]
     if any(path.endswith(ext) for ext in MEDIA_EXTS):
@@ -308,6 +315,8 @@ def main():
     stats = load(STATS, {})
     discovered = load(DISCOVERED, {})
     now = int(time.time())
+    rejected = load(REJECTED, {})
+    rejected = {k: v for k, v in rejected.items() if now - v < REJECT_TTL}
     fetched_subs = load(FETCHED_SUBS, {})
     fetched_subs = {k: v for k, v in fetched_subs.items() if now - v < 12 * 3600}
     try:
@@ -347,9 +356,6 @@ def main():
 
     # рост охвата: каналы, упомянутые в постах, проверяем одной страницей
     known = {n.lower() for n in names}
-    rejected = load(REJECTED, {})
-    now = int(time.time())
-    rejected = {k: v for k, v in rejected.items() if now - v < REJECT_TTL}
     fresh = [m for m in sorted(mentions_all - known - set(rejected))
              if re.fullmatch(r"[A-Za-z0-9_]{4,32}", m)][:MENTION_PROBE]
 

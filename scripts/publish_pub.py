@@ -13,9 +13,12 @@ import paths  # noqa: E402  (локальные пути проекта)
 
 SUB = os.path.join(paths.OUT, "sub")
 STATE = os.path.join(paths.SECRETS, "pub_target.json")
-FILES = ["v2ray.txt", "clash.yaml", "nodes.txt", "hy2.txt", "hy2_nodes.txt"]
+FILES = ["v2ray.txt", "clash.yaml", "nodes.txt", "hy2.txt", "hy2_nodes.txt",
+         "vless.txt", "vless_nodes.txt", "reality.txt", "reality_nodes.txt",
+         "ss.txt", "ss_nodes.txt", "singbox.json", "index.json"]
 
 
+GH_TOKEN_FILE = os.path.join(paths.SECRETS, "gh_token")
 GIST_TOKEN_FILE = os.path.join(paths.SECRETS, "gist_token")
 
 
@@ -23,6 +26,10 @@ def gh_token():
     env = os.environ.get("GITHUB_TOKEN")
     if env:
         return env.strip()
+    if os.path.exists(GH_TOKEN_FILE):
+        t = open(GH_TOKEN_FILE).read().strip()
+        if t:
+            return t
     try:
         return subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, check=True).stdout.strip()
     except Exception:
@@ -75,17 +82,26 @@ def api(method, path, body=None, raw=False, kind="repo"):
     raise RuntimeError(last or "unknown")
 
 
-def payload():
+def payload(include_countries=True):
     out = {}
     for f in FILES:
         p = os.path.join(SUB, f)
         if os.path.exists(p):
             out[f] = open(p, encoding="utf-8").read()
+    # Разбивка рабочих нод по странам (countries/DE.txt, countries/DE-b64.txt, countries/index.json)
+    if include_countries:
+        cdir = os.path.join(SUB, "countries")
+        if os.path.isdir(cdir):
+            for fn in sorted(os.listdir(cdir)):
+                if fn.endswith(".txt") or fn == "index.json":
+                    p = os.path.join(cdir, fn)
+                    if os.path.isfile(p):
+                        out[f"countries/{fn}"] = open(p, encoding="utf-8").read()
     # мобильная подписка (проверена с сети Yota) — отдельными файлами с префиксом,
     # чтобы клиент мог держать два профиля и не путать домашние ноды с мобильными
     yota = os.path.join(os.path.dirname(SUB.rstrip("/")), "sub-yota")
     for src, dst in (("nodes-yota.txt", "yota-nodes.txt"), ("yota.txt", "yota.txt"),
-                     ("clash.yaml", "yota-clash.yaml")):
+                     ("clash.yaml", "yota-clash.yaml"), ("singbox.json", "yota-singbox.json")):
         p = os.path.join(yota, src)
         if os.path.exists(p):
             out[dst] = open(p, encoding="utf-8").read()
@@ -94,7 +110,7 @@ def payload():
 
 def to_repo(repo, branch="main", readme=None):
     """Один коммит на прогон (blobs -> tree -> commit -> ref), без трёх отдельных коммитов."""
-    files = payload()
+    files = payload(include_countries=True)
     if not files:
         raise RuntimeError("нечего публиковать: $PROXY_SUB_HOME/out/sub пуста")
     if readme:
@@ -112,8 +128,29 @@ def to_repo(repo, branch="main", readme=None):
     if head:
         base_tree = api("GET", f"/repos/{repo}/git/commits/{head}")["tree"]["sha"]
 
-    tree_body = {"tree": [{"path": n, "mode": "100644", "type": "blob", "sha": s} for n, s in blobs.items()]}
+    # Сохраняем неуправляемые файлы (например README.md), но заменяем countries/* целиком,
+    # чтобы в репозитории не копились мёртвые файлы стран из прошлых прогонов.
+    preserved = []
+    use_base = True
     if base_tree:
+        try:
+            existing = api("GET", f"/repos/{repo}/git/trees/{base_tree}?recursive=1").get("tree", [])
+            if isinstance(existing, list):
+                for item in existing:
+                    if item.get("type") != "blob":
+                        continue
+                    path = item.get("path", "")
+                    if path in files or path.startswith("countries/"):
+                        continue
+                    preserved.append({"path": path, "mode": item.get("mode", "100644"),
+                                      "type": "blob", "sha": item["sha"]})
+                use_base = False
+        except Exception:
+            use_base = True
+
+    entries = preserved + [{"path": n, "mode": "100644", "type": "blob", "sha": s} for n, s in blobs.items()]
+    tree_body = {"tree": entries}
+    if use_base and base_tree:
         tree_body["base_tree"] = base_tree
     tree = api("POST", f"/repos/{repo}/git/trees", tree_body)["sha"]
 
@@ -135,8 +172,9 @@ def to_repo(repo, branch="main", readme=None):
 def to_gist():
     st = json.load(open(STATE)) if os.path.exists(STATE) else {}
     gid = st.get("gist_id", "")
+    gist_files = payload(include_countries=False)
     body = {"description": "Free proxy subscription (auto-refreshed daily)",
-            "files": {k: {"content": v} for k, v in payload().items()}}
+            "files": {k: {"content": v} for k, v in gist_files.items()}}
     if gid:
         api("PATCH", f"/gists/{gid}", body, kind="gist")
     else:
@@ -145,9 +183,8 @@ def to_gist():
         st["gist_id"] = gid
     # read-back: raw.githubusercontent кэшируется, поэтому сверяем через API
     # сверяем все файлы: успешный PATCH ещё не значит, что гист принял каждый
-    sent_all = payload()
     got_files = api("GET", f"/gists/{gid}", kind="gist")["files"]
-    bad = [n for n, c in sent_all.items() if (got_files.get(n) or {}).get("content") != c]
+    bad = [n for n, c in gist_files.items() if (got_files.get(n) or {}).get("content") != c]
     if bad:
         raise RuntimeError("gist не принял файлы: " + ", ".join(bad))
     user = api("GET", "/user", kind="gist")["login"]
@@ -155,7 +192,7 @@ def to_gist():
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     json.dump(st, open(STATE, "w"), indent=1)
     os.chmod(STATE, 0o600)
-    return [f"https://gist.githubusercontent.com/{user}/{gid}/raw/{n}" for n in payload()]
+    return [f"https://gist.githubusercontent.com/{user}/{gid}/raw/{n}" for n in gist_files]
 
 
 def main():
