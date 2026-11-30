@@ -137,8 +137,8 @@ class TestSbGen(unittest.TestCase):
                           if r.get("network") == "udp" and r.get("port") == 443 and r.get("action") == "reject"), None)
         self.assertIsNotNone(quic_rule)
         self.assertEqual(quic_rule.get("method"), "default")
-        self.assertIn("googlevideo.com", quic_rule.get("domain_suffix", []))
-        self.assertIn("youtube.com", quic_rule.get("domain_suffix", []))
+        # QUIC режется универсально (без domain_suffix): это правило ловит весь UDP/443
+        self.assertNotIn("domain_suffix", quic_rule)
 
         # 3. Проверяем правило направления видеодоменов в outbound video
         video_rule = next((r for r in cfg["route"]["rules"] if r.get("outbound") == "video"), None)
