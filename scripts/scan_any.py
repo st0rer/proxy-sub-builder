@@ -1086,7 +1086,7 @@ def verify_batch_mihomo(top, base_port=20000, api_port=9097):
     import concurrent.futures as cf
     results = []
     geo_cache = _load_geo_cache()
-    skip_ccs = {c.strip().upper() for c in os.environ.get("SKIP_EXIT_CC", "RU").split(",") if c.strip()}
+    skip_ccs = {c.strip().upper() for c in os.environ.get("SKIP_EXIT_CC", "").split(",") if c.strip()}
     max_per_exit = int(os.environ.get("MAX_PER_EXIT_IP", "2"))
     kill_stale_mihomo()
     for start in range(0, len(top), VERIFY_BATCH):
@@ -1221,7 +1221,7 @@ def verify_batch_sb(top, base_port=20000):
     import sb_verify as sbv
     results = []
     geo_cache = _load_geo_cache()
-    skip_ccs = {c.strip().upper() for c in os.environ.get("SKIP_EXIT_CC", "RU").split(",") if c.strip()}
+    skip_ccs = {c.strip().upper() for c in os.environ.get("SKIP_EXIT_CC", "").split(",") if c.strip()}
     max_per_exit = int(os.environ.get("MAX_PER_EXIT_IP", "2"))
     kill_stale_mihomo()
     for start in range(0, len(top), VERIFY_BATCH):
@@ -1438,7 +1438,7 @@ def verify(n=45):
                     "consecutive_fails": fails,
                 }
     # Удаляем старые RU записи из history.json если остались
-    skip_ccs = {c.strip().upper() for c in os.environ.get("SKIP_EXIT_CC", "RU").split(",") if c.strip()}
+    skip_ccs = {c.strip().upper() for c in os.environ.get("SKIP_EXIT_CC", "").split(",") if c.strip()}
     for l in list(hist):
         v = hist[l]
         if isinstance(v, dict) and str(v.get("cc", "")).upper() in skip_ccs:

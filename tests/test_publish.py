@@ -493,5 +493,70 @@ class TestPublish(unittest.TestCase):
         self.assertLess(hist[link_b]["score"], 0.5)
 
 
+    def test_ru_nodes_in_countries_only_not_main_or_yota(self):
+        import base64
+        tmp = tempfile.mkdtemp()
+        out_main = os.path.join(tmp, "sub")
+        out_yota = os.path.join(tmp, "sub-yota")
+
+        ru_link = "vless://11111111-1111-1111-1111-111111111111@78.159.246.83:443?security=reality&pbk=abc#RuNode"
+        de_link = "vless://22222222-2222-2222-2222-222222222222@45.86.158.248:443?security=reality&pbk=abc#DeNode"
+
+        verified = [
+            {"link": ru_link, "cc": "RU", "ip": "78.159.246.83", "delay": 40, "speed_MBps": 5.0},
+            {"link": de_link, "cc": "DE", "ip": "45.86.158.248", "delay": 50, "speed_MBps": 4.0},
+        ]
+        with open(os.path.join(tmp, "verified.json"), "w", encoding="utf-8") as f:
+            json.dump(verified, f)
+        with open(os.path.join(tmp, "history.json"), "w", encoding="utf-8") as f:
+            json.dump({}, f)
+
+        # 1. Main subscription: RU must NOT be in nodes.txt/v2ray.txt, MUST be in countries/RU.txt
+        env_main = {
+            "SUB_OUT": out_main,
+            "SUB_MIN_NODES": "1",
+            "SKIP_XRAY_GATE": "1",
+            "NO_MERGE": "1",
+            "SUB_ALLOW_RU": "0",
+        }
+        with patch.dict(os.environ, env_main), patch("publish_sub.CACHE", tmp),              patch("publish_sub.load_links", return_value=[ru_link, de_link]),              patch("publish_sub.owned_links", return_value=[]):
+            self.assertEqual(ps.main(), 0)
+
+        main_nodes = [l.strip() for l in open(os.path.join(out_main, "nodes.txt"), encoding="utf-8") if l.strip()]
+        self.assertEqual(main_nodes, [de_link])
+        ru_country_file = os.path.join(out_main, "countries", "RU.txt")
+        self.assertTrue(os.path.exists(ru_country_file))
+        self.assertEqual([l.strip() for l in open(ru_country_file, encoding="utf-8") if l.strip()], [ru_link])
+        ru_b64 = base64.b64decode(open(os.path.join(out_main, "countries", "RU-b64.txt"), encoding="utf-8").read()).decode().splitlines()
+        self.assertEqual(ru_b64, [ru_link])
+        c_idx = json.load(open(os.path.join(out_main, "countries", "index.json"), encoding="utf-8"))
+        self.assertIn("RU", c_idx["countries"])
+        self.assertEqual(c_idx["countries"]["RU"]["count"], 1)
+
+        # 2. Yota subscription: RU must NOT be in yota nodes and countries/ must NOT exist
+        mobile_res = os.path.join(tmp, "mobile_results.json")
+        with open(mobile_res, "w", encoding="utf-8") as f:
+            json.dump([
+                {"link": ru_link, "cc": "RU", "delay": 100, "speed": 3.0, "speed_measured": True, "gemini": "sorry"},
+                {"link": de_link, "cc": "DE", "delay": 120, "speed": 2.0, "speed_measured": True, "gemini": "ok"},
+            ], f)
+        env_yota = {
+            "SUB_FROM": mobile_res,
+            "SUB_OUT": out_yota,
+            "SUB_MIN_NODES": "1",
+            "SUB_NODES": "nodes-yota.txt",
+            "SUB_V2RAY": "yota.txt",
+            "SUB_REQUIRE_GEMINI": "0",
+            "SKIP_XRAY_GATE": "1",
+            "NO_MERGE": "1",
+        }
+        with patch.dict(os.environ, env_yota), patch("publish_sub.CACHE", tmp),              patch("publish_sub.owned_links", return_value=[]):
+            self.assertEqual(ps.main(), 0)
+
+        yota_nodes = [l.strip() for l in open(os.path.join(out_yota, "nodes-yota.txt"), encoding="utf-8") if l.strip()]
+        self.assertEqual(yota_nodes, [de_link])
+        self.assertFalse(os.path.exists(os.path.join(out_yota, "countries")))
+
+
 if __name__ == "__main__":
     unittest.main()

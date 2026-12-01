@@ -162,8 +162,16 @@ def extra_links():
         return [l.strip() for l in open(f) if l.strip() and not l.startswith("#")]
     if os.environ.get("NO_MERGE") == "1":
         return []
-    prev = os.path.join(OUT, "nodes.txt")
-    if not os.path.exists(prev):
+    out_dir = os.environ.get("SUB_OUT") or OUT
+    prev = os.path.join(out_dir, "nodes.txt")
+    prev_ru = os.path.join(out_dir, "countries", "RU.txt")
+    include_prev_ru = (
+        os.environ.get("SUB_COUNTRIES", "1") == "1"
+        and os.environ.get("SUB_COUNTRIES_ALLOW_RU", "1") == "1"
+        and not os.environ.get("SUB_FROM")
+        and os.path.exists(prev_ru)
+    )
+    if not os.path.exists(prev) and not include_prev_ru:
         return []
     tested_p, alive_p = os.path.join(CACHE, "tested.json"), os.path.join(CACHE, "alive.json")
     tested, alive = set(), set()
@@ -181,21 +189,32 @@ def extra_links():
     max_age = float(os.environ.get("SUB_MAX_AGE_H", "72")) * 3600
     now = time.time()
     keep, aged = [], 0
+    seen_keep = set()
     allow_ru = os.environ.get("SUB_ALLOW_RU") == "1"
-    for l in (x.strip() for x in open(prev) if x.strip()):
-        if l in tested and l not in alive:
-            continue          # проверяли в этом прогоне и не ожила
-        entry = hist.get(l)
-        if isinstance(entry, dict):
-            ts = float(entry.get("ts") or 0)
-            if not allow_ru and str(entry.get("cc", "")).upper() == "RU":
-                continue
-        else:
-            ts = float(entry or 0)
-        if ts and now - ts > max_age:
-            aged += 1
-            continue          # давно не подтверждалась
-        keep.append(l)
+
+    def _collect_prev(path, allow_ru_here):
+        nonlocal aged
+        if not os.path.exists(path):
+            return
+        for l in (x.strip() for x in open(path) if x.strip()):
+            if l in seen_keep or (l in tested and l not in alive):
+                continue          # проверяли в этом прогоне и не ожила
+            entry = hist.get(l)
+            if isinstance(entry, dict):
+                ts = float(entry.get("ts") or 0)
+                if not allow_ru_here and str(entry.get("cc", "")).upper() == "RU":
+                    continue
+            else:
+                ts = float(entry or 0)
+            if ts and now - ts > max_age:
+                aged += 1
+                continue          # давно не подтверждалась
+            seen_keep.add(l)
+            keep.append(l)
+
+    _collect_prev(prev, allow_ru)
+    if include_prev_ru:
+        _collect_prev(prev_ru, True)
     if aged:
         print(f"убрано по возрасту (> {max_age/3600:.0f} ч без проверки): {aged}")
     return keep
@@ -567,6 +586,7 @@ def main():
         except Exception:
             pass
 
+    country_links = list(links)
     if os.environ.get("SUB_ALLOW_RU") != "1":
         before_ru = len(links)
         links = [l for l in links if cc_map.get(l, "") != "RU"]
@@ -719,13 +739,13 @@ def main():
     if pub_countries == "1":
         c_dir = os.path.join(out_dir, "countries")
         os.makedirs(c_dir, exist_ok=True)
-        allow_ru = os.environ.get("SUB_ALLOW_RU") == "1"
+        allow_ru_countries = os.environ.get("SUB_COUNTRIES_ALLOW_RU", "1") == "1" or os.environ.get("SUB_ALLOW_RU") == "1"
         by_cc = {}
-        for l in links:
+        for l in (country_links if allow_ru_countries else links):
             cc = cc_map.get(l, "")
             if not (cc and len(cc) == 2 and cc.isalpha()) or cc in ("XX", "??"):
                 continue
-            if cc == "RU" and not allow_ru:
+            if cc == "RU" and not allow_ru_countries:
                 continue
             by_cc.setdefault(cc, []).append(l)
 
