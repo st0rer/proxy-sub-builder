@@ -1081,7 +1081,7 @@ def _speed(port):
         return 0.0
 
 
-def verify_batch(top, base_port=20000, api_port=9097):
+def verify_batch_mihomo(top, base_port=20000, api_port=9097):
     """top: [(link, delay)] -> список проверенных. Один mihomo на пачку."""
     import concurrent.futures as cf
     results = []
@@ -1176,6 +1176,168 @@ def verify_batch(top, base_port=20000, api_port=9097):
             lg.close()
     _save_geo_cache(geo_cache)
     return results
+
+def _sb_supported(p):
+    """sing-box не умеет xhttp/splithttp/httpupgrade/kcp: без этой проверки такая нода
+    молча превращалась в обычный TCP и давала ложный результат."""
+    return (p.get("network") or "tcp") not in ("xhttp", "splithttp", "httpupgrade", "kcp", "quic")
+
+
+def _sb_filter_valid(outbounds):
+    """Убираем ноды, на которых sing-box check падает (один битый outbound валит весь конфиг)."""
+    import sb_verify as sbv
+    chk = os.path.join(SCRATCH, "sb_verify_check.json")
+
+    def ok(obs):
+        cfg = {"log": {"level": "error"}, "outbounds": obs + [{"type": "direct", "tag": "direct"}]}
+        good, err = sbv.check_cfg(cfg, chk)
+        return good, err
+
+    def bisect(obs):
+        good, _ = ok(obs)
+        if good:
+            return obs
+        if len(obs) <= 1:
+            return []
+        mid = len(obs) // 2
+        return bisect(obs[:mid]) + bisect(obs[mid:])
+
+    obs = list(outbounds)
+    for _ in range(60):
+        good, err = ok(obs)
+        if good:
+            return obs
+        m = re.search(r"outbound\[(\d+)\]", err or "")
+        if not m or int(m.group(1)) >= len(obs):
+            break
+        obs.pop(int(m.group(1)))
+    return bisect(obs)
+
+
+def verify_batch_sb(top, base_port=20000):
+    """top: [(link, delay)] -> список проверенных. Один sing-box на пачку: по mixed-inbound на ноду."""
+    import concurrent.futures as cf
+    import socket
+    import sb_verify as sbv
+    results = []
+    geo_cache = _load_geo_cache()
+    skip_ccs = {c.strip().upper() for c in os.environ.get("SKIP_EXIT_CC", "RU").split(",") if c.strip()}
+    max_per_exit = int(os.environ.get("MAX_PER_EXIT_IP", "2"))
+    kill_stale_mihomo()
+    for start in range(0, len(top), VERIFY_BATCH):
+        chunk = top[start:start + VERIFY_BATCH]
+        outbounds, meta, skipped = [], {}, 0
+        for i, (link, delay) in enumerate(chunk):
+            name = f"b{start + i}"
+            p = ffv.link_to_proxy(link, name)
+            p = sanitize_proxy(p) if p else None
+            if not p or not _sb_supported(p):
+                skipped += 1
+                continue
+            ob = sbv.to_singbox(p, name)
+            if not ob:
+                skipped += 1
+                continue
+            flow = str(ob.get("flow") or "")
+            if flow and flow != "xtls-rprx-vision":
+                skipped += 1
+                continue
+            outbounds.append(ob)
+            meta[name] = (link, delay)
+        if not outbounds:
+            continue
+        outbounds = _sb_filter_valid(outbounds)
+        if not outbounds:
+            continue
+        port_of = {ob["tag"]: base_port + i for i, ob in enumerate(outbounds)}
+        cfg = {"log": {"level": "error"},
+               "inbounds": [{"type": "mixed", "tag": "in-" + t, "listen": "127.0.0.1", "listen_port": pt}
+                            for t, pt in port_of.items()],
+               "outbounds": outbounds + [{"type": "direct", "tag": "direct"}],
+               "route": {"rules": [{"inbound": ["in-" + t], "outbound": t} for t in port_of],
+                         "final": "direct"}}
+        cfg_f = os.path.join(SCRATCH, f"batch_sb_{start}.json")
+        json.dump(cfg, open(cfg_f, "w"))
+        lg = open(os.path.join(SCRATCH, f"batch_sb_{start}.log"), "w")
+        proc = subprocess.Popen([SB_BIN, "run", "-c", cfg_f], stdout=lg, stderr=lg)
+        try:
+            last_port = max(port_of.values())
+            for _ in range(40):
+                if proc.poll() is not None:
+                    break
+                try:
+                    socket.create_connection(("127.0.0.1", last_port), 0.3).close()
+                    break
+                except OSError:
+                    time.sleep(0.25)
+            if proc.poll() is not None:
+                print("  !! sing-box died: " + open(os.path.join(SCRATCH, f"batch_sb_{start}.log")).read()[:160], flush=True)
+                continue
+            ips = {}
+            with cf.ThreadPoolExecutor(max_workers=VERIFY_IP_PAR) as ex:
+                futs = {ex.submit(_exit_ip, port_of[t]): t for t in port_of}
+                for fu in cf.as_completed(futs):
+                    t = futs[fu]
+                    try:
+                        ip = fu.result()
+                    except Exception:
+                        ip = None
+                    if ip:
+                        ips[t] = ip
+            print(f"  фаза IP (sing-box): {len(ips)}/{len(port_of)} живы (пропущено неподдерживаемых: {skipped})", flush=True)
+
+            missing = [ip for ip in set(ips.values()) if ip not in geo_cache]
+            if missing:
+                with cf.ThreadPoolExecutor(max_workers=12) as ex:
+                    for ip, g in zip(missing, ex.map(lambda x: _geo(x), missing)):
+                        if g.get("cc") and g["cc"] != "??":
+                            geo_cache[ip] = {**g, "ts": int(time.time())}
+            live, skipped_ru, skipped_dup, cnt = [], 0, 0, {}
+            for t, ip in ips.items():
+                g = _geo(ip, geo_cache)
+                if g["cc"] in skip_ccs:
+                    skipped_ru += 1
+                    continue
+                if max_per_exit > 0 and cnt.get(ip, 0) >= max_per_exit:
+                    skipped_dup += 1
+                    continue
+                cnt[ip] = cnt.get(ip, 0) + 1
+                live.append((t, ip, g))
+            if skipped_ru or skipped_dup:
+                print(f"  фильтр до замера скорости: -RU/skip={skipped_ru}, -дубли_IP={skipped_dup}, в замер={len(live)}", flush=True)
+
+            with cf.ThreadPoolExecutor(max_workers=VERIFY_SPEED_PAR) as ex:
+                futs = {ex.submit(_speed, port_of[t]): (t, ip, g) for t, ip, g in live}
+                for fu in cf.as_completed(futs):
+                    t, ip, g = futs[fu]
+                    try:
+                        sp = fu.result()
+                    except Exception:
+                        sp = 0.0
+                    link, delay = meta[t]
+                    results.append({"link": link, "proto": link.split("://")[0], "ip": ip,
+                                    "cc": g["cc"], "city": g["city"], "isp": g["isp"],
+                                    "delay": delay, "speed_MBps": round(sp, 2)})
+                    print(f"   {g['cc']} {g['city'][:14]:<14} {delay:>5}ms {sp:>6.2f} MB/s "
+                          f"{ip:<15} {link[:44]}", flush=True)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+            lg.close()
+    _save_geo_cache(geo_cache)
+    return results
+
+
+def verify_batch(top, base_port=20000, api_port=9097):
+    """Движок проверки: sing-box по умолчанию (как и замер задержки), mihomo — запасной."""
+    engine = os.environ.get("VERIFY_ENGINE", "singbox").lower()
+    if engine == "singbox" and os.path.exists(SB_BIN):
+        return verify_batch_sb(top, base_port)
+    return verify_batch_mihomo(top, base_port, api_port)
+
 
 def verify(n=45):
     alive = json.load(open(ALIVE_F))
