@@ -50,9 +50,16 @@ LISTS = [
     ("3yed82/TVC", "channels.json"),
     ("vpnineh/TGC", "telegramchannels.json"),
     ("chenweimin30-hue/-VPN", "telegramchannels.json"),
+    ("yha-bot/v2ray", "telegram_channels.json"),
+    ("barry-far/V2ray-Configs", "channels.json"),
+    ("m3hd1-r/v2ray-collector", "telegram_channels.json"),
+    ("soroushmirzaei/telegram-configs-collector", "channels/telegram.json"),
 ]
-SEARCH_QUERIES = ["site:t.me vless", "site:t.me hysteria2", "site:t.me anytls",
-                  "site:t.me конфиги vpn", "site:t.me vmess trojan", "site:t.me xray reality"]
+SEARCH_QUERIES = [
+    "site:t.me vless", 'site:t.me "security=reality"', "site:t.me reality vless",
+    'site:t.me vless "pbk="', "site:t.me vless storage.yandex.net",
+    "site:t.me конфиги vpn", "site:t.me vmess trojan", "site:t.me xray reality"
+]
 UNAME = re.compile(r"^@?([A-Za-z0-9_]{4,32})$")
 STOP = ("vless", "vmess", "trojan", "http", "config", "json", "shadowsocks",
         "hysteria", "tuic", "subscription", "telegram")
