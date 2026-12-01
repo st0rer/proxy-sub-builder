@@ -36,14 +36,15 @@ PI_PASS = os.environ.get("PI_PASS") or paths.secret("pi_pass", "")
 WORK = "/run/vpntest"          # tmpfs на малинке: SD-карту не изнашиваем
 OUT = os.path.join(paths.OUT, "mobile_results.json")
 CACHE = paths.CACHE
-N_HY2 = int(os.environ.get("PI_N_HY2", "60"))
-N_VLESS = int(os.environ.get("PI_N_VLESS", "120"))
-N_SS = int(os.environ.get("PI_N_SS", "20"))
-N_ANYTLS = int(os.environ.get("PI_N_ANYTLS", "30"))
-N_TUIC = int(os.environ.get("PI_N_TUIC", "10"))
-N_TROJAN = int(os.environ.get("PI_N_TROJAN", "40"))
-N_POOL = int(os.environ.get("PI_N_POOL", "120"))  # добор из пула
-N_SIB = int(os.environ.get("PI_N_SIB", "60"))     # адреса рабочих панелей (выход 45% против 8%)
+# Квоты оптимизированы под Yota (ТСПУ режет QUIC/UDP, Keenetic Xray принимает VLESS и SS)
+N_HY2 = int(os.environ.get("PI_N_HY2", "10"))
+N_VLESS = int(os.environ.get("PI_N_VLESS", "260"))
+N_SS = int(os.environ.get("PI_N_SS", "25"))
+N_ANYTLS = int(os.environ.get("PI_N_ANYTLS", "5"))
+N_TUIC = int(os.environ.get("PI_N_TUIC", "0"))
+N_TROJAN = int(os.environ.get("PI_N_TROJAN", "5"))
+N_POOL = int(os.environ.get("PI_N_POOL", "100"))  # добор из пула
+N_SIB = int(os.environ.get("PI_N_SIB", "40"))     # адреса рабочих панелей (выход 45% против 8%)
 PER_ADDR = 2
 PER_NET = int(os.environ.get("PI_PER_NET", "3"))  # нод с одной /24: Yota режет диапазонами целиком
 API_PORT = 9099
@@ -58,6 +59,58 @@ def _net24(host):
         return str(ipaddress.ip_network(host + "/24", strict=False))
     except Exception:
         return host
+
+
+BLOCKED_SNIS = (
+    "youtube.com", "youtu.be", "googlevideo.com", "instagram.com", "facebook.com",
+    "fb.com", "twitter.com", "x.com", "t.co", "rutracker.org", "pornhub.com",
+    "discord.com", "telegram.org", "tiktok.com", "bbc.com", "meduza.io",
+    "ntc.party", "svoboda.org", "dw.com"
+)
+
+RU_WHITELIST_SNIS = (
+    ".ru", ".su", ".xn--p1ai", "vk.com", "vk.ru", "yandex.ru", "ya.ru",
+    "storage.yandex.net", "dzen.ru", "mail.ru", "gosuslugi.ru", "sberbank.ru",
+    "sber.ru", "tinkoff.ru", "t-bank.ru", "ozon.ru", "wildberries.ru", "avito.ru",
+    "x5.ru", "ads.x5.ru", "magnit.ru", "max.ru", "selcloud.ru", "selectel.ru",
+    "mts.ru", "megafon.ru", "beeline.ru", "tele2.ru", "rostelecom.ru", "rt.ru",
+    "kinopoisk.ru", "rutube.ru"
+)
+
+GLOBAL_WHITELIST_SNIS = (
+    "speed.cloudflare.com", "cloudflare.com", "workers.dev", "pages.dev",
+    "microsoft.com", "apple.com", "icloud.com", "bing.com", "yahoo.com",
+    "amazon.com", "aws.amazon.com", "samsung.com", "mozilla.org", "github.com"
+)
+
+
+def is_valid_vless(link):
+    if "security=none" in link or "encryption=none&security=none" in link:
+        return False
+    if not ("pbk=" in link or "security=reality" in link or "security=tls" in link or "tls" in link):
+        return False
+    lower = link.lower()
+    for b in BLOCKED_SNIS:
+        if f"sni={b}" in lower or f"host={b}" in lower:
+            return False
+    return True
+
+
+def is_valid_ss(link):
+    lower = link.lower()
+    if any(m in lower for m in ("aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305")):
+        return True
+    try:
+        rest = link.split("://", 1)[1].split("#")[0]
+        if "@" in rest:
+            userinfo = rest.split("@")[0]
+        else:
+            import base64
+            userinfo = base64.b64decode(rest + "==").decode('latin1', errors='ignore')
+        method = userinfo.split(":")[0]
+        return method in ("aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305")
+    except Exception:
+        return False
 
 
 def diverse_by_net(links, per_net=None):
@@ -135,6 +188,28 @@ def pick_candidates():
         except Exception:
             pass
 
+    for hname in ("history.json", "mobile_history.json"):
+        hp = os.path.join(CACHE, hname)
+        if os.path.exists(hp):
+            try:
+                hd = json.load(open(hp, encoding="utf-8"))
+                if isinstance(hd, dict):
+                    for lk, hv in hd.items():
+                        if isinstance(hv, dict) and str(hv.get("cc", "")).upper() in ("RU", "BY", "IR", "KP", "CN"):
+                            known_ru.add(lk)
+                            a = sa._host_of(lk)
+                            if a:
+                                known_blocked_ips.add(a[0])
+            except Exception:
+                pass
+    try:
+        geo_cache = sa._load_geo_cache() if hasattr(sa, "_load_geo_cache") else {}
+        for ip_k, gv in geo_cache.items():
+            if isinstance(gv, dict) and str(gv.get("cc", "")).upper() in ("RU", "BY", "IR", "KP", "CN"):
+                known_blocked_ips.add(ip_k)
+    except Exception:
+        pass
+
     alive_f = os.path.join(CACHE, "alive.json")
     if os.path.exists(alive_f):
         try:
@@ -175,15 +250,19 @@ def pick_candidates():
 
     def vless_pri(item):
         link, delay = item
-        # Reality и RU-SNI первыми, так как они лучше всего проходят ТСПУ мобильных сетей
+        if not is_valid_vless(link):
+            return (999, delay)
+        lower = link.lower()
         is_reality = ("pbk=" in link or "security=reality" in link)
-        is_ru_sni = any(dom in link.lower() for dom in (".ru", "vk.com", "yandex.ru", "mail.ru", "gosuslugi.ru", "storage.yandex.net", "ads.x5.ru", "max.ru"))
+        is_ru_sni = any(dom in lower for dom in RU_WHITELIST_SNIS)
+        is_global_sni = any(dom in lower for dom in GLOBAL_WHITELIST_SNIS)
         a = sa._host_of(link)
         non_std_port = (a[1] != 443) if a else False
         pri = 0
-        if is_reality: pri += 3
-        if is_ru_sni: pri += 4
-        if non_std_port: pri += 2
+        if is_ru_sni: pri += 35
+        elif is_global_sni: pri += 20
+        if is_reality: pri += 25
+        if non_std_port: pri += 10
         return (-pri, delay)
 
     def hy2_pri(item):
@@ -203,8 +282,9 @@ def pick_candidates():
     groups["hy2"].sort(key=hy2_pri)
 
     picked, per_addr = [], {}
-    for f, budget in (("anytls", N_ANYTLS), ("hy2", N_HY2), ("vless", N_VLESS),
-                      ("trojan", N_TROJAN), ("ss", N_SS), ("tuic", N_TUIC)):
+    # Первыми отбираем VLESS и Shadowsocks — именно их поддерживает Keenetic Xray и не блокирует Yota
+    for f, budget in (("vless", N_VLESS), ("ss", N_SS), ("hy2", N_HY2),
+                      ("anytls", N_ANYTLS), ("trojan", N_TROJAN), ("tuic", N_TUIC)):
         taken = 0
         for link, delay in groups[f]:
             a = sa._host_of(link)
@@ -291,18 +371,24 @@ def pick_candidates():
             cands.append(l)
 
         def vless_cand_pri(l):
+            if not is_valid_vless(l):
+                return 999
+            lower = l.lower()
             is_reality = ("pbk=" in l or "security=reality" in l)
-            is_ru = any(dom in l.lower() for dom in (".ru", "vk.com", "yandex.ru", "mail.ru", "gosuslugi.ru", "storage.yandex.net", "ads.x5.ru", "max.ru"))
+            is_ru = any(dom in lower for dom in RU_WHITELIST_SNIS)
+            is_global = any(dom in lower for dom in GLOBAL_WHITELIST_SNIS)
             a = sa._host_of(l)
             is_non_443 = (a[1] != 443) if a else False
             pri = 0
-            if is_reality: pri += 10
-            if is_ru: pri += 20
-            if is_non_443: pri += 5
+            if is_ru: pri += 40
+            elif is_global: pri += 25
+            if is_reality: pri += 30
+            if is_non_443: pri += 10
             return -pri
 
+        cands = [l for l in cands if is_valid_vless(l)]
         cands.sort(key=vless_cand_pri)
-        check_batch = cands[:needed * 8]
+        check_batch = cands[:needed * 4]
         live_tcp = filter_live_tcp(check_batch)
         for l in live_tcp:
             a = sa._host_of(l)
@@ -728,6 +814,34 @@ def main():
         print(f"снимок прогона не сохранён: {e}")
     # 0.0 при speed_measured=True значит «мерили и не поехало» — такие ноды в
     # подписке бесполезны (именно так туда попали воркер-заглушки с 204).
+    # Обогащаем страны на N100 (0 байт мобильного трафика) и отсекаем российские выходы (RU)
+    geo_cache = sa._load_geo_cache() if hasattr(sa, "_load_geo_cache") else {}
+    allow_ru = os.environ.get("SUB_ALLOW_RU") == "1"
+    filtered_rows, dropped_ru = [], 0
+    for row in rows:
+        ip = (row.get("ip") or "").strip()
+        cc = str(row.get("cc") or "").strip().upper()
+        if (not cc or cc == "??") and ip and hasattr(sa, "_geo"):
+            g = sa._geo(ip, geo_cache)
+            cc = str(g.get("cc") or "").strip().upper()
+        if (not cc or cc == "??") and not ip and row.get("delay") and hasattr(sa, "_resolve"):
+            hp = sa._host_of(row.get("link", ""))
+            if hp and hp[0]:
+                ips = sa._resolve(hp[0])
+                if ips:
+                    g = sa._geo(ips[0], geo_cache)
+                    cc = str(g.get("cc") or "").strip().upper()
+        if cc and cc != "??":
+            row["cc"] = cc
+        if not allow_ru and cc == "RU":
+            dropped_ru += 1
+            continue
+        filtered_rows.append(row)
+    if hasattr(sa, "_save_geo_cache"):
+        sa._save_geo_cache(geo_cache)
+    if dropped_ru:
+        print(f"отфильтровано RU-выходов (Yota): {dropped_ru}")
+    rows = filtered_rows
     MIN_SPEED = float(os.environ.get("PI_MIN_SPEED", "0.03"))
     live = [x for x in rows if x.get("delay")
             and not (x.get("speed_measured") and (x.get("speed") or 0) < MIN_SPEED)]
@@ -761,20 +875,26 @@ def main():
         if is_live:
             hist[link] = {
                 "ts": now, "speed": sp, "delay": x.get("delay"),
-                "gemini": gem, "runs_ok": runs_ok, "runs_total": runs_total,
+                "gemini": gem, "cc": x.get("cc", ""), "ip": x.get("ip", ""),
+                "runs_ok": runs_ok, "runs_total": runs_total,
                 "consecutive_fails": 0, "score": sc
             }
         elif link in hist:
             hist[link]["runs_total"] = runs_total
             hist[link]["consecutive_fails"] = fails
             hist[link]["score"] = sc
-    hist = {k: v for k, v in hist.items() if now - v.get("ts", 0) < 7 * 86400 and v.get("consecutive_fails", 0) < 5}
+    hist = {k: v for k, v in hist.items()
+            if now - v.get("ts", 0) < 7 * 86400
+            and v.get("consecutive_fails", 0) < 5
+            and (allow_ru or str(v.get("cc", "")).upper() != "RU")}
     json.dump(hist, open(hist_p, "w"), ensure_ascii=False, indent=1)
     json.dump(rows, open(OUT, "w"), ensure_ascii=False, indent=1)
     tf = os.path.join(CACHE, "mobile_tested.json")
     hist_t = json.load(open(tf)) if os.path.exists(tf) else {}
     for x in rows:
         hist_t[x["link"]] = int(time.time())
+    for l in sb_nodes:
+        hist_t.setdefault(l, int(time.time()))
     json.dump(hist_t, open(tf, "w"))
     gem_ok = [x for x in live if x.get("gemini") == "ok"]
     print(f"из Yota живых: {len(live)} из {len(rows)} -> {OUT}")

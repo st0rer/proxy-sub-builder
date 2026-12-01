@@ -27,9 +27,10 @@ DELAY_STAGES = (
     ("http://cp.cloudflare.com/generate_204", 6, "cp-cf"),
 )
 QUIC_PROTOS = ("hy2", "hysteria2", "hysteria", "tuic")
-SPEED_URL = "https://speed.cloudflare.com/__down?bytes=500000"
-SPEED_TOP = int(os.environ.get("SPEED_TOP", "30"))
-BUDGET_MB = float(os.environ.get("BUDGET_MB", "20"))
+# Для Yota LTE (30-50 Мбит/с): 2.5 МБ даёт TCP выйти из Slow Start и измерить реальную скорость (3-6 МБ/с)
+SPEED_URL = os.environ.get("SPEED_URL", "https://speed.cloudflare.com/__down?bytes=2500000")
+SPEED_TOP = int(os.environ.get("SPEED_TOP", "15"))
+BUDGET_MB = float(os.environ.get("BUDGET_MB", "45"))
 DELAY_TIMEOUT = int(os.environ.get("DELAY_TIMEOUT", "7"))
 DNS_Q = bytes.fromhex("abcd01000001000000000000076578616d706c6503636f6d0000010001")
 
@@ -342,39 +343,56 @@ def main():
             print(f"  второй проход: {time.time()-t1:.0f} c, живых стало "
                   f"{sum(1 for r in rows if r['delay'])}", flush=True)
 
-        def fast_exit_ip(port):
-            """Быстрый запрос IP через api.ipify.org (1 запрос, тайм-аут 4с)."""
+        def fast_exit_info(port):
+            """Быстрый запрос выходного IP и страны через cdn-cgi/trace (~250 Б) с резервом ipify."""
+            try:
+                out = subprocess.run(["curl", "-s", "--max-time", "4", "--connect-timeout", "3",
+                                      "--socks5-hostname", f"127.0.0.1:{port}",
+                                      "http://cp.cloudflare.com/cdn-cgi/trace"],
+                                     capture_output=True, text=True, timeout=5)
+                if out.returncode == 0 and "ip=" in (out.stdout or ""):
+                    kv = dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
+                    ip = kv.get("ip", "").strip()
+                    cc = kv.get("loc", "").strip().upper()
+                    if ip:
+                        return ip, cc
+            except Exception:
+                pass
             try:
                 out = subprocess.run(["curl", "-s", "--max-time", "4", "--connect-timeout", "3",
                                       "--socks5-hostname", f"127.0.0.1:{port}",
                                       "https://api.ipify.org?format=json"],
                                      capture_output=True, text=True, timeout=5)
                 j = json.loads(out.stdout or "{}")
-                return j.get("ip") or ""
+                return (j.get("ip") or "").strip(), ""
             except Exception:
-                return ""
+                return "", ""
 
         live0 = [r for r in rows if r["delay"]]
         skip_gemini = os.environ.get("SKIP_GEMINI_GATE") == "1"
+        skip_exit_ip = os.environ.get("SKIP_EXIT_IP") == "1"
         need_exit_ip = os.environ.get("REQUIRE_EXIT_IP") == "1"
+        allow_ru = os.environ.get("ALLOW_RU") == "1"
 
-        # Объединяем проверку гейта Gemini и exit_ip в один параллельный проход:
-        # это экономит до 30-40 секунд и исключает дублирующие форки процессов на Pi 3.
+        # Объединяем проверку гейта Gemini и выходного IP/страны в один параллельный проход
         def verify_live(r):
             gres = check_gemini_gate(r["port"]) if not skip_gemini else "skip"
-            ip = fast_exit_ip(r["port"]) if need_exit_ip else ""
-            return {**r, "gemini": gres, "ip": ip}
+            ip, cc = ("", "") if skip_exit_ip else fast_exit_info(r["port"])
+            return {**r, "gemini": gres, "ip": ip, "cc": cc}
 
         if live0:
-            print(f"  проверка гейта Gemini/Antigravity для {len(live0)} живых нод…", flush=True)
+            print(f"  проверка гейта Gemini/Antigravity и выходного IP для {len(live0)} живых нод…", flush=True)
             t_gate = time.time()
             with cf.ThreadPoolExecutor(max_workers=par) as ex:
                 rows_live = list(ex.map(verify_live, live0))
             live_map = {r["name"]: r for r in rows_live}
             rows = [live_map.get(r["name"], r) for r in rows]
             gem_ok = sum(1 for r in rows_live if r.get("gemini") == "ok")
-            print(f"  гейт Gemini/Antigravity пройден: {gem_ok} из {len(live0)} ({time.time()-t_gate:.1f} c)", flush=True)
+            ru_cnt = sum(1 for r in rows_live if r.get("cc") == "RU")
+            print(f"  гейт Gemini/Antigravity пройден: {gem_ok} из {len(live0)}, RU-выходов: {ru_cnt} ({time.time()-t_gate:.1f} c)", flush=True)
 
+        if not allow_ru:
+            rows = [r for r in rows if r.get("cc") != "RU"]
         if need_exit_ip:
             rows = [r for r in rows if not r["delay"] or r.get("ip")]
         traffic = len(nodes) * 0.009
@@ -386,14 +404,14 @@ def main():
             if traffic >= BUDGET_MB:
                 print(f"  бюджет {BUDGET_MB} МБ исчерпан — скорость дальше не меряю", flush=True)
                 break
-            out = curl_probe(r["port"], SPEED_URL, 12, "%{speed_download}")
+            out = curl_probe(r["port"], SPEED_URL, 15, "%{speed_download}")
             try:
                 r["speed"] = round(float(out[0]) / 1e6, 2) if out else 0.0
                 r["speed_measured"] = True
             except ValueError:
                 r["speed"] = 0.0
                 r["speed_measured"] = True
-            traffic += 0.5
+            traffic += 2.5
             print(f"  скорость {r['speed']:>5.2f} МБ/с gemini={r.get('gemini', 'skip')}  {r['link'][:44]}", flush=True)
 
         json.dump(rows, open(out_f, "w"))
