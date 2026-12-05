@@ -119,5 +119,24 @@ proxies:
         self.assertIn("ShortB64", extracted_tg[0])
 
 
+    def test_fast_pass_bayesian_top_channels(self):
+        import fast_pass as fp
+        import tempfile, json
+        from unittest.mock import patch
+        tmp = tempfile.mkdtemp()
+        stats = {
+            "spam_chan": {"runs": 50, "links": 50000, "last_links": 50, "verified_alive": 0, "zero_runs": 0},
+            "quality_chan": {"runs": 20, "links": 500, "last_links": 0, "verified_alive": 25, "zero_runs": 4},
+            "dead_chan": {"runs": 10, "links": 100, "last_links": 0, "verified_alive": 0, "zero_runs": 5},
+        }
+        with open(os.path.join(tmp, "tg_stats.json"), "w", encoding="utf-8") as f:
+            json.dump(stats, f)
+        with patch("fast_pass.CACHE", tmp):
+            top = fp.top_channels(10)
+        self.assertIn("quality_chan", top)
+        self.assertNotIn("dead_chan", top)
+        self.assertEqual(top[0], "quality_chan")
+
+
 if __name__ == "__main__":
     unittest.main()

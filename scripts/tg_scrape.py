@@ -139,17 +139,24 @@ def channels(limit, stats):
             continue
     extra = list(load(DISCOVERED, {}).keys())
     names = sorted(set(names) | set(extra))
-    # канал, который DEAD_AFTER прогонов подряд ничего не дал, не тратим время
-    alive_names = [n for n in names if stats.get(n, {}).get("zero_runs", 0) < DEAD_AFTER]
+    # Доказанные каналы (verified_alive > 0) терпимее к тихим периодам
+    def _alive_chan(n):
+        st = stats.get(n, {})
+        cap = DEAD_AFTER * 2 if st.get("verified_alive", 0) > 0 else DEAD_AFTER
+        return st.get("zero_runs", 0) < cap
+
+    alive_names = [n for n in names if _alive_chan(n)]
 
     def priority(n):
         st = stats.get(n)
         if not st:
-            return 50.0 + random.random()  # новый канал — даем шанс
-        verified = st.get("verified_alive", 0)
-        last_l = st.get("last_links", 0)
-        zeros = st.get("zero_runs", 0)
-        return (verified * 200.0) + min(last_l, 30) - (zeros * 8.0) + random.random()
+            return 60.0 + random.random()  # новый канал — исследовательский бонус
+        verified = float(st.get("verified_alive", 0))
+        runs = max(float(st.get("runs", 1)), 1.0)
+        hit_rate = (verified + 0.5) / (runs + 2.0)
+        last_l = min(float(st.get("last_links", 0)), 30.0)
+        zeros = float(st.get("zero_runs", 0))
+        return (hit_rate * 250.0) + (verified * 25.0) + (last_l * 0.6) - (zeros * 6.0) + random.random()
 
     alive_names.sort(key=priority, reverse=True)
     return alive_names[:limit]
@@ -373,12 +380,17 @@ def main():
                 else:
                     rejected[name] = now
 
-    have = {l.strip() for l in open(OUT)} if os.path.exists(OUT) else set()
+    prev_list = [l.strip() for l in open(OUT) if l.strip()] if os.path.exists(OUT) else []
+    have = set(prev_list)
     new = [l for l in dict.fromkeys(all_links) if l not in have]
     os.makedirs(CACHE_DIR, exist_ok=True)
-    with open(OUT, "a") as f:
-        for l in new:
-            f.write(l + "\n")
+    # Храним скользящее окно свежих уникальных ссылок, чтобы не копить месячный мусор
+    max_web = int(os.environ.get("WEB_LINKS_MAX", "6000"))
+    merged_web = (prev_list + new)[-max_web:]
+    tmp_out = OUT + ".tmp"
+    with open(tmp_out, "w", encoding="utf-8") as f:
+        f.write("\n".join(merged_web) + ("\n" if merged_web else ""))
+    os.replace(tmp_out, OUT)
     save(STATE, state)
     save(STATS, stats)
     save(DISCOVERED, discovered)

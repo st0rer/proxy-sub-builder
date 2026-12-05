@@ -141,5 +141,15 @@ class TestMobilePushAndStats(unittest.TestCase):
         self.assertEqual(hist_t, {"vless://u@1.2.3.4:443#N1": 12345})
 
 
+    def test_is_valid_ss_2022_and_legacy(self):
+        import base64
+        import mobile_push as mp
+        self.assertTrue(mp.is_valid_ss("ss://2022-blake3-aes-256-gcm:abc=@1.2.3.4:8388#SS2022"))
+        b64_2022 = base64.b64encode(b"2022-blake3-chacha20-poly1305:secret").decode()
+        self.assertTrue(mp.is_valid_ss(f"ss://{b64_2022}@1.2.3.4:8388#SS2022B64"))
+        b64_rc4 = base64.b64encode(b"rc4-md5:pass").decode()
+        self.assertFalse(mp.is_valid_ss(f"ss://{b64_rc4}@1.2.3.4:8388#WeakRC4"))
+
+
 if __name__ == "__main__":
     unittest.main()

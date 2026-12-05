@@ -414,8 +414,31 @@ def main():
             traffic += 2.5
             print(f"  скорость {r['speed']:>5.2f} МБ/с gemini={r.get('gemini', 'skip')}  {r['link'][:44]}", flush=True)
 
+        # Проверка реальной передачи данных (16 КБ) для остальных живых нод вне SPEED_TOP:
+        # отлавливает ноды, которые пропускают только 204 (0 байт), но виснут под ТСПУ на 16 КБ.
+        rest_live = [r for r in live[SPEED_TOP:] if r.get("stage") != "body16k"]
+        if rest_live and os.environ.get("SKIP_16K_GATE") != "1" and traffic < BUDGET_MB:
+            def _chk16(r):
+                out = curl_probe(r["port"], "https://speed.cloudflare.com/__down?bytes=16384",
+                                 10, "%{http_code} %{size_download}")
+                code = out[0] if out else "000"
+                sz = int(float(out[1])) if len(out) > 1 else 0
+                return r, (code == "200" and sz >= 15000)
+
+            stalled = 0
+            with cf.ThreadPoolExecutor(max_workers=par) as ex:
+                for r, ok16 in ex.map(_chk16, rest_live):
+                    traffic += 0.016
+                    if not ok16:
+                        r["delay"] = 0
+                        r["stage"] = "stall16k"
+                        stalled += 1
+            if stalled:
+                print(f"  16KB-контроль отбросил залипающих (ТСПУ/заглушка): {stalled} из {len(rest_live)}", flush=True)
+
+        live_final = [r for r in rows if r["delay"]]
         json.dump(rows, open(out_f, "w"))
-        print(f"итог: {len(live)} из {len(nodes)} живых, трафик ≈ {traffic:.1f} МБ", flush=True)
+        print(f"итог: {len(live_final)} из {len(nodes)} живых, трафик ≈ {traffic:.1f} МБ", flush=True)
         return 0
     finally:
         proc.terminate()

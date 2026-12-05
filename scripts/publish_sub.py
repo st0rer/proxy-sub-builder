@@ -453,18 +453,59 @@ def main():
     links = kept
 
 
-    # Второй фильтр настоящим Xray-core: клиент пользователя именно на нём,
-    # и 5-10 % нод, живых для mihomo, в Xray не поднимаются.
-    if os.environ.get("SKIP_XRAY_GATE") != "1":
-        try:
-            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-            import xray_gate
-            gated, bad = xray_gate.gate(links)
-            if bad:
-                print(f"xray-фильтр отбросил {len(bad)}: " + "; ".join(f"{b[0][:22]}…({b[1][:28]})" for b in bad[:3]))
-            links = gated
-        except Exception as e:
-            print(f"xray-фильтр недоступен ({type(e).__name__}) — публикую после mihomo")
+    # Фильтр перед публикацией: по умолчанию sing-box (единое ядро проекта).
+    # Ноды, проверенные sing-box в текущем/свежем прогоне (< 2ч), не перепроверяем;
+    # проверяем только старые ссылки из extra_links(), чтобы мёртвые не зависали в подписке.
+    gate_engine = os.environ.get("GATE_ENGINE", "singbox").lower()
+    if os.environ.get("SKIP_XRAY_GATE") != "1" and gate_engine != "none":
+        if gate_engine == "xray":
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import xray_gate
+                gated, bad = xray_gate.gate(links)
+                if bad:
+                    print(f"xray-фильтр отбросил {len(bad)}: " + "; ".join(f"{b[0][:22]}…({b[1][:28]})" for b in bad[:3]))
+                links = gated
+            except Exception as e:
+                print(f"xray-фильтр недоступен ({type(e).__name__}) — публикую без гейта")
+        elif gate_engine == "singbox" and sbv is not None and os.path.exists(sbv.SB):
+            fresh_ok = set()
+            if src:
+                fresh_ok = {r["link"] for r in rows if r.get("delay") and r.get("link")}
+            else:
+                vf_p = os.path.join(CACHE, "verified.json")
+                if os.path.exists(vf_p) and time.time() - os.path.getmtime(vf_p) < 7200:
+                    try:
+                        fresh_ok = {v["link"] for v in json.load(open(vf_p, encoding="utf-8"))
+                                    if isinstance(v, dict) and v.get("link")}
+                    except Exception:
+                        pass
+            stale_cands = [l for l in links if l not in fresh_ok]
+            if stale_cands:
+                import subprocess, tempfile
+                tmp_gate = None
+                try:
+                    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tf:
+                        tf.write("\n".join(stale_cands) + "\n")
+                        tmp_gate = tf.name
+                    env_sb = dict(os.environ, NO_RECOVERY="1", SB_SPEED_TOP="0", SB_TIMEOUT="6", SB_PAR="16")
+                    rr = subprocess.run([sys.executable, os.path.join(SCRIPTS, "sb_verify.py"),
+                                         tmp_gate, str(len(stale_cands))],
+                                        capture_output=True, text=True, env=env_sb, timeout=300)
+                    alive_stale = {json.loads(ln)["link"] for ln in rr.stdout.splitlines()
+                                   if ln.strip().startswith("{") and json.loads(ln).get("alive")}
+                    dropped_stale = len(stale_cands) - len(alive_stale)
+                    if dropped_stale:
+                        print(f"sing-box гейт отбросил {dropped_stale} устаревших нод из {len(stale_cands)}")
+                    links = [l for l in links if l in fresh_ok or l in alive_stale]
+                except Exception as e:
+                    print(f"sing-box гейт пропущен ({type(e).__name__})")
+                finally:
+                    if tmp_gate:
+                        try:
+                            os.unlink(tmp_gate)
+                        except OSError:
+                            pass
 
     out_dir = os.environ.get("SUB_OUT") or OUT
     min_nodes = int(os.environ.get("SUB_MIN_NODES", "10"))
