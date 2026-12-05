@@ -146,8 +146,11 @@ class TestSbGen(unittest.TestCase):
         self.assertIn("googlevideo.com", video_rule.get("domain_suffix", []))
 
         # 4. Проверяем валидность сгенерированного конфига через реальный sing-box check (если бинарник есть)
-        import shutil, subprocess
-        sb_bin = shutil.which("sing-box") or (r"C:\Users\Storer\bin\sing-box.exe" if os.path.exists(r"C:\Users\Storer\bin\sing-box.exe") else None)
+        import shutil, subprocess, paths
+        _p_sb = paths.binary("sing-box")
+        sb_bin = shutil.which("sing-box") or (_p_sb if os.path.exists(_p_sb) else None) or (
+            r"C:\Users\Storer\bin\sing-box.exe" if os.path.exists(r"C:\Users\Storer\bin\sing-box.exe") else None
+        )
         if sb_bin:
             res = subprocess.run([sb_bin, "check", "-c", self.out_file], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"sing-box check failed: {res.stderr}")

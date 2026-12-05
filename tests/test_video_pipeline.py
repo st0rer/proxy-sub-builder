@@ -30,8 +30,10 @@ import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import sbgen
+import paths
 
-SB_BIN = shutil.which("sing-box") or (
+_p_sb = paths.binary("sing-box")
+SB_BIN = shutil.which("sing-box") or (_p_sb if os.path.exists(_p_sb) else None) or (
     r"C:\Users\Storer\bin\sing-box.exe" if os.path.exists(r"C:\Users\Storer\bin\sing-box.exe") else None
 )
 
@@ -152,6 +154,7 @@ class TestVideoPipeline(unittest.TestCase):
             # Connect request to real domain www.youtube.com:443
             target_host = b"www.youtube.com"
             s.sendall(b"\x05\x01\x00\x03" + bytes([len(target_host)]) + target_host + (443).to_bytes(2, "big"))
+            s.recv(16)  # drain SOCKS5 CONNECT reply
 
             # 3. Опрашиваем Clash API /connections (до 2 секунд на появление соединения)
             api_url = f"http://127.0.0.1:{clash_port}"
@@ -196,14 +199,22 @@ class TestVideoPipeline(unittest.TestCase):
             with urllib.request.urlopen(del_req) as del_resp:
                 self.assertEqual(del_resp.status, 204)
 
-            # 5. Проверяем, что сокет клиента действительно сброшен (RST)
+            # 5. Проверяем, что сокет клиента действительно закрыт или сброшен (EOF или RST)
             time.sleep(0.2)
+            closed_or_reset = False
             try:
-                with self.assertRaises((socket.error, ConnectionResetError, OSError)):
+                for _ in range(3):
                     s.sendall(b"GET /videoplayback HTTP/1.1\r\n\r\n")
-                    s.recv(1024)
+                    chunk = s.recv(1024)
+                    if chunk == b"":
+                        closed_or_reset = True
+                        break
+                    time.sleep(0.1)
+            except (socket.error, ConnectionResetError, BrokenPipeError, OSError):
+                closed_or_reset = True
             finally:
                 s.close()
+            self.assertTrue(closed_or_reset, "Сокет не был закрыт/сброшен после DELETE /connections")
         finally:
             proc.terminate()
             proc.wait()

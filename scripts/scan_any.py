@@ -186,6 +186,10 @@ RAW_BASE = "https://raw.githubusercontent.com/"
 
 sys.path.insert(0, paths.SCRIPT_DIR)
 import find_free_vpn as ffv  # переиспользуем парсеры vless/hy2 и yaml-рендер
+try:
+    import cache_db as cdb
+except Exception:
+    cdb = None
 
 
 # ------------------------------------------------------------------ утилиты
@@ -422,8 +426,21 @@ def collect():
     import html
     os.makedirs(RAW, exist_ok=True)
     os.makedirs(CACHE, exist_ok=True)
+    db = cdb.CollectorDB() if cdb is not None else None
     links = set()
     all_src = list(SOURCES.items()) + list(daily_sources().items()) + list(dynamic_community_sources().items())
+
+    if db is not None:
+        filtered_src = []
+        skipped_dead = 0
+        for name, path in all_src:
+            if db.is_dead_source(name):
+                skipped_dead += 1
+                continue
+            filtered_src.append((name, path))
+        if skipped_dead:
+            print(f"карантин мёртвых источников: пропущено {skipped_dead} (404/таймауты за прошлые прогоны)")
+        all_src = filtered_src
 
     import hashlib
     def fetch_source(item):
@@ -438,7 +455,8 @@ def collect():
             return name, b"", str(e)
 
     try:
-        src_stats = json.load(open(SRC_STATS_F, encoding="utf-8"))
+        with open(SRC_STATS_F, encoding="utf-8") as f:
+            src_stats = json.load(f)
     except Exception:
         src_stats = {}
     good_learned_sources = {
@@ -446,6 +464,8 @@ def collect():
         if isinstance(v, dict) and v.get("verified", 0) > 0
         and (v.get("verified", 0) / max(1, v.get("tested", 1))) >= 0.01
     }
+    ucb_weights = db.get_ucb_source_weights("home", [n for n, _ in all_src]) if db is not None else {}
+    bloater_cap = int(os.environ.get("SCAN_BLOATER_CAP", "350"))
     tier1_raw = set()
     link_sources = {}
     seen_hashes = set()
@@ -453,14 +473,25 @@ def collect():
         for name, raw, err in ex.map(fetch_source, all_src):
             if err:
                 print(f"{name:14} ERR {err[:60]}")
+                if db is not None and ("404" in err or "timed out" in err.lower()):
+                    db.mark_source_status(name, False, err)
                 continue
+            if db is not None:
+                db.mark_source_status(name, True)
             h = hashlib.sha256(raw).hexdigest()
             if h in seen_hashes:
                 print(f"{name:14} {len(raw):>9}B (duplicate mirror skipped)")
                 continue
             seen_hashes.add(h)
-            open(os.path.join(RAW, name + ".txt"), "wb").write(raw)
+            with open(os.path.join(RAW, name + ".txt"), "wb") as rf:
+                rf.write(raw)
             found = extract_raw_links(raw)
+            # Ограничиваем "шумные" фиды (0% отдачи на >=150 тестов), чтобы они не забивали 70% базы
+            if ucb_weights.get(name, {}).get("bloater") and len(found) > bloater_cap:
+                found_list = sorted(found)
+                rnd_b = random.Random(int(time.time() // 3600))
+                rnd_b.shuffle(found_list)
+                found = set(found_list[:bloater_cap])
             is_t1 = name in TIER1_SOURCES or name in good_learned_sources
             for fl in found:
                 norm_fl = ffv.normalize_link(html.unescape(re.split(r"#", fl)[0]))
@@ -473,7 +504,8 @@ def collect():
     # ссылки со сайтов-каталогов и tg_scrape (хвост web_links.txt — самые свежие посты)
     WEB_F = os.path.join(paths.CACHE, "web_links.txt")
     if os.path.exists(WEB_F):
-        web_lines = [html.unescape(l.strip()) for l in open(WEB_F, encoding="utf-8", errors="ignore") if l.strip()]
+        with open(WEB_F, encoding="utf-8", errors="ignore") as wf:
+            web_lines = [html.unescape(l.strip()) for l in wf if l.strip()]
         print(f"{'web_scrape':14} {'':>9} links={len(set(web_lines))}")
         links |= set(web_lines)
         for wl in web_lines[-3000:]:
@@ -488,13 +520,25 @@ def collect():
     links = [l for l in sorted(links) if l.split("://")[0] in ALLOWED]
     before = len(links)
     links = dedupe_connections(links, drop_unparseable=True)
-    print(f"дедуп по конечной точке: {before} -> {len(links)}")
+    print(f"дедуп и валидация: {before} -> {len(links)}")
     link_set = set(links)
     tier1_links = sorted(tier1_raw & link_set)
     link_sources = {k: v for k, v in link_sources.items() if k in link_set}
-    json.dump(sorted(links), open(LINKS_F, "w"))
-    json.dump(tier1_links, open(TIER1_F, "w"))
-    json.dump(link_sources, open(LINK_SRC_F, "w"))
+    if db is not None:
+        db_rows = []
+        for u in links:
+            hp = _host_of(u)
+            h_val, p_val = (hp[0], int(hp[1])) if hp else ("", 0)
+            db_rows.append((u, u.split("://", 1)[0], h_val, p_val, cdb.net24_of(h_val),
+                            link_sources.get(u, ""), u in tier1_raw))
+        db.upsert_links(db_rows)
+        db.close()
+    with open(LINKS_F, "w", encoding="utf-8") as f:
+        json.dump(sorted(links), f)
+    with open(TIER1_F, "w", encoding="utf-8") as f:
+        json.dump(tier1_links, f)
+    with open(LINK_SRC_F, "w", encoding="utf-8") as f:
+        json.dump(link_sources, f)
     print("unique:", len(links), f"(tier1={len(tier1_links)})", dict(collections.Counter(l.split('://')[0] for l in links)))
 
 
@@ -581,8 +625,10 @@ def dedupe_connections(links, drop_unparseable=False):
             continue
         ip = hostmap.get(hp[0], hp[0])
         p = ffv.link_to_proxy(l, "x")
-        if drop_unparseable and not p:
-            continue
+        if drop_unparseable:
+            p = sanitize_proxy(p) if p else None
+            if not p:
+                continue
         p = p or {}
         ws = p.get("ws-opts") or {}
         grpc = p.get("grpc-opts") or {}
@@ -838,7 +884,7 @@ def run_chunk_sb(links, idx, mixed=7891, api_port=9098):
 
 
 def is_useless_candidate(link, for_singbox=True):
-    """Быстрый отсев заведомо нерабочих/неподдерживаемых кандидатов до сокетов."""
+    """Быстрый отсев заведомо нерабочих/неподдерживаемых кандидатов и CDN-витрин до сокетов."""
     low = link.lower()
     if link.startswith("vless://"):
         if "security=none" in low:
@@ -849,6 +895,10 @@ def is_useless_candidate(link, for_singbox=True):
             return True
     if any(f"sni={b}" in low or f"host={b}" in low for b in TRAP_SNIS):
         return True
+    if cdb is not None:
+        hp = _host_of(link)
+        if hp and cdb.is_trap_host(hp[0]):
+            return True
     return False
 
 
@@ -919,30 +969,42 @@ def latency(n_vless=1400):
     vless = [l for l in links if l.startswith("vless://")]
 
     # Ротация + приоритет источников: Tier 1 (проверенные/свежие TG) непроверенные первыми
-    recently_tested = set()
+    db = cdb.CollectorDB() if cdb is not None else None
+    recently_tested = db.recent_tested("home", 7 * 86400) if db is not None else set()
     if os.path.exists(TESTED_F):
         try:
-            recently_tested = set(json.load(open(TESTED_F)))
+            with open(TESTED_F, encoding="utf-8") as tf:
+                recently_tested |= set(json.load(tf))
         except Exception:
             pass
     tier1_set = set()
     if os.path.exists(TIER1_F):
         try:
-            tier1_set = set(json.load(open(TIER1_F)))
+            with open(TIER1_F, encoding="utf-8") as t1f:
+                tier1_set = set(json.load(t1f))
         except Exception:
             pass
+    link_src_map = {}
+    if os.path.exists(LINK_SRC_F):
+        try:
+            with open(LINK_SRC_F, encoding="utf-8") as lsf:
+                link_src_map = json.load(lsf)
+        except Exception:
+            pass
+    ucb_weights = db.get_ucb_source_weights("home", set(link_src_map.values())) if db is not None else {}
 
     rnd = random.Random(int(time.time() // 3600))
     def sort_untested_first(lst):
-        t1_new = [x for x in lst if x in tier1_set and x not in recently_tested]
-        t1_old = [x for x in lst if x in tier1_set and x in recently_tested]
-        g_new = [x for x in lst if x not in tier1_set and x not in recently_tested]
-        g_old = [x for x in lst if x not in tier1_set and x in recently_tested]
-        for grp in (t1_new, t1_old, g_new, g_old):
-            rnd.shuffle(grp)
-        return t1_new + g_new + t1_old + g_old
+        def item_key(x):
+            base = x.split("#", 1)[0]
+            src = link_src_map.get(base) or link_src_map.get(x) or ""
+            ucb = float(ucb_weights.get(src, {}).get("score", 0.2)) if src else 0.2
+            is_t1 = 1 if x in tier1_set else 0
+            is_new = 1 if x not in recently_tested else 0
+            return (is_new, is_t1, round(ucb, 2), rnd.random())
+        return sorted(lst, key=item_key, reverse=True)
 
-    max_hy2 = int(os.environ.get("SCAN_MAX_HY2", "500"))
+    max_hy2 = int(os.environ.get("SCAN_MAX_HY2", "200"))
     hy2 = diverse_cap(sort_untested_first(hy2), per_addr=1, per_net=3)[:max_hy2]
     rare = diverse_cap(sort_untested_first(rare), per_addr=2, per_net=4)
     vless = sort_untested_first(vless)
@@ -961,46 +1023,63 @@ def latency(n_vless=1400):
     per2 = max(80, n_vless // 8)
     tjs = t_ss[:per2] + t_tr[:per2] + t_vm[:max(40, per2 // 2)]
 
-    def _tcp_precheck(tcp_links, timeout=1.2, workers=150):
-        import socket, concurrent.futures as cf
+    # Квотируем известные RU-хосты до скана, чтобы не забить 90% бюджета, но сохранить RU для countries/RU.txt
+    if cdb is not None:
+        max_ru_host = int(os.environ.get("SCAN_MAX_RU_HOST", "80"))
+        def _cap_ru(seq):
+            kept_r, ru_n = [], 0
+            for x in seq:
+                hp = _host_of(x)
+                g = cdb.geoip_lookup(hp[0]) if hp and re.match(r"^\d+\.\d+\.\d+\.\d+$", hp[0]) else {}
+                if g.get("cc") == "RU":
+                    if ru_n >= max_ru_host // 4:
+                        continue
+                    ru_n += 1
+                kept_r.append(x)
+            return kept_r
+        br = _cap_ru(br)
+        bw = _cap_ru(bw)
+        t_ss = _cap_ru(t_ss)
+
+    def _sni_of(l):
+        p = ffv.link_to_proxy(l, "x") or {}
+        return p.get("servername") or p.get("sni") or ""
+
+    def _fast_precheck(tcp_links):
         if not tcp_links or os.environ.get("SKIP_TCP_PRECHECK") == "1":
             return tcp_links
+        t_pre = time.time()
+        do_tls = os.environ.get("SKIP_TLS_PRECHECK") != "1"
+        if cdb is not None and os.environ.get("SCAN_ASYNC_PREFILTER", "1") == "1":
+            kept = cdb.async_tcp_tls_prefilter(
+                tcp_links, _host_of, sni_of_fn=_sni_of,
+                check_tls=do_tls, tcp_timeout=1.2, tls_timeout=1.6, concurrency=256,
+            )
+            print(f"Async TCP+TLS предфильтр: {len(kept)}/{len(tcp_links)} за {time.time()-t_pre:.1f}s", flush=True)
+            return kept
+        import socket, concurrent.futures as cf
         def _ok(l):
             hp = _host_of(l)
             if not hp or not hp[0] or not hp[1]:
                 return None
             try:
-                socket.create_connection(hp, timeout=timeout).close()
+                socket.create_connection(hp, timeout=1.2).close()
                 return l
             except Exception:
                 return None
-        t_tcp = time.time()
-        with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+        with cf.ThreadPoolExecutor(max_workers=150) as ex:
             kept = [r for r in ex.map(_ok, tcp_links) if r]
-        print(f"TCP-предфильтр: {len(kept)}/{len(tcp_links)} открытых портов за {time.time()-t_tcp:.1f}s", flush=True)
-        return kept
-
-    def _tls_precheck(tcp_links, workers=80):
-        import concurrent.futures as cf
-        if not tcp_links or os.environ.get("SKIP_TLS_PRECHECK") == "1":
-            return tcp_links
-        t_tls = time.time()
-        with cf.ThreadPoolExecutor(max_workers=workers) as ex:
-            flags = list(ex.map(tls_handshake_ok, tcp_links))
-        kept = [l for l, ok in zip(tcp_links, flags) if ok]
-        if len(kept) < len(tcp_links):
-            print(f"TLS-предфильтр: {len(kept)}/{len(tcp_links)} за {time.time()-t_tls:.1f}s", flush=True)
+        print(f"TCP-предфильтр: {len(kept)}/{len(tcp_links)} за {time.time()-t_pre:.1f}s", flush=True)
         return kept
 
     precheck_pool = []
     if only:
         cand = links
     elif runner == run_chunk_sb:
-        per_tcp = max(700, n_vless // 2)
-        tcp_raw = bg[:per_tcp] + bw[:per_tcp] + br[:per_tcp] + bo[:per_tcp] + t_ss[:per_tcp] + t_tr[:per_tcp] + t_vm[:max(200, per_tcp // 3)]
+        per_tcp = max(800, int(n_vless * 0.65))
+        tcp_raw = bw[:per_tcp] + t_ss[:per_tcp] + br[:per_tcp] + bo[:per_tcp] + t_tr[:per_tcp] + bg[:per_tcp // 2] + t_vm[:max(150, per_tcp // 4)]
         precheck_pool = list(tcp_raw)
-        tcp_live = _tcp_precheck(tcp_raw)
-        tls_live = _tls_precheck(tcp_live)
+        tls_live = _fast_precheck(tcp_raw)
         cand = hy2 + rare + tls_live[:max(n_vless, 1400)]
     else:
         cand = hy2 + rare + bx[:per] + bg[:per] + bw[:per] + br[:per] + bo[:per] + tjs
@@ -1023,10 +1102,16 @@ def latency(n_vless=1400):
             r = {}
         alive.update(r)
         print(f"chunk {i // CH}: {len(r)} alive за {time.time() - t0:.0f}s", flush=True)
-    json.dump(alive, open(ALIVE_F, "w"), indent=1)
-    # что вообще тестировали: publish_sub по этому списку понимает, какие ноды
-    # из прошлой подписки реально умерли, а какие просто не попали в прогон
-    json.dump(sorted(set(cand) | set(precheck_pool)), open(TESTED_F, "w"))
+    with open(ALIVE_F, "w", encoding="utf-8") as af:
+        json.dump(alive, af, indent=1)
+    # Ограничиваем размер TESTED_F актуальным окном, чтобы не пух до сотен тысяч строк
+    tested_now = sorted(set(cand) | set(precheck_pool))
+    with open(TESTED_F, "w", encoding="utf-8") as tf_out:
+        json.dump(tested_now, tf_out)
+    if db is not None:
+        db.mark_tested("home", tested_now, ok_urls=alive.keys())
+        db.record_source_outcomes(link_src_map, tested_now, alive_urls=alive.keys(), scope="home")
+        db.close()
     print("ALIVE:", len(alive))
 
 
@@ -1203,6 +1288,12 @@ def _geo(ip, cache=None):
         e = cache[ip]
         if e.get("cc") and e["cc"] != "??":
             return {"cc": e["cc"], "city": e.get("city", ""), "isp": e.get("isp", "")}
+    mmdb_res = cdb.geoip_lookup(ip) if cdb is not None else {}
+    if mmdb_res.get("cc"):
+        res = {"cc": mmdb_res["cc"], "city": mmdb_res.get("city", ""), "isp": mmdb_res.get("isp", "")}
+        if cache is not None:
+            cache[ip] = {**res, "ts": int(time.time())}
+        return res
     for url, parse in (
         (f"https://ipinfo.io/{ip}/json", lambda j: {"cc": j.get("country") or "??", "city": j.get("city") or "", "isp": j.get("org") or ""}),
         (f"https://api.ip.sb/geoip/{ip}", lambda j: {"cc": j.get("country_code") or "??", "city": j.get("city") or "", "isp": j.get("organization") or ""}),
@@ -1596,19 +1687,32 @@ def verify(n=45):
         if isinstance(v, dict) and str(v.get("cc", "")).upper() in skip_ccs:
             hist.pop(l, None)
             pruned += 1
-    json.dump(hist, open(HIST_F, "w"), ensure_ascii=False)
+    # Приводим старые float-записи history.json к единой dict-схеме
+    for lk in list(hist):
+        if not isinstance(hist[lk], dict):
+            hist[lk] = cdb.normalize_history_entry(hist[lk]) if cdb is not None else {
+                "ts": float(hist[lk] or 0), "runs_ok": 1, "runs_total": 1, "consecutive_fails": 0
+            }
+    with open(HIST_F, "w", encoding="utf-8") as hf:
+        json.dump(hist, hf, ensure_ascii=False)
     try:
-        lsrc = json.load(open(LINK_SRC_F)) if os.path.exists(LINK_SRC_F) else {}
-        sstats = json.load(open(SRC_STATS_F)) if os.path.exists(SRC_STATS_F) else {}
+        lsrc = json.load(open(LINK_SRC_F, encoding="utf-8")) if os.path.exists(LINK_SRC_F) else {}
+        sstats = json.load(open(SRC_STATS_F, encoding="utf-8")) if os.path.exists(SRC_STATS_F) else {}
         for l in tested_links:
-            sname = lsrc.get(l)
+            sname = lsrc.get(l) or lsrc.get(l.split("#", 1)[0])
             if not sname:
                 continue
             st = sstats.setdefault(sname, {"tested": 0, "verified": 0})
             st["tested"] = int(st.get("tested", 0)) + 1
             if l in ok_by_link:
                 st["verified"] = int(st.get("verified", 0)) + 1
-        json.dump(sstats, open(SRC_STATS_F, "w"), ensure_ascii=False, indent=1)
+        with open(SRC_STATS_F, "w", encoding="utf-8") as sf:
+            json.dump(sstats, sf, ensure_ascii=False, indent=1)
+        if cdb is not None:
+            db = cdb.CollectorDB()
+            db.sync_history("home", hist)
+            db.record_source_outcomes(lsrc, tested_links, verified_urls=ok_by_link.keys(), scope="home")
+            db.close()
     except Exception:
         pass
     print(f"verified: {len(out)} (перепроверено из старых: {len(stale_picked)}, удалено мёртвых/RU из history: {pruned})")

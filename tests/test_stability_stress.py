@@ -26,8 +26,10 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import sbgen
+import paths
 
-SB_BIN = shutil.which("sing-box") or (
+_p_sb = paths.binary("sing-box")
+SB_BIN = shutil.which("sing-box") or (_p_sb if os.path.exists(_p_sb) else None) or (
     r"C:\Users\Storer\bin\sing-box.exe" if os.path.exists(r"C:\Users\Storer\bin\sing-box.exe") else None
 )
 
