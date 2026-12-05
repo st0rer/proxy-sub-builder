@@ -49,5 +49,27 @@ class TestDedup(unittest.TestCase):
         self.assertEqual(len(deduped), 2)
 
 
+    def test_is_useless_candidate_and_diverse_cap(self):
+        self.assertTrue(sa.is_useless_candidate("vless://u@1.2.3.4:443?security=none", for_singbox=True))
+        self.assertTrue(sa.is_useless_candidate("vless://u@1.2.3.4:443?security=reality&sni=gosuslugi.ru", for_singbox=True))
+        self.assertTrue(sa.is_useless_candidate("vless://u@1.2.3.4:443?security=tls&type=xhttp&sni=example.com", for_singbox=True))
+        self.assertFalse(sa.is_useless_candidate("vless://u@1.2.3.4:443?security=reality&sni=apple.com", for_singbox=True))
+
+        # 5 links in same /24, 3 on same ip:port -> per_addr=2, per_net=3 caps to 3
+        links = [
+            "vless://a@10.20.30.1:443",
+            "vless://b@10.20.30.1:443",
+            "vless://c@10.20.30.1:443",
+            "vless://d@10.20.30.2:443",
+            "vless://e@10.20.30.3:443",
+            "vless://f@10.20.31.1:443",
+        ]
+        capped = sa.diverse_cap(links, per_addr=2, per_net=3)
+        self.assertEqual(len(capped), 4)
+        self.assertNotIn("vless://c@10.20.30.1:443", capped)
+        self.assertNotIn("vless://e@10.20.30.3:443", capped)
+        self.assertIn("vless://f@10.20.31.1:443", capped)
+
+
 if __name__ == "__main__":
     unittest.main()

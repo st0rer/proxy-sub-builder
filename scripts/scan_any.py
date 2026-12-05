@@ -29,10 +29,26 @@ CACHE = paths.CACHE
 RAW = os.path.join(CACHE, "raw")
 RESULTS = paths.OUT
 LINKS_F = os.path.join(CACHE, "all_links.json")
+TIER1_F = os.path.join(CACHE, "tier1_links.json")
+LINK_SRC_F = os.path.join(CACHE, "link_sources.json")
+SRC_STATS_F = os.path.join(CACHE, "source_stats.json")
 ALIVE_F = os.path.join(CACHE, "alive.json")
 TESTED_F = os.path.join(CACHE, "tested.json")
 VERIFIED_F = os.path.join(CACHE, "verified.json")
 HIST_F = os.path.join(CACHE, "history.json")   # link -> время последней успешной проверки
+
+TIER1_SOURCES = {
+    "au1rxx_v1", "au1rxx_v2", "au1rxx_v3", "au1rxx_hy2", "au1rxx_vless", "au1rxx_trojan",
+    "byewhitelists", "flat447_white", "kort_ss", "kort_vless", "kort_runsni",
+    "kort_clean_hy2", "kort_ru_hy2", "kort_ru_ss", "igareck_ru", "igareck_ss",
+    "igareck_mobile", "igareck_wl", "tgparse", "web_scrape",
+}
+TRAP_SNIS = (
+    "gosuslugi.ru", "nalog.ru", "sberbank.ru", "online.sberbank.ru", "vtb.ru",
+    "tbank.ru", "t-bank.ru", "tinkoff.ru", "vk.com", "ok.ru", "yandex.ru", "ya.ru",
+    "mail.ru", "mts.ru", "megafon.ru", "beeline.ru", "tele2.ru", "rt.ru",
+    "ozon.ru", "wildberries.ru", "avito.ru", "kinopoisk.ru", "rutube.ru",
+)
 
 GROUP = "SCAN"
 TEST_URL = os.environ.get("TEST_URL", "https://www.gstatic.com/generate_204")
@@ -421,6 +437,17 @@ def collect():
         except Exception as e:
             return name, b"", str(e)
 
+    try:
+        src_stats = json.load(open(SRC_STATS_F, encoding="utf-8"))
+    except Exception:
+        src_stats = {}
+    good_learned_sources = {
+        k for k, v in src_stats.items()
+        if isinstance(v, dict) and v.get("verified", 0) > 0
+        and (v.get("verified", 0) / max(1, v.get("tested", 1))) >= 0.01
+    }
+    tier1_raw = set()
+    link_sources = {}
     seen_hashes = set()
     with cf.ThreadPoolExecutor(max_workers=16) as ex:
         for name, raw, err in ex.map(fetch_source, all_src):
@@ -434,16 +461,25 @@ def collect():
             seen_hashes.add(h)
             open(os.path.join(RAW, name + ".txt"), "wb").write(raw)
             found = extract_raw_links(raw)
+            is_t1 = name in TIER1_SOURCES or name in good_learned_sources
+            for fl in found:
+                norm_fl = ffv.normalize_link(html.unescape(re.split(r"#", fl)[0]))
+                link_sources.setdefault(norm_fl, name)
+                if is_t1:
+                    tier1_raw.add(norm_fl)
             links |= found
             print(f"{name:14} {len(raw):>9}B links={len(found)}")
 
-    # ссылки со сайтов-каталогов (bin/scrape_web.py через Scrapling): их нет
-    # в GitHub-списках, а часть сайтов отдаёт ключи только в HTML
+    # ссылки со сайтов-каталогов и tg_scrape (хвост web_links.txt — самые свежие посты)
     WEB_F = os.path.join(paths.CACHE, "web_links.txt")
     if os.path.exists(WEB_F):
-        web = {html.unescape(l.strip()) for l in open(WEB_F) if l.strip()}
-        print(f"{'web_scrape':14} {'':>9} links={len(web)}")
-        links |= web
+        web_lines = [html.unescape(l.strip()) for l in open(WEB_F, encoding="utf-8", errors="ignore") if l.strip()]
+        print(f"{'web_scrape':14} {'':>9} links={len(set(web_lines))}")
+        links |= set(web_lines)
+        for wl in web_lines[-3000:]:
+            norm_wl = ffv.normalize_link(re.split(r"#", wl)[0])
+            link_sources.setdefault(norm_wl, "web_scrape")
+            tier1_raw.add(norm_wl)
     # хвосты после '#' — это чужие ссылки/эмодзи, они ломают YAML: отрезаем
     links = {re.split(r"#", l)[0] for l in links}
     links = {ffv.normalize_link(html.unescape(l)) for l in links}   # чиним перепутанные схемы
@@ -453,8 +489,13 @@ def collect():
     before = len(links)
     links = dedupe_connections(links, drop_unparseable=True)
     print(f"дедуп по конечной точке: {before} -> {len(links)}")
+    link_set = set(links)
+    tier1_links = sorted(tier1_raw & link_set)
+    link_sources = {k: v for k, v in link_sources.items() if k in link_set}
     json.dump(sorted(links), open(LINKS_F, "w"))
-    print("unique:", len(links), dict(collections.Counter(l.split('://')[0] for l in links)))
+    json.dump(tier1_links, open(TIER1_F, "w"))
+    json.dump(link_sources, open(LINK_SRC_F, "w"))
+    print("unique:", len(links), f"(tier1={len(tier1_links)})", dict(collections.Counter(l.split('://')[0] for l in links)))
 
 
 def _host_of(link):
@@ -796,6 +837,65 @@ def run_chunk_sb(links, idx, mixed=7891, api_port=9098):
     return res
 
 
+def is_useless_candidate(link, for_singbox=True):
+    """Быстрый отсев заведомо нерабочих/неподдерживаемых кандидатов до сокетов."""
+    low = link.lower()
+    if link.startswith("vless://"):
+        if "security=none" in low:
+            return True
+        if not ("pbk=" in low or "security=reality" in low or "security=tls" in low or "tls" in low):
+            return True
+        if for_singbox and any(x in low for x in ("type=xhttp", "type=splithttp", "type=kcp", "type=quic")):
+            return True
+    if any(f"sni={b}" in low or f"host={b}" in low for b in TRAP_SNIS):
+        return True
+    return False
+
+
+def diverse_cap(links, per_addr=2, per_net=4):
+    """Ограничивает число кандидатов с одного ip:port и одной /24 подсети."""
+    addr_cnt, net_cnt, out = {}, {}, []
+    for l in links:
+        hp = _host_of(l)
+        if not hp:
+            continue
+        if addr_cnt.get(hp, 0) >= per_addr:
+            continue
+        h = hp[0]
+        parts = h.split(".")
+        net = ".".join(parts[:3]) if len(parts) == 4 and all(x.isdigit() for x in parts) else h
+        if net_cnt.get(net, 0) >= per_net:
+            continue
+        addr_cnt[hp] = addr_cnt.get(hp, 0) + 1
+        net_cnt[net] = net_cnt.get(net, 0) + 1
+        out.append(l)
+    return out
+
+
+def tls_handshake_ok(link, timeout=1.5):
+    """Лёгкий TLS-хендшейк для обычных TLS-протоколов (без reality и ss), отсекает фейковые/мертвые порты."""
+    import socket, ssl
+    low = link.lower()
+    if not link.startswith(("trojan://", "anytls://", "vless://")):
+        return True
+    if link.startswith("vless://") and ("security=reality" in low or "pbk=" in low or "security=tls" not in low):
+        return True
+    hp = _host_of(link)
+    if not hp or not hp[0] or not hp[1]:
+        return False
+    p = ffv.link_to_proxy(link, "x") or {}
+    sni = p.get("servername") or p.get("sni") or hp[0]
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        with socket.create_connection((hp[0], int(hp[1])), timeout=timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname=sni):
+                return True
+    except Exception:
+        return False
+
+
 def latency(n_vless=1400):
     links = [re.split(r"#", l)[0] for l in json.load(open(LINKS_F))]
     # SCAN_ONLY=hy2 — весь бюджет теста уходит на один протокол.
@@ -807,55 +907,60 @@ def latency(n_vless=1400):
                 if only in ("hy2", "hysteria2", "hysteria") else (only + "://",))
         links = [l for l in links if l.startswith(pref)]
         print(f"SCAN_ONLY={only}: осталось {len(links)} ссылок")
+    runner = run_chunk_sb if (SCAN_ENGINE == "singbox" and os.path.exists(SB_BIN)) else run_chunk
+    use_sb = (runner == run_chunk_sb)
+    before_junk = len(links)
+    links = [l for l in links if not is_useless_candidate(l, for_singbox=use_sb)]
+    if before_junk > len(links):
+        print(f"отсев мусора/ловушек до скана: -{before_junk - len(links)} -> {len(links)}", flush=True)
+
     hy2 = [l for l in links if l.startswith(("hy2://", "hysteria2://", "hysteria://"))]
     rare = [l for l in links if l.startswith(("anytls://", "tuic://", "juicity://"))]
     vless = [l for l in links if l.startswith("vless://")]
-    reality = [l for l in vless if "security=reality" in l]
-    plain = [l for l in vless if "security=reality" not in l]
 
-    # Ротация пула: отдаем приоритет ранее не проверенным нодам, чтобы вся база
-    # (33k+ ссылок) циклически проверялась, а не застревала на одном seed(7) срезе
+    # Ротация + приоритет источников: Tier 1 (проверенные/свежие TG) непроверенные первыми
     recently_tested = set()
     if os.path.exists(TESTED_F):
         try:
             recently_tested = set(json.load(open(TESTED_F)))
         except Exception:
             pass
+    tier1_set = set()
+    if os.path.exists(TIER1_F):
+        try:
+            tier1_set = set(json.load(open(TIER1_F)))
+        except Exception:
+            pass
 
     rnd = random.Random(int(time.time() // 3600))
     def sort_untested_first(lst):
-        untested = [x for x in lst if x not in recently_tested]
-        tested = [x for x in lst if x in recently_tested]
-        rnd.shuffle(untested)
-        rnd.shuffle(tested)
-        return untested + tested
+        t1_new = [x for x in lst if x in tier1_set and x not in recently_tested]
+        t1_old = [x for x in lst if x in tier1_set and x in recently_tested]
+        g_new = [x for x in lst if x not in tier1_set and x not in recently_tested]
+        g_old = [x for x in lst if x not in tier1_set and x in recently_tested]
+        for grp in (t1_new, t1_old, g_new, g_old):
+            rnd.shuffle(grp)
+        return t1_new + g_new + t1_old + g_old
 
-    # Важно: применяем ротацию (непроверенные первыми + shuffle) именно к vless/hy2/rare,
-    # иначе стратификация ниже срабатывает по алфавиту и крутит одни и те же первые 280 нод!
-    hy2 = sort_untested_first(hy2)
-    rare = sort_untested_first(rare)
+    max_hy2 = int(os.environ.get("SCAN_MAX_HY2", "500"))
+    hy2 = diverse_cap(sort_untested_first(hy2), per_addr=1, per_net=3)[:max_hy2]
+    rare = diverse_cap(sort_untested_first(rare), per_addr=2, per_net=4)
     vless = sort_untested_first(vless)
-    # Стратификация по транспорту: приоритет reality-over-raw-TCP устарел (с февраля 2026
-    # ТСПУ морозит именно его после ~16 КБ), поэтому берём квоты по каждому транспорту.
     def has(l, *needles):
         return any(n in l for n in needles)
     bx = [l for l in vless if has(l, "type=xhttp")]
-    bg = [l for l in vless if has(l, "type=grpc")]
-    bw = [l for l in vless if has(l, "type=ws", "type=httpupgrade")]
-    br = [l for l in vless if ("security=reality" in l and has(l, "type=tcp", "type=raw")) or
-          ("security=reality" in l and "type=" not in l)]
-    bo = [l for l in vless if l not in bx and l not in bg and l not in bw and l not in br]
+    bg = diverse_cap([l for l in vless if has(l, "type=grpc")], per_addr=2, per_net=4)
+    bw = diverse_cap([l for l in vless if has(l, "type=ws", "type=httpupgrade")], per_addr=2, per_net=4)
+    br = diverse_cap([l for l in vless if ("security=reality" in l and has(l, "type=tcp", "type=raw")) or
+                      ("security=reality" in l and "type=" not in l)], per_addr=2, per_net=4)
+    bo = diverse_cap([l for l in vless if l not in bx and l not in bg and l not in bw and l not in br], per_addr=2, per_net=4)
     per = max(150, n_vless // 5)
-    # протоколы, которые понимает YPtun (Xray + sing-box), кроме vless/hy2
-    # ss и trojan дают заметно больший выход живых, чем vmess — не забиваем бюджет мёртвым vmess
-    t_ss = sort_untested_first([l for l in links if l.startswith("ss://")])
-    t_tr = sort_untested_first([l for l in links if l.startswith("trojan://")])
-    t_vm = sort_untested_first([l for l in links if l.startswith("vmess://")])
+    t_ss = diverse_cap(sort_untested_first([l for l in links if l.startswith("ss://")]), per_addr=2, per_net=4)
+    t_tr = diverse_cap(sort_untested_first([l for l in links if l.startswith("trojan://")]), per_addr=2, per_net=4)
+    t_vm = diverse_cap(sort_untested_first([l for l in links if l.startswith("vmess://")]), per_addr=2, per_net=4)
     per2 = max(80, n_vless // 8)
     tjs = t_ss[:per2] + t_tr[:per2] + t_vm[:max(40, per2 // 2)]
-    runner = run_chunk_sb if (SCAN_ENGINE == "singbox" and os.path.exists(SB_BIN)) else run_chunk
-    # Быстрый TCP-предфильтр: 90%+ бесплатных TCP-ссылок имеют закрытый порт.
-    # Отсеиваем трупы за ~20-40 с до запуска sing-box, расширяя охват пула в 4-5 раз.
+
     def _tcp_precheck(tcp_links, timeout=1.2, workers=150):
         import socket, concurrent.futures as cf
         if not tcp_links or os.environ.get("SKIP_TCP_PRECHECK") == "1":
@@ -875,15 +980,28 @@ def latency(n_vless=1400):
         print(f"TCP-предфильтр: {len(kept)}/{len(tcp_links)} открытых портов за {time.time()-t_tcp:.1f}s", flush=True)
         return kept
 
+    def _tls_precheck(tcp_links, workers=80):
+        import concurrent.futures as cf
+        if not tcp_links or os.environ.get("SKIP_TLS_PRECHECK") == "1":
+            return tcp_links
+        t_tls = time.time()
+        with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+            flags = list(ex.map(tls_handshake_ok, tcp_links))
+        kept = [l for l, ok in zip(tcp_links, flags) if ok]
+        if len(kept) < len(tcp_links):
+            print(f"TLS-предфильтр: {len(kept)}/{len(tcp_links)} за {time.time()-t_tls:.1f}s", flush=True)
+        return kept
+
     precheck_pool = []
     if only:
         cand = links
     elif runner == run_chunk_sb:
-        per_tcp = max(600, n_vless // 2)
+        per_tcp = max(700, n_vless // 2)
         tcp_raw = bg[:per_tcp] + bw[:per_tcp] + br[:per_tcp] + bo[:per_tcp] + t_ss[:per_tcp] + t_tr[:per_tcp] + t_vm[:max(200, per_tcp // 3)]
         precheck_pool = list(tcp_raw)
         tcp_live = _tcp_precheck(tcp_raw)
-        cand = hy2 + rare + tcp_live[:max(n_vless, 1400)]
+        tls_live = _tls_precheck(tcp_live)
+        cand = hy2 + rare + tls_live[:max(n_vless, 1400)]
     else:
         cand = hy2 + rare + bx[:per] + bg[:per] + bw[:per] + br[:per] + bo[:per] + tjs
     print(f"RAM {RAM_MB} МБ -> чанк {CHUNK}, верификация {VERIFY_BATCH} нод "
@@ -1479,6 +1597,20 @@ def verify(n=45):
             hist.pop(l, None)
             pruned += 1
     json.dump(hist, open(HIST_F, "w"), ensure_ascii=False)
+    try:
+        lsrc = json.load(open(LINK_SRC_F)) if os.path.exists(LINK_SRC_F) else {}
+        sstats = json.load(open(SRC_STATS_F)) if os.path.exists(SRC_STATS_F) else {}
+        for l in tested_links:
+            sname = lsrc.get(l)
+            if not sname:
+                continue
+            st = sstats.setdefault(sname, {"tested": 0, "verified": 0})
+            st["tested"] = int(st.get("tested", 0)) + 1
+            if l in ok_by_link:
+                st["verified"] = int(st.get("verified", 0)) + 1
+        json.dump(sstats, open(SRC_STATS_F, "w"), ensure_ascii=False, indent=1)
+    except Exception:
+        pass
     print(f"verified: {len(out)} (перепроверено из старых: {len(stale_picked)}, удалено мёртвых/RU из history: {pruned})")
 
 

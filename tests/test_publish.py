@@ -558,5 +558,33 @@ class TestPublish(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(out_yota, "countries")))
 
 
+    def test_singbox_gate_preserves_fresh_and_prunes_stale(self):
+        tmp = tempfile.mkdtemp()
+        out_dir = os.path.join(tmp, "sub")
+        fresh_link = "hy2://pass@1.2.3.4:443?sni=a.com#FreshHy2"
+        stale_alive = "vless://11111111-1111-1111-1111-111111111111@2.2.2.2:443?security=reality&pbk=abc#StaleAlive"
+        stale_dead = "vless://33333333-3333-3333-3333-333333333333@3.3.3.3:443?security=reality&pbk=abc#StaleDead"
+
+        with open(os.path.join(tmp, "verified.json"), "w", encoding="utf-8") as f:
+            json.dump([{"link": fresh_link, "cc": "DE", "delay": 40, "speed_MBps": 4.0}], f)
+        with open(os.path.join(tmp, "history.json"), "w", encoding="utf-8") as f:
+            json.dump({}, f)
+
+        def mock_sb_run(cmd, *args, **kwargs):
+            m = MagicMock()
+            m.stdout = json.dumps({"link": stale_alive, "alive": True}) + "\n" + json.dumps({"link": stale_dead, "alive": False}) + "\n"
+            m.returncode = 0
+            return m
+
+        env = {"SUB_OUT": out_dir, "SUB_MIN_NODES": "1", "NO_MERGE": "1", "GATE_ENGINE": "singbox"}
+        with patch.dict(os.environ, env), patch("publish_sub.CACHE", tmp),              patch("publish_sub.load_links", return_value=[fresh_link, stale_alive, stale_dead]),              patch("publish_sub.owned_links", return_value=[]),              patch("os.path.exists", side_effect=lambda p: True if str(p).endswith("sing-box") else os.path.isfile(p) or os.path.isdir(p)),              patch("subprocess.run", side_effect=mock_sb_run):
+            self.assertEqual(ps.main(), 0)
+
+        out_nodes = [l.strip() for l in open(os.path.join(out_dir, "nodes.txt"), encoding="utf-8") if l.strip()]
+        self.assertIn(fresh_link, out_nodes)
+        self.assertIn(stale_alive, out_nodes)
+        self.assertNotIn(stale_dead, out_nodes)
+
+
 if __name__ == "__main__":
     unittest.main()
