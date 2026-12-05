@@ -533,8 +533,12 @@ def main():
         # список уже мёртв: 16.11.2026 из 13 нод мобильной подписки проверку
         # проходили 3. Если прогон честно проверил старые ноды и они мертвы,
         # вызывающий ставит SUB_ALLOW_SHRINK=1 — тогда публикуем проверенный минимум.
+        prev_nodes_p = os.path.join(out_dir, os.environ.get("SUB_NODES", "nodes.txt"))
+        prev_age_h = (time.time() - os.path.getmtime(prev_nodes_p)) / 3600.0 if os.path.exists(prev_nodes_p) else 0.0
         if os.environ.get("SUB_ALLOW_SHRINK") == "1":
             print(f"сжатие {prev} -> {len(links)} разрешено: старые ноды проверены и мертвы")
+        elif prev_age_h >= 18.0 and len(links) >= min_nodes:
+            print(f"сжатие {prev} -> {len(links)} разрешено: прошлый список устарел ({prev_age_h:.1f} ч)")
         else:
             print(f"деградация: {len(links)} против {prev} в прошлый раз — пропускаю публикацию")
             return 3
