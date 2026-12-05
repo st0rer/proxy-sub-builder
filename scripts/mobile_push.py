@@ -893,8 +893,10 @@ def main():
     hist_t = json.load(open(tf)) if os.path.exists(tf) else {}
     for x in rows:
         hist_t[x["link"]] = int(time.time())
-    for l in sb_nodes:
-        hist_t.setdefault(l, int(time.time()))
+    for item in sb_nodes:
+        lk = item.get("link") if isinstance(item, dict) else item
+        if lk:
+            hist_t.setdefault(lk, int(time.time()))
     json.dump(hist_t, open(tf, "w"))
     gem_ok = [x for x in live if x.get("gemini") == "ok"]
     print(f"из Yota живых: {len(live)} из {len(rows)} -> {OUT}")

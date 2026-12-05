@@ -64,5 +64,24 @@ class TestSingboxSchema(unittest.TestCase):
         self.assertEqual(sb_nodes[0]["link"], good_link)
 
 
+    def test_sanitize_bad_fp_ws_and_ss2022(self):
+        # Невалидный fp и кривой % в ws-path не должны валить конфиг sing-box
+        link = "vless://11111111-2222-3333-4433-555555555555@1.2.3.4:443?security=tls&type=ws&path=/%..bad&fp=unsafe&sni=example.com#BadMeta"
+        p = sa.sanitize_proxy(ffv.link_to_proxy(link, "N0"))
+        self.assertIsNotNone(p)
+        self.assertEqual(p["client-fingerprint"], "chrome")
+        self.assertEqual(p["ws-opts"]["path"], "/%25..bad")
+
+        ob = sbv.to_singbox(p, "N0", enable_fragment=False)
+        self.assertEqual(ob["tls"]["utls"]["fingerprint"], "chrome")
+        self.assertNotIn("fragment", ob["tls"])
+        self.assertEqual(ob["transport"]["path"], "/%25..bad")
+
+        # Невалидный base64 в SS 2022 должен отбрасываться на этапе sanitize_proxy
+        bad_ss = {"type": "ss", "server": "1.2.3.4", "port": 8388, "cipher": "2022-blake3-aes-256-gcm",
+                  "password": "!" * 44}
+        self.assertIsNone(sa.sanitize_proxy(bad_ss))
+
+
 if __name__ == "__main__":
     unittest.main()

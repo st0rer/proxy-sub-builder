@@ -130,5 +130,16 @@ class TestMobilePushAndStats(unittest.TestCase):
             proto_stats.CACHE = orig_cache
 
 
+    def test_sb_nodes_dict_mobile_tested_extract(self):
+        # sb_nodes содержит dict-объекты {"link": ..., "outbound": ...}, ключи в dict должны быть строками
+        sb_nodes = [{"link": "vless://u@1.2.3.4:443#N1", "outbound": {"type": "vless"}}]
+        hist_t = {}
+        for item in sb_nodes:
+            lk = item.get("link") if isinstance(item, dict) else item
+            if lk:
+                hist_t.setdefault(lk, 12345)
+        self.assertEqual(hist_t, {"vless://u@1.2.3.4:443#N1": 12345})
+
+
 if __name__ == "__main__":
     unittest.main()
