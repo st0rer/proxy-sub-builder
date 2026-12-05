@@ -238,20 +238,33 @@ def sanitize_proxy(p):
         # SS-2022: пароль — base64-ключ строго заданной длины. В бесплатных списках
         # ключи массово обрезаны, и mihomo падает на всём конфиге, не только на ноде.
         if cipher.startswith("2022-"):
+            import base64 as _b64
             need = 16 if "128" in cipher else 32
+            want_len = 24 if need == 16 else 44
             keys = []
             for part in str(p["password"]).split(":"):
                 raw = part.strip()
+                padded = raw + "=" * (-len(raw) % 4)
+                if len(padded) != want_len:
+                    return None
                 try:
-                    dec = __import__("base64").b64decode(raw + "=" * (-len(raw) % 4))
+                    dec = _b64.b64decode(padded, validate=True)
                 except Exception:
                     return None
                 if len(dec) != need:
                     return None
-                keys.append(raw + "=" * (-len(raw) % 4))
+                keys.append(padded)
             p["password"] = ":".join(keys)
+    if p.get("client-fingerprint"):
+        fp = str(p["client-fingerprint"]).strip().lower()
+        if fp not in {"chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized"}:
+            p["client-fingerprint"] = "chrome"
+        else:
+            p["client-fingerprint"] = fp
     if isinstance(p.get("ws-opts"), dict):
-        p["ws-opts"]["path"] = sane(p["ws-opts"].get("path") or "/", "/")
+        ws_path = sane(p["ws-opts"].get("path") or "/", "/")
+        ws_path = re.sub(r"%(?![0-9a-fA-F]{2})", "%25", ws_path)
+        p["ws-opts"]["path"] = ws_path if ws_path.startswith("/") else "/" + ws_path
         h = p["ws-opts"].get("headers")
         if isinstance(h, dict):
             p["ws-opts"]["headers"] = {kk: sane(vv) for kk, vv in h.items() if sane(vv)}
@@ -710,13 +723,13 @@ def run_chunk_sb(links, idx, mixed=7891, api_port=9098):
         name = f"p{idx}_{i}"
         p = ffv.link_to_proxy(l, name)
         p = sanitize_proxy(p) if p else None
-        if not p:
+        if not p or not _sb_supported(p):
             continue
         key = (p["type"], p["server"], p["port"], p.get("uuid") or p.get("password"))
         if key in seen:
             continue
         seen.add(key)
-        ob = sbv.to_singbox(p, name)
+        ob = sbv.to_singbox(p, name, enable_fragment=False)
         if not ob:
             continue
         flow = str(ob.get("flow") or "")
@@ -727,7 +740,12 @@ def run_chunk_sb(links, idx, mixed=7891, api_port=9098):
     if not outbounds:
         return {}
 
-    outbounds.append({"type": "direct", "tag": "direct"})
+    valid_obs = _sb_filter_valid(outbounds)
+    if not valid_obs:
+        return {}
+    valid_tags = {ob["tag"] for ob in valid_obs}
+    mapping = {tag: lk for tag, lk in mapping.items() if tag in valid_tags}
+    outbounds = valid_obs + [{"type": "direct", "tag": "direct"}]
     cfg = {
         "log": {"level": "warn"},
         "experimental": {
@@ -745,18 +763,6 @@ def run_chunk_sb(links, idx, mixed=7891, api_port=9098):
         json.dump(cfg, f)
 
     SB = paths.binary("sing-box")
-    r_chk = subprocess.run([SB, "check", "-c", cfg_f], capture_output=True, text=True)
-    if r_chk.returncode != 0:
-        err_msg = r_chk.stderr or ""
-        bad_idx_match = re.search(r"outbound\[(\d+)\]", err_msg)
-        if bad_idx_match:
-            bad_idx = int(bad_idx_match.group(1))
-            if bad_idx < len(outbounds) - 1:
-                bad_tag = outbounds[bad_idx]["tag"]
-                mapping.pop(bad_tag, None)
-                outbounds.pop(bad_idx)
-                with open(cfg_f, "w", encoding="utf-8") as f:
-                    json.dump(cfg, f)
 
     log = open(os.path.join(SCRATCH, f"scan_sb_{idx}.log"), "w")
     proc = subprocess.Popen([SB, "run", "-c", cfg_f], stdout=log, stderr=log)
@@ -847,7 +853,12 @@ def latency(n_vless=1400):
     t_vm = sort_untested_first([l for l in links if l.startswith("vmess://")])
     per2 = max(80, n_vless // 8)
     tjs = t_ss[:per2] + t_tr[:per2] + t_vm[:max(40, per2 // 2)]
-    cand = hy2 + rare + bx[:per] + bg[:per] + bw[:per] + br[:per] + bo[:per] + tjs
+    runner = run_chunk_sb if (SCAN_ENGINE == "singbox" and os.path.exists(SB_BIN)) else run_chunk
+    if runner == run_chunk_sb:
+        per_sb = max(180, n_vless // 4)
+        cand = hy2 + rare + bg[:per_sb] + bw[:per_sb] + br[:per_sb] + bo[:per_sb] + tjs
+    else:
+        cand = hy2 + rare + bx[:per] + bg[:per] + bw[:per] + br[:per] + bo[:per] + tjs
     if only:
         # режим одного протокола — квоты не нужны, гоним весь пул
         cand = links
@@ -858,7 +869,6 @@ def latency(n_vless=1400):
     k = kill_stale_mihomo()
     if k:
         print(f"  (убито осиротевших движков: {k})")
-    runner = run_chunk_sb if (SCAN_ENGINE == "singbox" and os.path.exists(SB_BIN)) else run_chunk
     print(f"движок сканирования задержки: {'sing-box' if runner == run_chunk_sb else 'mihomo'}")
     alive = {}
     CH = CHUNK
@@ -1234,7 +1244,7 @@ def verify_batch_sb(top, base_port=20000):
             if not p or not _sb_supported(p):
                 skipped += 1
                 continue
-            ob = sbv.to_singbox(p, name)
+            ob = sbv.to_singbox(p, name, enable_fragment=False)
             if not ob:
                 skipped += 1
                 continue

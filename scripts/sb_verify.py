@@ -43,6 +43,9 @@ WORKDIR = os.path.join(paths.SCRATCH, "sb_run")
 SUPPORTED = {"vless", "vmess", "trojan", "shadowsocks", "ss", "anytls", "tuic", "hysteria2"}
 
 
+VALID_UTLS_FPS = {"chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized"}
+
+
 def tls_block(p, quic=False, enable_fragment=True):
     srv = p.get("server", "")
     is_ip = bool(re.match(r"^\d+\.\d+\.\d+\.\d+$", srv))
@@ -53,7 +56,10 @@ def tls_block(p, quic=False, enable_fragment=True):
     if p.get("alpn"):
         tls["alpn"] = p["alpn"]
     if not quic:   # QUIC-протоколы (hy2/tuic) не умеют uTLS: "unsupported usage for uTLS"
-        tls["utls"] = {"enabled": True, "fingerprint": p.get("client-fingerprint") or "chrome"}
+        fp = str(p.get("client-fingerprint") or "chrome").strip().lower()
+        if fp not in VALID_UTLS_FPS:
+            fp = "chrome"
+        tls["utls"] = {"enabled": True, "fingerprint": fp}
         if enable_fragment:
             # Фрагментация ClientHello для обхода мобильного ТСПУ/DPI (Yota/Мегафон)
             tls["fragment"] = True
@@ -76,6 +82,9 @@ def transport_block(p):
         # "/?ed=2560" — это путь "/" плюс early-data в query; sing-box query в path не понимает
         if "?" in path:
             path = path.split("?", 1)[0] or "/"
+        path = re.sub(r"%(?![0-9a-fA-F]{2})", "%25", path)
+        if not path.startswith("/"):
+            path = "/" + path
         t = {"type": "ws", "path": path}
         if (ws.get("headers") or {}).get("Host"):
             t["headers"] = {"Host": ws["headers"]["Host"]}
@@ -89,7 +98,7 @@ def transport_block(p):
     return None
 
 
-def to_singbox(p, tag):
+def to_singbox(p, tag, enable_fragment=True):
     t = p["type"]
     ob = {"type": t, "tag": tag, "server": p["server"], "server_port": int(p["port"])}
     if t == "vless":
@@ -97,7 +106,7 @@ def to_singbox(p, tag):
         if p.get("flow"):
             ob["flow"] = p["flow"]
         if p.get("tls"):
-            ob["tls"] = tls_block(p)
+            ob["tls"] = tls_block(p, enable_fragment=enable_fragment)
         tr = transport_block(p)
         if tr:
             ob["transport"] = tr
@@ -106,13 +115,13 @@ def to_singbox(p, tag):
         ob["security"] = p.get("cipher") or "auto"
         ob["alter_id"] = int(p.get("alterId") or 0)
         if p.get("tls"):
-            ob["tls"] = tls_block({**p, "sni": p.get("servername") or p.get("sni")})
+            ob["tls"] = tls_block({**p, "sni": p.get("servername") or p.get("sni")}, enable_fragment=enable_fragment)
         tr = transport_block(p)
         if tr:
             ob["transport"] = tr
     elif t == "trojan":
         ob["password"] = p["password"]
-        ob["tls"] = tls_block(p)
+        ob["tls"] = tls_block(p, enable_fragment=enable_fragment)
         tr = transport_block(p)
         if tr:
             ob["transport"] = tr
@@ -125,7 +134,7 @@ def to_singbox(p, tag):
             ob["plugin_opts"] = f"obfs={p['plugin-opts'].get('mode','http')};obfs-host={p['plugin-opts'].get('host','')}"
     elif t == "anytls":
         ob["password"] = p["password"]
-        ob["tls"] = tls_block(p)
+        ob["tls"] = tls_block(p, enable_fragment=enable_fragment)
     elif t == "tuic":
         ob["uuid"] = p["uuid"]
         ob["password"] = p["password"]
