@@ -729,7 +729,7 @@ def run_chunk_sb(links, idx, mixed=7891, api_port=9098):
         if key in seen:
             continue
         seen.add(key)
-        ob = sbv.to_singbox(p, name, enable_fragment=False)
+        ob = sbv.to_singbox(p, name, enable_fragment=True)
         if not ob:
             continue
         flow = str(ob.get("flow") or "")
@@ -854,14 +854,38 @@ def latency(n_vless=1400):
     per2 = max(80, n_vless // 8)
     tjs = t_ss[:per2] + t_tr[:per2] + t_vm[:max(40, per2 // 2)]
     runner = run_chunk_sb if (SCAN_ENGINE == "singbox" and os.path.exists(SB_BIN)) else run_chunk
-    if runner == run_chunk_sb:
-        per_sb = max(180, n_vless // 4)
-        cand = hy2 + rare + bg[:per_sb] + bw[:per_sb] + br[:per_sb] + bo[:per_sb] + tjs
+    # Быстрый TCP-предфильтр: 90%+ бесплатных TCP-ссылок имеют закрытый порт.
+    # Отсеиваем трупы за ~20-40 с до запуска sing-box, расширяя охват пула в 4-5 раз.
+    def _tcp_precheck(tcp_links, timeout=1.2, workers=150):
+        import socket, concurrent.futures as cf
+        if not tcp_links or os.environ.get("SKIP_TCP_PRECHECK") == "1":
+            return tcp_links
+        def _ok(l):
+            hp = _host_of(l)
+            if not hp or not hp[0] or not hp[1]:
+                return None
+            try:
+                socket.create_connection(hp, timeout=timeout).close()
+                return l
+            except Exception:
+                return None
+        t_tcp = time.time()
+        with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+            kept = [r for r in ex.map(_ok, tcp_links) if r]
+        print(f"TCP-предфильтр: {len(kept)}/{len(tcp_links)} открытых портов за {time.time()-t_tcp:.1f}s", flush=True)
+        return kept
+
+    precheck_pool = []
+    if only:
+        cand = links
+    elif runner == run_chunk_sb:
+        per_tcp = max(600, n_vless // 2)
+        tcp_raw = bg[:per_tcp] + bw[:per_tcp] + br[:per_tcp] + bo[:per_tcp] + t_ss[:per_tcp] + t_tr[:per_tcp] + t_vm[:max(200, per_tcp // 3)]
+        precheck_pool = list(tcp_raw)
+        tcp_live = _tcp_precheck(tcp_raw)
+        cand = hy2 + rare + tcp_live[:max(n_vless, 1400)]
     else:
         cand = hy2 + rare + bx[:per] + bg[:per] + bw[:per] + br[:per] + bo[:per] + tjs
-    if only:
-        # режим одного протокола — квоты не нужны, гоним весь пул
-        cand = links
     print(f"RAM {RAM_MB} МБ -> чанк {CHUNK}, верификация {VERIFY_BATCH} нод "
           f"(ip {VERIFY_IP_PAR} пар, скорость {VERIFY_SPEED_PAR} пар)")
     print(f"hy2={len(hy2)} rare={len(rare)} xhttp={len(bx)} grpc={len(bg)} ws={len(bw)} reality_tcp={len(br)} "
@@ -884,7 +908,7 @@ def latency(n_vless=1400):
     json.dump(alive, open(ALIVE_F, "w"), indent=1)
     # что вообще тестировали: publish_sub по этому списку понимает, какие ноды
     # из прошлой подписки реально умерли, а какие просто не попали в прогон
-    json.dump(sorted(set(cand)), open(TESTED_F, "w"))
+    json.dump(sorted(set(cand) | set(precheck_pool)), open(TESTED_F, "w"))
     print("ALIVE:", len(alive))
 
 
@@ -1244,7 +1268,7 @@ def verify_batch_sb(top, base_port=20000):
             if not p or not _sb_supported(p):
                 skipped += 1
                 continue
-            ob = sbv.to_singbox(p, name, enable_fragment=False)
+            ob = sbv.to_singbox(p, name, enable_fragment=True)
             if not ob:
                 skipped += 1
                 continue
