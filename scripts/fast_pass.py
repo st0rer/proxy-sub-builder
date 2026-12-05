@@ -51,16 +51,39 @@ def top_channels(limit):
     stats = load(os.path.join(CACHE, "tg_stats.json"), {})
     rows = []
     for n, v in stats.items():
-        if v.get("zero_runs", 0) >= 3:
+        alive = float(v.get("verified_alive", 0))
+        max_zero = 10 if alive > 0 else 4
+        if v.get("zero_runs", 0) >= max_zero:
             continue
-        # Подтвержденные живые ноды дают максимальный приоритет
-        alive = v.get("verified_alive", 0)
-        recent = min(v.get("last_links", v.get("links", 0)), 50)
-        score = (alive * 50) + recent
+        runs = max(float(v.get("runs", 1)), 1.0)
+        hit_rate = (alive + 0.5) / (runs + 2.0)
+        recent = min(float(v.get("last_links", v.get("links", 0))), 40.0)
+        score = (hit_rate * 200.0) + (alive * 20.0) + (recent * 0.5) - (v.get("zero_runs", 0) * 3.0)
         if score > 0:
             rows.append((n, score))
     rows.sort(key=lambda kv: -kv[1])
     return [n for n, _ in rows[:limit]]
+
+
+def _tcp_prefilter(links, timeout=1.2, workers=64):
+    """Отсеиваем закрытые TCP-порты за пару секунд до запуска sb_verify."""
+    import concurrent.futures as cf, socket, scan_any as sa
+    if not links or os.environ.get("SKIP_TCP_PRECHECK") == "1":
+        return links
+    quic = ("hy2://", "hysteria2://", "hysteria://", "tuic://")
+    def _ok(l):
+        if l.startswith(quic):
+            return l
+        hp = sa._host_of(l)
+        if not hp or not hp[0] or not hp[1]:
+            return None
+        try:
+            socket.create_connection(hp, timeout=timeout).close()
+            return l
+        except Exception:
+            return None
+    with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+        return [r for r in ex.map(_ok, links) if r]
 
 
 def fresh_links(channels):
@@ -180,17 +203,25 @@ def main():
     print(f"каналов: {scanned}, свежих ссылок: {len(links)}")
     pend_path = os.path.join(CACHE, "fast_pass_pending.json")
     pending = load(pend_path, [])
-    # очередь идёт первой: если новых постов нет, всё равно доверяем прошлое
-    links = [l for l in dict.fromkeys(pending + links)]
+    # Свежие посты идут ПЕРВЫМИ: иначе старая очередь навсегда душит свежие конфиги
+    links = [l for l in dict.fromkeys(links + pending)]
     if not links:
         print("новых постов нет и очередь пуста")
         return 0
     if pending:
-        print(f"из очереди прошлого прогона: {len(pending)}")
+        print(f"в очереди прошлых прогонов: {len(pending)}")
     verifiable = [l for l in links if l.startswith(VERIFIABLE)]
     skipped = [l for l in links if not l.startswith(VERIFIABLE)]
-    todo, rest = verifiable[:n_links], verifiable[n_links:]
-    save(pend_path, rest[:3000])
+    pre_batch = verifiable[:n_links * 5]
+    live_tcp = _tcp_prefilter(pre_batch)
+    tested_dead_tcp = set(pre_batch) - set(live_tcp)
+    if tested_dead_tcp:
+        tested_set = set(load(os.path.join(CACHE, "tested.json"), [])) | tested_dead_tcp
+        save(os.path.join(CACHE, "tested.json"), list(tested_set))
+    todo = live_tcp[:n_links]
+    rest = [l for l in live_tcp[n_links:] + verifiable[n_links * 5:] if l not in tested_dead_tcp]
+    save(pend_path, rest[:1500])
+    print(f"TCP-предфильтр: {len(live_tcp)}/{len(pre_batch)} -> проверяем {len(todo)}")
     if rest:
         print(f"в очереди на следующий прогон: {len(rest)}")
     if skipped:
@@ -203,7 +234,7 @@ def main():
         merge_and_publish(rows, [], link_origins)
         return 0
     merged_path, total = merge_and_publish(rows, alive, link_origins)
-    env = dict(os.environ, SUB_FROM=merged_path)
+    env = dict(os.environ, SUB_FROM=merged_path, SUB_COUNTRIES="1", GATE_ENGINE="singbox")
     for script, extra, label in (("publish_sub.py", [], "сайт"), ("publish_pub.py", [], "репозиторий"),
                                  ("publish_pub.py", ["--gist"], "гист")):
         r = subprocess.run([sys.executable, os.path.join(B, script)] + extra,

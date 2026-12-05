@@ -96,19 +96,27 @@ def is_valid_vless(link):
     return True
 
 
+SS_VALID_METHODS = (
+    "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
+    "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
+)
+
+
 def is_valid_ss(link):
     lower = link.lower()
-    if any(m in lower for m in ("aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305")):
+    if any(m in lower for m in SS_VALID_METHODS):
         return True
     try:
-        rest = link.split("://", 1)[1].split("#")[0]
+        rest = link.split("://", 1)[1].split("#")[0].split("?")[0]
         if "@" in rest:
-            userinfo = rest.split("@")[0]
+            userinfo = rest.split("@", 1)[0]
         else:
-            import base64
-            userinfo = base64.b64decode(rest + "==").decode('latin1', errors='ignore')
-        method = userinfo.split(":")[0]
-        return method in ("aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305")
+            userinfo = rest
+        import base64
+        padded = userinfo + "=" * (-len(userinfo) % 4)
+        dec = base64.b64decode(padded).decode("latin1", errors="ignore")
+        method = dec.split(":")[0].lower()
+        return method in SS_VALID_METHODS
     except Exception:
         return False
 
@@ -357,39 +365,24 @@ def pick_candidates():
             if hy2_count >= N_HY2:
                 break
 
-    # 1) Добор VLESS (Reality с RU-SNI и non-443 в высшем приоритете)
-    vless_count = sum(1 for l in picked if l.startswith("vless://"))
-    if vless_count < N_VLESS and pool:
-        needed = N_VLESS - vless_count
+    def _pick_proto_from_pool(prefix, target_budget, filter_fn=None, sort_key=None, mult=3):
+        count = sum(1 for l in picked if l.startswith(prefix))
+        if count >= target_budget or not pool:
+            return
+        needed = target_budget - count
         cands = []
         for l in pool:
-            if not l.startswith("vless://") or l in picked_set or l in known_ru or l in mtested:
+            if not l.startswith(prefix) or l in picked_set or l in known_ru or l in mtested:
                 continue
             a = sa._host_of(l)
             if not a or a[0] in known_blocked_ips or per_addr.get(a, 0) >= PER_ADDR:
                 continue
+            if filter_fn and not filter_fn(l):
+                continue
             cands.append(l)
-
-        def vless_cand_pri(l):
-            if not is_valid_vless(l):
-                return 999
-            lower = l.lower()
-            is_reality = ("pbk=" in l or "security=reality" in l)
-            is_ru = any(dom in lower for dom in RU_WHITELIST_SNIS)
-            is_global = any(dom in lower for dom in GLOBAL_WHITELIST_SNIS)
-            a = sa._host_of(l)
-            is_non_443 = (a[1] != 443) if a else False
-            pri = 0
-            if is_ru: pri += 40
-            elif is_global: pri += 25
-            if is_reality: pri += 30
-            if is_non_443: pri += 10
-            return -pri
-
-        cands = [l for l in cands if is_valid_vless(l)]
-        cands.sort(key=vless_cand_pri)
-        check_batch = cands[:needed * 4]
-        live_tcp = filter_live_tcp(check_batch)
+        if sort_key:
+            cands.sort(key=sort_key)
+        live_tcp = filter_live_tcp(cands[:needed * mult])
         for l in live_tcp:
             a = sa._host_of(l)
             if not a or per_addr.get(a, 0) >= PER_ADDR:
@@ -397,84 +390,28 @@ def pick_candidates():
             per_addr[a] = per_addr.get(a, 0) + 1
             picked.append(l)
             picked_set.add(l)
-            vless_count += 1
-            if vless_count >= N_VLESS:
+            count += 1
+            if count >= target_budget:
                 break
 
-    # 2) Добор Trojan из пула
-    tr_count = sum(1 for l in picked if l.startswith("trojan://"))
-    if tr_count < N_TROJAN and pool:
-        needed = N_TROJAN - tr_count
-        cands = []
-        for l in pool:
-            if not l.startswith("trojan://") or l in picked_set or l in known_ru or l in mtested:
-                continue
-            a = sa._host_of(l)
-            if not a or a[0] in known_blocked_ips or per_addr.get(a, 0) >= PER_ADDR:
-                continue
-            cands.append(l)
-        check_batch = cands[:needed * 3]
-        live_tcp = filter_live_tcp(check_batch)
-        for l in live_tcp:
-            a = sa._host_of(l)
-            if not a or per_addr.get(a, 0) >= PER_ADDR:
-                continue
-            per_addr[a] = per_addr.get(a, 0) + 1
-            picked.append(l)
-            picked_set.add(l)
-            tr_count += 1
-            if tr_count >= N_TROJAN:
-                break
+    def vless_cand_pri(l):
+        lower = l.lower()
+        is_reality = ("pbk=" in l or "security=reality" in l)
+        is_ru = any(dom in lower for dom in RU_WHITELIST_SNIS)
+        is_global = any(dom in lower for dom in GLOBAL_WHITELIST_SNIS)
+        a = sa._host_of(l)
+        is_non_443 = (a[1] != 443) if a else False
+        pri = 0
+        if is_ru: pri += 40
+        elif is_global: pri += 25
+        if is_reality: pri += 30
+        if is_non_443: pri += 10
+        return -pri
 
-    # 3) Добор Shadowsocks
-    ss_count = sum(1 for l in picked if l.startswith("ss://"))
-    if ss_count < N_SS and pool:
-        needed = N_SS - ss_count
-        cands = []
-        for l in pool:
-            if not l.startswith("ss://") or l in picked_set or l in known_ru or l in mtested:
-                continue
-            a = sa._host_of(l)
-            if not a or a[0] in known_blocked_ips or per_addr.get(a, 0) >= PER_ADDR:
-                continue
-            cands.append(l)
-        check_batch = cands[:needed * 3]
-        live_tcp = filter_live_tcp(check_batch)
-        for l in live_tcp:
-            a = sa._host_of(l)
-            if not a or per_addr.get(a, 0) >= PER_ADDR:
-                continue
-            per_addr[a] = per_addr.get(a, 0) + 1
-            picked.append(l)
-            picked_set.add(l)
-            ss_count += 1
-            if ss_count >= N_SS:
-                break
-
-    # 2b) Добор Trojan: в пуле 1700+ свежих троянов, а мобильный пайплайн их
-    # вообще не брал (группы не было). Протокол TCP-ный, пречек работает.
-    tr_count = sum(1 for l in picked if l.startswith("trojan://"))
-    if tr_count < N_TROJAN and pool:
-        needed = N_TROJAN - tr_count
-        cands = []
-        for l in pool:
-            if not l.startswith("trojan://") or l in picked_set or l in known_ru or l in mtested:
-                continue
-            a = sa._host_of(l)
-            if not a or a[0] in known_blocked_ips or per_addr.get(a, 0) >= PER_ADDR:
-                continue
-            cands.append(l)
-        live_tcp = filter_live_tcp(cands[:needed * 3])
-        for l in live_tcp:
-            a = sa._host_of(l)
-            if not a or per_addr.get(a, 0) >= PER_ADDR:
-                continue
-            per_addr[a] = per_addr.get(a, 0) + 1
-            picked.append(l)
-            picked_set.add(l)
-            tr_count += 1
-            if tr_count >= N_TROJAN:
-                break
+    # 1) Добор VLESS, Trojan и Shadowsocks единым отбором через TCP-предфильтр
+    _pick_proto_from_pool("vless://", N_VLESS, filter_fn=is_valid_vless, sort_key=vless_cand_pri, mult=4)
+    _pick_proto_from_pool("trojan://", N_TROJAN, mult=3)
+    _pick_proto_from_pool("ss://", N_SS, filter_fn=is_valid_ss, mult=3)
 
     # 3) anytls / tuic из пула
     for fam_name, budget in (("anytls", N_ANYTLS), ("tuic", N_TUIC)):
@@ -861,7 +798,7 @@ def main():
         runs_ok = prev_ok + (1 if is_live else 0)
         runs_total = prev_total + 1
         fails = 0 if is_live else (prev.get("consecutive_fails", 0) + 1)
-        sp = x.get("speed") or (prev.get("speed") if is_live else 0) or 0
+        sp = x.get("speed") if x.get("speed") is not None else (round(float(prev.get("speed") or 0) * 0.7, 2) if is_live else 0)
         gem = x.get("gemini") if is_live else prev.get("gemini")
 
         # Байесовский скор надёжности
