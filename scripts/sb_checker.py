@@ -173,7 +173,8 @@ def _worker_loop():
                 print(f"sb_checker: alive={alive}/{len(rows)}", flush=True)
         except Exception as e:
             print(f"sb_checker error: {e}", file=sys.stderr, flush=True)
-        time.sleep(CHECK_INTERVAL)
+            rows = []
+        time.sleep(60 if rows is None else CHECK_INTERVAL)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):

@@ -56,6 +56,11 @@ PY
 
 echo "живых $alive из $total | в gist $pub_n нод, возраст ${pub_age} ч | локально $local_n"
 
+if [ "$total" -eq 0 ]; then
+  echo "монитор на Pi собирает первый замер — алерты по живости отложены"
+  exit 0
+fi
+
 frac=$(( total > 0 ? alive * 100 / total : 0 ))
 if [ "$alive" -lt "$MIN_ALIVE" ] && [ "$frac" -lt "$MIN_FRAC_PCT" ]; then
   alert "Мобильная подписка: живых $alive из $total (${frac}%, порог $MIN_ALIVE). Прогон: bash ~/bin/refresh_yota.sh"
