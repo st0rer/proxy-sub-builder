@@ -235,10 +235,10 @@ def sanitize_proxy(p):
                     continue
                 return None
             p[k] = v
-    if p.get("type") in ("vless", "vmess") and p.get("uuid"):
+    if p.get("type") in ("vless", "vmess", "tuic") and p.get("uuid"):
         u = p["uuid"]
         if not UUID_RE.match(u):
-            return None            # mihomo: invalid UUID -> падает весь конфиг
+            return None            # sing-box / mihomo: invalid UUID -> падает весь конфиг
     if p.get("type") == "vless" and isinstance(p.get("reality-opts"), dict):
         pbk = p["reality-opts"].get("public-key", "")
         if not PBK_RE.match(pbk or ""):
