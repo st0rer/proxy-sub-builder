@@ -170,30 +170,29 @@ def country_match(link: str, cc: str) -> bool:
         return True
     return False
 
-# Только vless-специфичные маркеры: "type=ws"/"type=grpc" есть и у trojan, и у vmess,
-# из-за них trojan переписывался в vless (и наоборот) и ноды терялись.
-VLESS_MARKERS = ("security=", "encryption=", "pbk=", "reality", "flow=", "type=xhttp")
+# Разделяем маркеры: security=tls встречается у легитимных Trojan, поэтому для trojan://
+# разрешаем конвертацию в vless:// только по строго VLESS-уникальным маркерам.
+VLESS_ONLY_MARKERS = ("encryption=", "pbk=", "reality", "flow=", "type=xhttp")
+VLESS_MARKERS = VLESS_ONLY_MARKERS + ("security=",)
 UUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
 
 
 def normalize_link(l):
     """Чинит перепутанные схемы: в бесплатных списках vless-ссылки массово
     лежат под vmess:// и ss:// (и ошибочно под trojan://, если есть VLESS-маркеры).
-    ВАЖНО: trojan:// с паролем в виде UUID НЕ должен превращаться в vless, если
-    в параметрах нет явных маркеров VLESS (reality, pbk, flow, security)."""
+    ВАЖНО: trojan:// (в т.ч. с UUID-паролем и security=tls) НЕ превращается в vless
+    без явных маркеров именно VLESS (reality, pbk, flow, encryption, xhttp)."""
     for bad in ("vmess://", "ss://", "trojan://"):
         if l.startswith(bad):
             body = l[len(bad):]
             head = body.split("#", 1)[0]
             userinfo = head.split("@", 1)[0]
             looks_vless = bool(UUID_RE.match(urllib.parse.unquote(userinfo)))
-            has_marker = any(k in head for k in VLESS_MARKERS)
-            # Для trojan:// требуем строго наличие маркера VLESS, так как пароли в Trojan часто являются UUID
             if bad == "trojan://":
-                if "@" in head and has_marker:
+                if "@" in head and any(k in head for k in VLESS_ONLY_MARKERS):
                     return "vless://" + body
             else:
-                if "@" in head and "?" in head and (looks_vless or has_marker):
+                if "@" in head and "?" in head and (looks_vless or any(k in head for k in VLESS_MARKERS)):
                     return "vless://" + body
     return l
 
@@ -245,11 +244,20 @@ def clash_to_links(text: str):
                 net = p.get("network") or "tcp"
                 q.append(f"type={net}")
                 ws_opts = p.get("ws-opts") or {}
-                if net == "ws" and ws_opts.get("path"):
-                    q.append(f"path={ws_opts['path']}")
+                if net == "ws":
+                    if ws_opts.get("path"):
+                        q.append(f"path={urllib.parse.quote(str(ws_opts['path']), safe='/?=&')}")
+                    ws_host = (ws_opts.get("headers") or {}).get("Host")
+                    if ws_host:
+                        q.append(f"host={ws_host}")
                 grpc_opts = p.get("grpc-opts") or {}
                 if net == "grpc" and grpc_opts.get("grpc-service-name"):
                     q.append(f"serviceName={grpc_opts['grpc-service-name']}")
+                if p.get("alpn"):
+                    alpn_v = ",".join(p["alpn"]) if isinstance(p["alpn"], list) else str(p["alpn"])
+                    q.append(f"alpn={alpn_v}")
+                if p.get("skip-cert-verify"):
+                    q.append("allowInsecure=1")
                 if p.get("flow") and p["flow"] == "xtls-rprx-vision":
                     q.append("flow=xtls-rprx-vision")
                 query = ("?" + "&".join(q)) if q else ""
@@ -315,7 +323,7 @@ def parse_vless(url):
         m = re.match(r'vless://([^@]+)@(\[[0-9a-fA-F:]+\]|[^:/?#]+):(\d+)(\?.*)?', url)
         if not m:
             return None
-    uuid, host, port = m.group(1), m.group(2).strip('[]'), int(m.group(3))
+    uuid, host, port = urllib.parse.unquote(m.group(1)).strip(), m.group(2).strip('[]'), int(m.group(3))
     raw_q = m.group(4) or ''
     q = urllib.parse.parse_qs(raw_q.lstrip('?'))
     def g(k, d=None): return (q.get(k) or [d])[0]

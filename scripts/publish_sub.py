@@ -21,6 +21,10 @@ try:
     import sb_verify as sbv
 except Exception:
     sbv = None
+try:
+    import cache_db as cdb
+except Exception:
+    cdb = None
 
 
 def awrite(path, text):
@@ -471,6 +475,7 @@ def main():
                     except Exception:
                         pass
             stale_cands = [l for l in links if l not in fresh_ok]
+            stale_gate_pruned = 0
             if stale_cands:
                 import subprocess, tempfile
                 tmp_gate = None
@@ -485,6 +490,7 @@ def main():
                     alive_stale = {json.loads(ln)["link"] for ln in rr.stdout.splitlines()
                                    if ln.strip().startswith("{") and json.loads(ln).get("alive")}
                     dropped_stale = len(stale_cands) - len(alive_stale)
+                    stale_gate_pruned = dropped_stale
                     if dropped_stale:
                         print(f"sing-box гейт отбросил {dropped_stale} устаревших нод из {len(stale_cands)}")
                     links = [l for l in links if l in fresh_ok or l in alive_stale]
@@ -496,6 +502,10 @@ def main():
                             os.unlink(tmp_gate)
                         except OSError:
                             pass
+        else:
+            stale_gate_pruned = 0
+    else:
+        stale_gate_pruned = 0
 
     out_dir = os.environ.get("SUB_OUT") or OUT
     min_nodes = int(os.environ.get("SUB_MIN_NODES", "10"))
@@ -560,14 +570,24 @@ def main():
             print(f"только {len(links)} нод (< {min_nodes}) — публикацию пропускаю, оставляю прошлый список ({prev})")
             return 3
     elif prev and len(links) < prev * 0.5:
-        # Защита от деградации спасает от пустого списка, но мешает, когда старый
-        # список уже мёртв: 16.11.2026 из 13 нод мобильной подписки проверку
-        # проходили 3. Если прогон честно проверил старые ноды и они мертвы,
-        # вызывающий ставит SUB_ALLOW_SHRINK=1 — тогда публикуем проверенный минимум.
-        prev_nodes_p = os.path.join(out_dir, os.environ.get("SUB_NODES", "nodes.txt"))
-        prev_age_h = (time.time() - os.path.getmtime(prev_nodes_p)) / 3600.0 if os.path.exists(prev_nodes_p) else 0.0
+        # Истинный возраст берём из index.json["published_ts"], а не только mtime
+        # (который сбрасывается при restore/сторонних проверках и вешает rc=3 навсегда).
+        prev_age_h = 0.0
+        idx_p = os.path.join(out_dir, "index.json")
+        if os.path.exists(idx_p):
+            try:
+                pts = float(json.load(open(idx_p, encoding="utf-8")).get("published_ts") or 0)
+                if pts > 0:
+                    prev_age_h = (time.time() - pts) / 3600.0
+            except Exception:
+                pass
+        if prev_age_h == 0.0:
+            prev_nodes_p = os.path.join(out_dir, os.environ.get("SUB_NODES", "nodes.txt"))
+            prev_age_h = (time.time() - os.path.getmtime(prev_nodes_p)) / 3600.0 if os.path.exists(prev_nodes_p) else 0.0
         if os.environ.get("SUB_ALLOW_SHRINK") == "1":
             print(f"сжатие {prev} -> {len(links)} разрешено: старые ноды проверены и мертвы")
+        elif stale_gate_pruned > 0 and len(links) >= min_nodes:
+            print(f"сжатие {prev} -> {len(links)} разрешено: гейт отсеял {stale_gate_pruned} мёртвых нод")
         elif prev_age_h >= 18.0 and len(links) >= min_nodes:
             print(f"сжатие {prev} -> {len(links)} разрешено: прошлый список устарел ({prev_age_h:.1f} ч)")
         else:
@@ -618,8 +638,21 @@ def main():
                         cc_map[v["link"]] = c
                     elif v.get("ip") and v["ip"] in geo_ip_map:
                         cc_map[v["link"]] = geo_ip_map[v["ip"]]
+                    elif v.get("ip") and cdb is not None:
+                        g = cdb.geoip_lookup(v["ip"])
+                        if g.get("cc"):
+                            cc_map[v["link"]] = g["cc"]
         except Exception:
             pass
+    # 4) локальный GeoIP MMDB для любых ссылок без cc
+    if cdb is not None:
+        for l in links:
+            if l not in cc_map:
+                hp = sa._host_of(l) if hasattr(sa, "_host_of") else None
+                if hp and hp[0] and re.match(r"^\d+\.\d+\.\d+\.\d+$", hp[0]):
+                    g = cdb.geoip_lookup(hp[0])
+                    if g.get("cc"):
+                        cc_map[l] = g["cc"]
 
     country_links = list(links)
     if os.environ.get("SUB_ALLOW_RU") != "1":
@@ -729,19 +762,37 @@ def main():
         if sb_outbounds:
             sb_cfg = {
                 "log": {"level": "warn", "timestamp": True},
+                "dns": {
+                    "servers": [
+                        {"tag": "dns-direct", "type": "local"},
+                        {"tag": "dns-proxy", "type": "udp", "server": "1.1.1.1", "detour": "proxy"}
+                    ],
+                    "rules": [
+                        {"domain_suffix": [".ru", ".su", ".xn--p1ai"], "server": "dns-direct"}
+                    ],
+                    "final": "dns-proxy"
+                },
                 "inbounds": [
                     {"type": "redirect", "tag": "redirect-in", "listen": "0.0.0.0", "listen_port": 12345},
                     {"type": "socks", "tag": "socks-in", "listen": "0.0.0.0", "listen_port": 10808}
                 ],
                 "outbounds": sb_outbounds + [
                     {"type": "urltest", "tag": "auto", "outbounds": sb_tags,
-                     "url": "https://www.gstatic.com/generate_204", "interval": "2m", "tolerance": 50},
+                     "url": "https://www.gstatic.com/generate_204", "interval": "2m", "tolerance": 50,
+                     "interrupt_exist_connections": False},
                     {"type": "selector", "tag": "proxy", "outbounds": ["auto"] + sb_tags, "default": "auto"},
                     {"type": "direct", "tag": "direct"}
                 ],
                 "route": {
-                    "rules": [{"network": "udp", "port": 443, "action": "reject"}],
+                    "rules": [
+                        {"inbound": ["redirect-in", "socks-in"], "action": "sniff"},
+                        {"protocol": "dns", "action": "hijack-dns"},
+                        {"network": "udp", "port": 443, "action": "reject"},
+                        {"ip_is_private": True, "outbound": "direct"},
+                        {"domain_suffix": [".ru", ".su", ".xn--p1ai", ".local"], "outbound": "direct"}
+                    ],
                     "final": "proxy",
+                    "default_domain_resolver": "dns-direct",
                     "auto_detect_interface": True
                 },
                 "experimental": {"clash_api": {"external_controller": "127.0.0.1:9090"}}
@@ -816,6 +867,7 @@ def main():
 
     awrite(os.path.join(out_dir, "index.json"), json.dumps(
         {"updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+         "published_ts": int(time.time()),
          "count": len(links),
          "unique_connections": len({conn_id(l) for l in links}),
          "gemini_only": req_gemini,

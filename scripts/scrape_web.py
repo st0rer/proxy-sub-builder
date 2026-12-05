@@ -178,18 +178,24 @@ def main(urls=None):
     res, pages = harvest(urls)
     for u, r in res.items():
         print(f"{r.get('mode','-'):>8} {r.get('links',0):>4}  {u} {r.get('error','')}")
-    all_links = sorted({l for v in pages.values() for l in v})
-    have = set()
+    all_links = sorted({ffv.normalize_link(l) for v in pages.values() for l in v})
+    prev = []
     if os.path.exists(OUT):
-        have = {l.strip() for l in open(OUT) if l.strip()}
+        with open(OUT, encoding="utf-8", errors="ignore") as f:
+            prev = [l.strip() for l in f if l.strip()]
+    have = set(prev)
     new = [l for l in all_links if l not in have]
+    max_web = int(os.environ.get("WEB_LINKS_MAX", "2500"))
+    merged = (prev + new)[-max_web:]
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    with open(OUT, "a", encoding="utf-8") as f:
-        for l in new:
-            f.write(l + "\n")
-    json.dump({u: {"in_page": len(v)} for u, v in pages.items()},
-              open(CACHE, "w", encoding="utf-8"), indent=1, ensure_ascii=False)
-    print(f"\nвсего со страниц: {len(all_links)}, новых: {len(new)}, в файле: {len(have) + len(new)}")
+    tmp = OUT + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(merged) + ("\n" if merged else ""))
+    os.replace(tmp, OUT)
+    with open(CACHE, "w", encoding="utf-8") as cf_out:
+        json.dump({u: {"in_page": len(v)} for u, v in pages.items()},
+                  cf_out, indent=1, ensure_ascii=False)
+    print(f"\nвсего со страниц: {len(all_links)}, новых: {len(new)}, в файле: {len(merged)}")
 
 
 if __name__ == "__main__":

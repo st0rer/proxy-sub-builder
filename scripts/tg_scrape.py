@@ -57,7 +57,7 @@ LINK_RE = re.compile(r"(?:vless|vmess|trojan|ssr|ss|hy2|hysteria2|hysteria|tuic|
 B64_RE = re.compile(r"[A-Za-z0-9+/=\r\n]{36,}")
 POST_ID_RE = re.compile(r'data-post="[^/]+/(\d+)"')
 MENTION_RE = re.compile(r'(?:https?://)?t\.me/(?:s/)?([A-Za-z0-9_]{4,32})')
-SUB_URL_RE = re.compile(r'https?://[A-Za-z0-9.\-]+(?::\d+)?/[A-Za-z0-9_\-./?=&%#@+]+', re.IGNORECASE)
+SUB_URL_RE = re.compile(r'https?://[A-Za-z0-9.\-]+(?::\d+)?/[A-Za-z0-9_\-./?=&%#@+;]+', re.IGNORECASE)
 SUB_IGNORE_DOMAINS = (
     "t.me", "telegram.me", "telegram.org", "telegra.ph", "telesco.pe", "tg.me",
     "youtube.com", "youtu.be", "twitter.com", "x.com", "instagram.com", "facebook.com",
@@ -109,7 +109,8 @@ _HAS_SCRAPLING = _setup_scrapling()
 def load(path, default):
     if os.path.exists(path):
         try:
-            return json.load(open(path))
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
         except Exception:
             return default
     return default
@@ -117,7 +118,8 @@ def load(path, default):
 
 def save(path, data):
     tmp = path + ".tmp"
-    json.dump(data, open(tmp, "w"))
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
     os.replace(tmp, path)
 
 
@@ -139,9 +141,13 @@ def channels(limit, stats):
             continue
     extra = list(load(DISCOVERED, {}).keys())
     names = sorted(set(names) | set(extra))
-    # Доказанные каналы (verified_alive > 0) терпимее к тихим периодам
+    now = int(time.time())
+
+    # Доказанные каналы терпимее; мёртвые уходят в 14-дневный карантин (cooldown_until), не занимая лимит опроса
     def _alive_chan(n):
         st = stats.get(n, {})
+        if st.get("cooldown_until", 0) > now:
+            return False
         cap = DEAD_AFTER * 2 if st.get("verified_alive", 0) > 0 else DEAD_AFTER
         return st.get("zero_runs", 0) < cap
 
@@ -152,11 +158,12 @@ def channels(limit, stats):
         if not st:
             return 60.0 + random.random()  # новый канал — исследовательский бонус
         verified = float(st.get("verified_alive", 0))
+        rare = float(st.get("rare_links", 0))
         runs = max(float(st.get("runs", 1)), 1.0)
         hit_rate = (verified + 0.5) / (runs + 2.0)
         last_l = min(float(st.get("last_links", 0)), 30.0)
         zeros = float(st.get("zero_runs", 0))
-        return (hit_rate * 250.0) + (verified * 25.0) + (last_l * 0.6) - (zeros * 6.0) + random.random()
+        return (hit_rate * 250.0) + (verified * 25.0) + min(rare * 4.0, 40.0) + (last_l * 0.6) - (zeros * 6.0) + random.random()
 
     alive_names.sort(key=priority, reverse=True)
     return alive_names[:limit]
@@ -292,7 +299,12 @@ def scan_channel(name, cursor, depth, fetched_subs=None):
         links += extract(html)
 
         # Вытаскиваем и скачиваем внешние подписки (workers.dev, raw.github, /sub)
-        sub_cand = [m.group(0).rstrip(".,;)'\"<>") for m in SUB_URL_RE.finditer(html)]
+        import html as _html
+        sub_cand = []
+        for m in SUB_URL_RE.finditer(html):
+            clean_su = _html.unescape(m.group(0)).rstrip(".,;)'\"<>")
+            if clean_su and not clean_su.endswith("&amp"):
+                sub_cand.append(clean_su)
         to_fetch = []
         for su in dict.fromkeys(sub_cand):
             if is_candidate_sub(su):
@@ -325,7 +337,8 @@ def main():
     rejected = load(REJECTED, {})
     rejected = {k: v for k, v in rejected.items() if now - v < REJECT_TTL}
     fetched_subs = load(FETCHED_SUBS, {})
-    fetched_subs = {k: v for k, v in fetched_subs.items() if now - v < 12 * 3600}
+    fetched_subs = {k: v for k, v in fetched_subs.items()
+                    if (now - v < 12 * 3600) and not str(k).endswith("&amp")}
     try:
         names = channels(limit, stats)
     except Exception as e:
@@ -349,10 +362,20 @@ def main():
             st["links"] += len(links)
             st["last_links"] = len(links)          # урожай последнего прогона
             st["zero_runs"] = st["zero_runs"] + 1 if not links else 0
+            if links:
+                st.pop("cooldown_until", None)
+                n_rare = sum(1 for l in links if l.startswith(RARE))
+                if n_rare:
+                    st["rare_links"] = int(st.get("rare_links", 0)) + n_rare
+            else:
+                cap = DEAD_AFTER * 2 if st.get("verified_alive", 0) > 0 else DEAD_AFTER
+                if st["zero_runs"] >= cap:
+                    st["cooldown_until"] = now + 14 * 86400
             if "__404__" in mentions:
                 mentions.discard("__404__")
                 rejected[name] = now + 30 * 86400  # удаленный канал отсекаем на месяц
                 st["zero_runs"] = 999
+                st["cooldown_until"] = now + 30 * 86400
             stats[name] = st
             if links:
                 all_links += links

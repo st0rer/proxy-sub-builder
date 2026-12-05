@@ -30,21 +30,25 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import find_free_vpn as ffv
 import scan_any as sa
 import sb_verify as sbv
+try:
+    import cache_db as cdb
+except Exception:
+    cdb = None
 
 PI = os.environ.get("PI_HOST") or paths.secret("pi_host", "")
 PI_PASS = os.environ.get("PI_PASS") or paths.secret("pi_pass", "")
 WORK = "/run/vpntest"          # tmpfs на малинке: SD-карту не изнашиваем
 OUT = os.path.join(paths.OUT, "mobile_results.json")
 CACHE = paths.CACHE
-# Квоты оптимизированы под Yota и sing-box на всех клиентах
-N_HY2 = int(os.environ.get("PI_N_HY2", "20"))
-N_VLESS = int(os.environ.get("PI_N_VLESS", "250"))
-N_SS = int(os.environ.get("PI_N_SS", "25"))
-N_ANYTLS = int(os.environ.get("PI_N_ANYTLS", "15"))
-N_TUIC = int(os.environ.get("PI_N_TUIC", "5"))
-N_TROJAN = int(os.environ.get("PI_N_TROJAN", "5"))
-N_POOL = int(os.environ.get("PI_N_POOL", "100"))  # добор из пула
-N_SIB = int(os.environ.get("PI_N_SIB", "40"))     # адреса рабочих панелей (выход 45% против 8%)
+# Оптимизированные дефолтные квоты под Yota (рассчитываются адаптивно через cdb.compute_yota_budgets)
+N_HY2 = int(os.environ.get("PI_N_HY2", "35"))
+N_VLESS = int(os.environ.get("PI_N_VLESS", "80"))
+N_SS = int(os.environ.get("PI_N_SS", "75"))
+N_ANYTLS = int(os.environ.get("PI_N_ANYTLS", "40"))
+N_TUIC = int(os.environ.get("PI_N_TUIC", "20"))
+N_TROJAN = int(os.environ.get("PI_N_TROJAN", "15"))
+N_POOL = int(os.environ.get("PI_N_POOL", "60"))   # добор из web_links
+N_SIB = int(os.environ.get("PI_N_SIB", "40"))     # адреса рабочих панелей
 PER_ADDR = 2
 PER_NET = int(os.environ.get("PI_PER_NET", "3"))  # нод с одной /24: Yota режет диапазонами целиком
 API_PORT = 9099
@@ -173,6 +177,26 @@ def mobile_history_path():
 
 
 def pick_candidates():
+    # Адаптивные квоты по реальной статистике прошлых прогонов Pi (с уважением к PI_N_*)
+    budgets = cdb.compute_yota_budgets(os.path.join(CACHE, "runs")) if cdb is not None else {
+        "hy2": N_HY2, "vless": N_VLESS, "ss": N_SS,
+        "anytls": N_ANYTLS, "tuic": N_TUIC, "trojan": N_TROJAN,
+    }
+    b_hy2, b_vless, b_ss = budgets["hy2"], budgets["vless"], budgets["ss"]
+    b_any, b_tuic, b_tr = budgets["anytls"], budgets["tuic"], budgets["trojan"]
+
+    def _host_blocked(host):
+        if not host:
+            return True
+        if cdb is not None:
+            if cdb.is_trap_host(host):
+                return True
+            if "." in host and host.replace(".", "").isdigit():
+                g = cdb.geoip_lookup(host)
+                if g.get("cc") in ("RU", "BY", "IR", "KP", "CN"):
+                    return True
+        return host in known_blocked_ips
+
     # 1. Извлекаем проверенные ноды из verified.json и исключаем RU-выходы (для Gemini они гарантированный 403)
     verif_f = os.path.join(CACHE, "verified.json")
     known_ru = set()
@@ -237,7 +261,7 @@ def pick_candidates():
         if not l or l in known_ru:
             continue
         a = sa._host_of(l)
-        if a and a[0] in known_blocked_ips:
+        if a and _host_blocked(a[0]):
             continue
         f = fam(l)
         if f in groups:
@@ -249,7 +273,7 @@ def pick_candidates():
         if link in known_ru or link in seen_in_groups:
             continue
         a = sa._host_of(link)
-        if a and a[0] in known_blocked_ips:
+        if a and _host_blocked(a[0]):
             continue
         f = fam(link)
         if f in groups:
@@ -290,9 +314,9 @@ def pick_candidates():
     groups["hy2"].sort(key=hy2_pri)
 
     picked, per_addr = [], {}
-    # Первыми отбираем VLESS и Shadowsocks — основной TCP-транспорт под Yota; остальные протоколы также поддерживаются sing-box
-    for f, budget in (("vless", N_VLESS), ("ss", N_SS), ("hy2", N_HY2),
-                      ("anytls", N_ANYTLS), ("trojan", N_TROJAN), ("tuic", N_TUIC)):
+    # Первыми берём протоколы с максимальной конверсией на Yota: anytls, tuic, ss, non-443 hy2, затем vless и trojan
+    for f, budget in (("anytls", b_any), ("tuic", b_tuic), ("ss", b_ss),
+                      ("hy2", b_hy2), ("vless", b_vless), ("trojan", b_tr)):
         taken = 0
         for link, delay in groups[f]:
             a = sa._host_of(link)
@@ -337,14 +361,14 @@ def pick_candidates():
 
     # 0) Добор Hysteria 2 из пула (только non-443 или obfs!)
     hy2_count = sum(1 for l in picked if l.startswith(("hy2://", "hysteria2://", "hysteria://")))
-    if hy2_count < N_HY2 and pool:
-        needed = N_HY2 - hy2_count
+    if hy2_count < b_hy2 and pool:
+        needed = b_hy2 - hy2_count
         cands = []
         for l in pool:
             if not l.startswith(("hy2://", "hysteria2://", "hysteria://")) or l in picked_set or l in known_ru or l in mtested:
                 continue
             a = sa._host_of(l)
-            if not a or a[0] in known_blocked_ips or per_addr.get(a, 0) >= PER_ADDR:
+            if not a or _host_blocked(a[0]) or per_addr.get(a, 0) >= PER_ADDR:
                 continue
             port = a[1] if a else 443
             non_std_port = (port != 443)
@@ -362,7 +386,7 @@ def pick_candidates():
             picked.append(l)
             picked_set.add(l)
             hy2_count += 1
-            if hy2_count >= N_HY2:
+            if hy2_count >= b_hy2:
                 break
 
     def _pick_proto_from_pool(prefix, target_budget, filter_fn=None, sort_key=None, mult=3):
@@ -375,7 +399,7 @@ def pick_candidates():
             if not l.startswith(prefix) or l in picked_set or l in known_ru or l in mtested:
                 continue
             a = sa._host_of(l)
-            if not a or a[0] in known_blocked_ips or per_addr.get(a, 0) >= PER_ADDR:
+            if not a or _host_blocked(a[0]) or per_addr.get(a, 0) >= PER_ADDR:
                 continue
             if filter_fn and not filter_fn(l):
                 continue
@@ -397,24 +421,26 @@ def pick_candidates():
     def vless_cand_pri(l):
         lower = l.lower()
         is_reality = ("pbk=" in l or "security=reality" in l)
+        is_ws = ("type=ws" in lower or "type=httpupgrade" in lower)
         is_ru = any(dom in lower for dom in RU_WHITELIST_SNIS)
         is_global = any(dom in lower for dom in GLOBAL_WHITELIST_SNIS)
         a = sa._host_of(l)
         is_non_443 = (a[1] != 443) if a else False
         pri = 0
-        if is_ru: pri += 40
+        if is_ru: pri += 45
         elif is_global: pri += 25
-        if is_reality: pri += 30
+        if is_ws: pri += 25   # WS даёт 16.6% против 7.9% у случайного Reality
+        elif is_reality: pri += 15
         if is_non_443: pri += 10
         return -pri
 
-    # 1) Добор VLESS, Trojan и Shadowsocks единым отбором через TCP-предфильтр
-    _pick_proto_from_pool("vless://", N_VLESS, filter_fn=is_valid_vless, sort_key=vless_cand_pri, mult=4)
-    _pick_proto_from_pool("trojan://", N_TROJAN, mult=3)
-    _pick_proto_from_pool("ss://", N_SS, filter_fn=is_valid_ss, mult=3)
+    # 1) Добор SS, VLESS и Trojan через TCP-предфильтр (приоритет high-ROI SS + VLESS-WS/Whitelist)
+    _pick_proto_from_pool("ss://", b_ss, filter_fn=is_valid_ss, mult=3)
+    _pick_proto_from_pool("vless://", b_vless, filter_fn=is_valid_vless, sort_key=vless_cand_pri, mult=4)
+    _pick_proto_from_pool("trojan://", b_tr, mult=3)
 
     # 3) anytls / tuic из пула
-    for fam_name, budget in (("anytls", N_ANYTLS), ("tuic", N_TUIC)):
+    for fam_name, budget in (("anytls", b_any), ("tuic", b_tuic)):
         if not budget:
             continue
         taken = sum(1 for l in picked if l.startswith(fam_name + "://"))
@@ -425,7 +451,7 @@ def pick_candidates():
             if not link.startswith(fam_name + "://") or link in picked_set or link in known_ru or link in mtested:
                 continue
             a = sa._host_of(link)
-            if not a or a[0] in known_blocked_ips or per_addr.get(a, 0) >= PER_ADDR:
+            if not a or _host_blocked(a[0]) or per_addr.get(a, 0) >= PER_ADDR:
                 continue
             if any(sa._host_of(p) == a for p in picked):
                 continue
@@ -824,17 +850,32 @@ def main():
             if now - v.get("ts", 0) < 7 * 86400
             and v.get("consecutive_fails", 0) < 5
             and (allow_ru or str(v.get("cc", "")).upper() != "RU")}
-    json.dump(hist, open(hist_p, "w"), ensure_ascii=False, indent=1)
-    json.dump(rows, open(OUT, "w"), ensure_ascii=False, indent=1)
+    with open(hist_p, "w", encoding="utf-8") as hf:
+        json.dump(hist, hf, ensure_ascii=False, indent=1)
+    with open(OUT, "w", encoding="utf-8") as of:
+        json.dump(rows, of, ensure_ascii=False, indent=1)
     tf = os.path.join(CACHE, "mobile_tested.json")
-    hist_t = json.load(open(tf)) if os.path.exists(tf) else {}
+    hist_t = json.load(open(tf, encoding="utf-8")) if os.path.exists(tf) else {}
     for x in rows:
         hist_t[x["link"]] = int(time.time())
     for item in sb_nodes:
         lk = item.get("link") if isinstance(item, dict) else item
         if lk:
             hist_t.setdefault(lk, int(time.time()))
-    json.dump(hist_t, open(tf, "w"))
+    with open(tf, "w", encoding="utf-8") as tff:
+        json.dump(hist_t, tff)
+    if cdb is not None:
+        try:
+            lsrc_p = os.path.join(CACHE, "link_sources.json")
+            lsrc = json.load(open(lsrc_p, encoding="utf-8")) if os.path.exists(lsrc_p) else {}
+            db = cdb.CollectorDB()
+            db.sync_history("yota", hist)
+            tested_y = [x["link"] for x in rows]
+            db.mark_tested("yota", tested_y, ok_urls=live_set)
+            db.record_source_outcomes(lsrc, tested_y, alive_urls=live_set, verified_urls=live_set, scope="yota")
+            db.close()
+        except Exception:
+            pass
     gem_ok = [x for x in live if x.get("gemini") == "ok"]
     print(f"из Yota живых: {len(live)} из {len(rows)} -> {OUT}")
     print(f"из них проверено для Gemini/Antigravity: {len(gem_ok)} из {len(live)}")
