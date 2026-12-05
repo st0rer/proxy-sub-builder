@@ -65,8 +65,16 @@ fi
 export GITHUB_REPO="${GITHUB_REPO:-}"
 
 export PROXY_SUB_HOME VPN_OUT VPN_CACHE VPN_SECRETS BIN_DIR PY_SCRAPLING NOTIFY_CMD
+if [ -z "${PROXY_SUB_BIN:-}" ]; then
+  if [ -x "$BIN_DIR/sing-box" ]; then
+    PROXY_SUB_BIN="$BIN_DIR"
+  else
+    PROXY_SUB_BIN="$HOME/bin"
+  fi
+fi
+export PATH="$HOME/bin:$BIN_DIR:$PATH"
 export PROXY_SUB_OUT="$VPN_OUT" PROXY_SUB_CACHE="$VPN_CACHE" PROXY_SUB_SECRETS="$VPN_SECRETS"
-export PROXY_SUB_BIN="$BIN_DIR"
+export PROXY_SUB_BIN
 
 mkdir -p "$VPN_OUT" "$VPN_CACHE" "$VPN_SECRETS"
 

@@ -33,14 +33,19 @@ for _d in (BASE, CACHE, OUT, SCRATCH, SECRETS):
 
 
 def binary(name):
-    """Путь к движку: PROXY_SUB_BIN → PATH → имя как есть."""
+    """Путь к движку: PROXY_SUB_BIN → ~/bin → PATH → системные пути → имя как есть."""
     candidates = [name]
     if os.name == "nt" and not name.endswith(".exe"):
         candidates.append(name + ".exe")
+    search_dirs = []
+    for d in (BIN, os.path.join(HOME, "bin"), "/usr/local/bin", "/usr/bin"):
+        if d and d not in search_dirs:
+            search_dirs.append(d)
     for cand in candidates:
-        p = os.path.join(BIN, cand)
-        if os.path.exists(p):
-            return p
+        for d in search_dirs:
+            p = os.path.join(d, cand)
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                return p
         w = shutil.which(cand)
         if w:
             return w
