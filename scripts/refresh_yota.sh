@@ -42,7 +42,7 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
     python3 "$B/yota_fallback.py" || { echo "fallback: нечего собрать"; exit 1; }
     SUB_FROM=$VPN_OUT/mobile_fallback.json \
     SUB_OUT="$OUT" \
-    SUB_CAPS="vless=100,ss=30,hy2=5,anytls=5,trojan=5,tuic=0,vmess=0" \
+    SUB_CAPS="vless=100,ss=30,hy2=15,anytls=15,trojan=15,tuic=5,vmess=0" \
     SUB_MAX_PER_PANEL=6 \
     SUB_ORDER=tcp \
     SUB_MIN_SPEED=0.03 \
@@ -51,7 +51,7 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
     SUB_NODES=nodes-yota.txt \
     SUB_V2RAY=yota.txt \
     SUB_REQUIRE_GEMINI=1 \
-    SKIP_XRAY_GATE=1 \
+    GATE_ENGINE=none \
     python3 "$B/publish_sub.py" || { echo "fallback: публикация не собралась"; exit 1; }
     python3 "$B/publish_pub.py"        || echo "repo publish yota (fallback) failed"
     python3 "$B/publish_pub.py" --gist || echo "gist publish yota (fallback) failed"
@@ -63,7 +63,7 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
 
   SUB_FROM=$VPN_OUT/mobile_results.json \
   SUB_OUT="$OUT" \
-  SUB_CAPS="vless=100,ss=30,hy2=5,anytls=5,trojan=5,tuic=0,vmess=0" \
+  SUB_CAPS="vless=100,ss=30,hy2=15,anytls=15,trojan=15,tuic=5,vmess=0" \
   SUB_MAX_PER_PANEL=6 \
   SUB_ORDER=tcp \
   SUB_MIN_SPEED=0.03 \
@@ -72,7 +72,7 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
   SUB_NODES=nodes-yota.txt \
   SUB_V2RAY=yota.txt \
   SUB_REQUIRE_GEMINI=${SUB_REQUIRE_GEMINI:-0} \
-  SKIP_XRAY_GATE=1 \
+  GATE_ENGINE=none \
   python3 "$B/publish_sub.py" || echo "публикация yota не удалась"
 
   # публикация в repo и gist: без этого шага клиент продолжает тянуть старый файл,

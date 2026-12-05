@@ -458,17 +458,7 @@ def main():
     # проверяем только старые ссылки из extra_links(), чтобы мёртвые не зависали в подписке.
     gate_engine = os.environ.get("GATE_ENGINE", "singbox").lower()
     if os.environ.get("SKIP_XRAY_GATE") != "1" and gate_engine != "none":
-        if gate_engine == "xray":
-            try:
-                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-                import xray_gate
-                gated, bad = xray_gate.gate(links)
-                if bad:
-                    print(f"xray-фильтр отбросил {len(bad)}: " + "; ".join(f"{b[0][:22]}…({b[1][:28]})" for b in bad[:3]))
-                links = gated
-            except Exception as e:
-                print(f"xray-фильтр недоступен ({type(e).__name__}) — публикую без гейта")
-        elif gate_engine == "singbox" and sbv is not None and os.path.exists(sbv.SB):
+        if gate_engine == "singbox" and sbv is not None and os.path.exists(sbv.SB):
             fresh_ok = set()
             if src:
                 fresh_ok = {r["link"] for r in rows if r.get("delay") and r.get("link")}
