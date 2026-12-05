@@ -42,7 +42,7 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
     python3 "$B/yota_fallback.py" || { echo "fallback: нечего собрать"; exit 1; }
     SUB_FROM=$VPN_OUT/mobile_fallback.json \
     SUB_OUT="$OUT" \
-    SUB_CAPS="vless=100,ss=30,hy2=15,anytls=15,trojan=15,tuic=5,vmess=0" \
+    SUB_CAPS="anytls=40,tuic=20,ss=70,hy2=35,vless=80,trojan=15,vmess=0" \
     SUB_MAX_PER_PANEL=6 \
     SUB_ORDER=tcp \
     SUB_MIN_SPEED=0.03 \
@@ -63,7 +63,7 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
 
   SUB_FROM=$VPN_OUT/mobile_results.json \
   SUB_OUT="$OUT" \
-  SUB_CAPS="vless=100,ss=30,hy2=15,anytls=15,trojan=15,tuic=5,vmess=0" \
+  SUB_CAPS="anytls=40,tuic=20,ss=70,hy2=35,vless=80,trojan=15,vmess=0" \
   SUB_MAX_PER_PANEL=6 \
   SUB_ORDER=tcp \
   SUB_MIN_SPEED=0.03 \
@@ -82,7 +82,7 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
   python3 "$B/publish_pub.py" --gist || echo "gist publish yota failed"
 
   # снимок мобильной подписки: своя история, отдельно от домашней
-  SUB_DIR="$OUT" SUB_GOOD=$VPN_OUT/good-yota SUB_FILES=nodes-yota.txt,yota.txt,clash.yaml,index.json SUB_MIN_NODES=3 \
+  SUB_DIR="$OUT" SUB_GOOD=$VPN_OUT/good-yota SUB_FILES=nodes-yota.txt,yota.txt,clash.yaml,singbox.json,index.json SUB_MIN_NODES=3 \
     python3 "$B/sub_snapshot.py" save || echo "снимок yota не снят"
 
   python3 "$B/gc_engine.py" || echo "gc failed"

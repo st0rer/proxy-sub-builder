@@ -58,6 +58,7 @@ LISTS = [
 SEARCH_QUERIES = [
     "site:t.me vless", 'site:t.me "security=reality"', "site:t.me reality vless",
     'site:t.me vless "pbk="', "site:t.me vless storage.yandex.net",
+    "site:t.me anytls", "site:t.me tuic", "site:t.me hysteria2",
     "site:t.me конфиги vpn", "site:t.me vmess trojan", "site:t.me xray reality"
 ]
 UNAME = re.compile(r"^@?([A-Za-z0-9_]{4,32})$")

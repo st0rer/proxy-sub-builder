@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Тесты исправлений глубокого аудита: парсеры, SQLite/GeoIP, UCB1, rc=3 unblock, sbgen и GC."""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch, MagicMock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+import cache_db as cdb
+import find_free_vpn as ffv
+import gc_engine as gc
+import mobile_push as mp
+import publish_sub as ps
+import sbgen
+import sub_snapshot as ss_snap
+import tg_scrape as tgs
+
+
+class TestAuditFixes(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_trojan_security_tls_not_converted_to_vless(self):
+        tr = "trojan://secretpass@example.com:443?security=tls&sni=example.com&type=ws#Troj"
+        self.assertEqual(ffv.normalize_link(tr), tr)
+        tr_uuid = "trojan://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&sni=example.com#TrojUUID"
+        self.assertEqual(ffv.normalize_link(tr_uuid), tr_uuid)
+        # А вот явная Reality-маскировка под trojan:// должна стать vless://
+        fake_tr = "trojan://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=reality&pbk=abc&sni=a.com"
+        self.assertTrue(ffv.normalize_link(fake_tr).startswith("vless://"))
+
+    def test_parse_vless_unquotes_percent_uuid(self):
+        u = "vless://%311111111-2222-3333-4444-55555555555%35@1.2.3.4:443?security=reality&pbk=abc"
+        p = ffv.parse_vless(u)
+        self.assertEqual(p["uuid"], "11111111-2222-3333-4444-555555555555")
+
+    def test_tg_sub_url_html_unescape_and_cooldown(self):
+        html_page = (
+            '<div data-post="chan/10">sub: https://sub.example.com/subapi?token=abc&amp;format=v2ray</div>'
+        )
+        seen_urls = []
+        with patch.object(tgs, "fetch", side_effect=[(html_page, 200), ("", 200)]), \
+             patch.object(tgs, "fetch_sub_links", side_effect=lambda u: seen_urls.append(u) or []):
+            tgs.scan_channel("chan", None, 1, fetched_subs={})
+        self.assertEqual(seen_urls, ["https://sub.example.com/subapi?token=abc&format=v2ray"])
+
+        now = int(time.time())
+        stats = {
+            "dead_ch": {"zero_runs": 7, "cooldown_until": now + 3600, "runs": 10},
+            "good_ch": {"zero_runs": 0, "verified_alive": 3, "rare_links": 5, "runs": 10},
+        }
+        with patch.object(tgs, "LIST_URLS", []), patch.object(tgs, "load", return_value={"dead_ch": {}, "good_ch": {}}):
+            picked = tgs.channels(10, stats)
+        self.assertIn("good_ch", picked)
+        self.assertNotIn("dead_ch", picked)
+
+    def test_sqlite_store_ucb_and_yota_budgets(self):
+        db = cdb.CollectorDB(os.path.join(self.tmp, "test.db"))
+        try:
+            self.assertEqual(cdb.normalize_history_entry(1700000000.0)["ts"], 1700000000.0)
+            db.mark_source_status("dyn_dead", False, "HTTP Error 404")
+            db.mark_source_status("dyn_dead", False, "HTTP Error 404")
+            self.assertTrue(db.is_dead_source("dyn_dead"))
+            db.mark_source_status("dyn_dead", True)
+            self.assertFalse(db.is_dead_source("dyn_dead"))
+
+            # Bloater: 200 проверок и 0 verified
+            smap = {f"vless://11111111-1111-1111-1111-{i:012d}@1.2.3.4:443": "mineral_nodes" for i in range(200)}
+            smap["anytls://pass@5.6.7.8:443"] = "barabara_merged"
+            db.record_source_outcomes(
+                smap,
+                list(smap.keys()),
+                alive_urls=["anytls://pass@5.6.7.8:443"],
+                verified_urls=["anytls://pass@5.6.7.8:443"],
+                scope="home",
+            )
+            ucb = db.get_ucb_source_weights("home", ["mineral_nodes", "barabara_merged"])
+            self.assertTrue(ucb["mineral_nodes"]["bloater"])
+            self.assertFalse(ucb["barabara_merged"]["bloater"])
+            self.assertGreater(ucb["barabara_merged"]["score"], ucb["mineral_nodes"]["score"])
+        finally:
+            db.close()
+
+        # Yota adaptive budgets from run.json
+        runs_dir = os.path.join(self.tmp, "runs", "20261205-1830")
+        os.makedirs(runs_dir, exist_ok=True)
+        out_rows = ([{"link": f"anytls://p@1.1.1.{i}:443", "delay": 100} for i in range(20)] +
+                    [{"link": f"ss://YWVzLTEyOC1nY206cGFzcw==@2.2.2.{i}:8388", "delay": 120} for i in range(25)] +
+                    [{"link": f"vless://u@3.3.3.{i}:443", "delay": 0} for i in range(100)])
+        with open(os.path.join(runs_dir, "run.json"), "w", encoding="utf-8") as f:
+            json.dump({"out": out_rows}, f)
+        with patch.dict(os.environ, {}, clear=False):
+            for k in ("PI_N_HY2", "PI_N_VLESS", "PI_N_SS", "PI_N_ANYTLS", "PI_N_TUIC", "PI_N_TROJAN"):
+                os.environ.pop(k, None)
+            budgets = cdb.compute_yota_budgets(os.path.join(self.tmp, "runs"))
+        self.assertGreaterEqual(budgets["ss"], budgets["vless"] // 2)
+        self.assertLessEqual(budgets["vless"], 95)
+
+    def test_geoip_mmdb_lookup_if_available(self):
+        if os.path.exists("/home/claw/.proxy-sub/scratch/geoip.metadb"):
+            res = cdb.geoip_lookup("8.8.8.8")
+            self.assertEqual(res.get("cc"), "US")
+
+    def test_publish_sub_unblocks_rc3_when_gate_pruned_stale(self):
+        out_dir = os.path.join(self.tmp, "sub")
+        os.makedirs(out_dir, exist_ok=True)
+        # Создаём старую подписку с 6 нодами и свежим mtime (как после restore/touch)
+        old_links = [f"vless://11111111-1111-1111-1111-{i:012d}@10.0.0.{i+1}:443?security=reality&pbk=abc" for i in range(6)]
+        with open(os.path.join(out_dir, "nodes.txt"), "w", encoding="utf-8") as f:
+            f.write("\n".join(old_links) + "\n")
+        fresh = "hy2://pass@45.86.158.1:8443?sni=a.com#Fresh"
+        stale_alive = "vless://22222222-2222-2222-2222-222222222222@45.86.158.2:443?security=reality&pbk=abc#StaleOk"
+        stale_dead = "vless://33333333-3333-3333-3333-333333333333@45.86.158.3:443?security=reality&pbk=abc#StaleDead"
+
+        with open(os.path.join(self.tmp, "verified.json"), "w", encoding="utf-8") as f:
+            json.dump([{"link": fresh, "cc": "DE", "delay": 50, "speed_MBps": 3.0}], f)
+        with open(os.path.join(self.tmp, "history.json"), "w", encoding="utf-8") as f:
+            json.dump({}, f)
+
+        def mock_sb_run(cmd, *args, **kwargs):
+            m = MagicMock()
+            m.stdout = json.dumps({"link": stale_alive, "alive": True}) + "\n" + json.dumps({"link": stale_dead, "alive": False}) + "\n"
+            m.returncode = 0
+            return m
+
+        env = {"SUB_OUT": out_dir, "SUB_MIN_NODES": "2", "NO_MERGE": "1", "GATE_ENGINE": "singbox"}
+        with patch.dict(os.environ, env), patch("publish_sub.CACHE", self.tmp), \
+             patch("publish_sub.load_links", return_value=[fresh, stale_alive, stale_dead]), \
+             patch("publish_sub.owned_links", return_value=[]), \
+             patch("os.path.exists", side_effect=lambda p: True if str(p).endswith("sing-box") else os.path.isfile(p) or os.path.isdir(p)), \
+             patch("subprocess.run", side_effect=mock_sb_run):
+            rc = ps.main()
+        # Раньше 2 < 6*0.5 давало вечный rc=3; теперь после отсева гейтом старых нод публикуется без блока!
+        self.assertEqual(rc, 0)
+        idx = json.load(open(os.path.join(out_dir, "index.json"), encoding="utf-8"))
+        self.assertIn("published_ts", idx)
+
+    def test_sbgen_modern_utls_dns_and_interrupt(self):
+        tr = sbgen.parse_trojan("trojan://pw@t.example.com:443?sni=t.example.com")
+        self.assertEqual(tr["tls"]["utls"]["fingerprint"], "chrome")
+        any_ob = sbgen.parse_anytls("anytls://pw@a.example.com:443?sni=a.example.com")
+        self.assertEqual(any_ob["tls"]["utls"]["fingerprint"], "chrome")
+        ss_ob = sbgen.parse_ss("ss://YWVzLTEyOC1nY206cGFzcw==@s.example.com:8388?plugin=obfs-local%3Bobfs%3Dtls")
+        self.assertEqual(ss_ob.get("plugin"), "obfs-local")
+
+        src = os.path.join(self.tmp, "nodes.txt")
+        out = os.path.join(self.tmp, "sb.json")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write("vless://11111111-2222-3333-4444-555555555555@45.86.158.1:443?security=reality&sni=dl.google.com&pbk=4guBGe6r_cFxgQJeUGvfPCYwcQ2TXURlGOs6vyqH1kY\n")
+        with patch.dict(os.environ, {"SINGBOX_SOURCE": src, "SINGBOX_CONFIG": out, "SINGBOX_CF_NODE": os.path.join(self.tmp, "none.json")}), \
+             patch.object(sys, "argv", ["sbgen.py"]):
+            sbgen.main()
+        cfg = json.load(open(out, encoding="utf-8"))
+        self.assertIn("dns", cfg)
+        auto = next(o for o in cfg["outbounds"] if o["tag"] == "auto")
+        self.assertIs(auto["interrupt_exist_connections"], False)
+        sniff_rule = next(r for r in cfg["route"]["rules"] if r.get("action") == "sniff")
+        self.assertIn("socks-in", sniff_rule["inbound"])
+
+    def test_gc_engine_cleans_json_scratch_keeps_geo(self):
+        scr = os.path.join(self.tmp, "scratch")
+        os.makedirs(scr, exist_ok=True)
+        old_scan = os.path.join(scr, "scan_sb_0.json")
+        keep_geo = os.path.join(scr, "geoip.metadb")
+        for p in (old_scan, keep_geo):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("{}")
+            os.utime(p, (time.time() - 5 * 3600, time.time() - 5 * 3600))
+        freed = {"scratch": 0}
+        with patch("gc_engine.SCRATCH", scr):
+            gc.gc_scratch(freed)
+        self.assertFalse(os.path.exists(old_scan))
+        self.assertTrue(os.path.exists(keep_geo))
+
+    def test_sub_snapshot_without_mihomo(self):
+        sub_d = os.path.join(self.tmp, "sub")
+        os.makedirs(sub_d, exist_ok=True)
+        with open(os.path.join(sub_d, "nodes.txt"), "w", encoding="utf-8") as f:
+            f.write("vless://11111111-2222-3333-4444-555555555555@1.1.1.1:443#N1\n")
+        with open(os.path.join(sub_d, "index.json"), "w", encoding="utf-8") as f:
+            json.dump({"count": 1}, f)
+        with patch("sub_snapshot.SUB", sub_d), patch("sub_snapshot.MIN_NODES", 1):
+            ok, msg = ss_snap.check(quiet=True)
+        self.assertTrue(ok, msg)
+
+    def test_mobile_push_filters_speedtest_trap(self):
+        with open(os.path.join(self.tmp, "all_links.json"), "w", encoding="utf-8") as f:
+            json.dump([
+                "vless://11111111-1111-1111-1111-111111111111@www.speedtest.net:443?security=tls&sni=www.speedtest.net",
+                "anytls://pass@45.86.158.10:443?sni=example.com",
+            ], f)
+        with open(os.path.join(self.tmp, "alive.json"), "w", encoding="utf-8") as f:
+            json.dump({}, f)
+        with patch("mobile_push.CACHE", self.tmp), patch("mobile_push.FAST_TCP_PRECHECK", False):
+            cands = mp.pick_candidates()
+        self.assertFalse(any("speedtest.net" in c for c in cands))
+        self.assertTrue(any("45.86.158.10" in c for c in cands))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -14,9 +14,16 @@ import glob
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 import paths  # noqa: E402  (локальные пути проекта)
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import cache_db as cdb
+except Exception:
+    cdb = None
 
 HOME = os.path.expanduser("~")
 SCRATCH = paths.SCRATCH
@@ -51,11 +58,13 @@ def gc_scratch(freed):
     if not os.path.isdir(SCRATCH):
         return
     cut = time.time() - SCRATCH_HOURS * 3600
-    pats = ("scan_*.yaml", "scan_*.log", "batch_*.yaml", "batch_*.log",
+    pats = ("scan_*.yaml", "scan_*.json", "scan_*.log",
+            "batch_*.yaml", "batch_*.json", "batch_*.log",
             "verify.yaml", "verify.log", "livechk.yaml", "livechk.log",
             "_probe.yaml", "vlog.txt", "tr_test.*", "audit*.yaml",
             "mobile_candidates*.json", "test_out_*.json", "*.tmp",
-            "fast_pass_cand.txt", "sb_check.json", "tg_fresh_*.txt")
+            "fast_pass_cand.txt", "fast_pass_*.json",
+            "sb_check.json", "sb_verify*.json", "tg_fresh_*.txt")
     for pat in pats:
         for p in glob.glob(os.path.join(SCRATCH, pat)):
             if os.path.basename(p) in PROTECT:
@@ -74,36 +83,73 @@ def gc_clean(freed):
 
 
 def gc_history(freed):
+    cut = time.time() - HISTORY_DAYS * 86400
     for fname in ("history.json", "mobile_history.json", "mobile_tested.json"):
         p = os.path.join(CACHE, fname)
         if not os.path.exists(p):
             continue
         try:
-            h = json.load(open(p))
+            with open(p, encoding="utf-8") as fp:
+                h = json.load(fp)
         except Exception:
             continue
-        cut = time.time() - HISTORY_DAYS * 86400
         if isinstance(h, dict):
             new = {k: v for k, v in h.items() if (isinstance(v, (int, float)) and v >= cut) or (isinstance(v, dict) and v.get("ts", cut) >= cut)}
             if len(new) != len(h):
                 tmp = p + ".tmp"
-                json.dump(new, open(tmp, "w"))
+                with open(tmp, "w", encoding="utf-8") as fp:
+                    json.dump(new, fp)
                 os.replace(tmp, p)
                 freed["history"] += len(h) - len(new)
+
+    # Чистим link_sources.json от устаревших ключей, которых нет ни в all_links, ни в history
+    ls_p = os.path.join(CACHE, "link_sources.json")
+    al_p = os.path.join(CACHE, "all_links.json")
+    hist_p = os.path.join(CACHE, "history.json")
+    if os.path.exists(ls_p) and os.path.exists(al_p):
+        try:
+            with open(al_p, encoding="utf-8") as fp:
+                active = set(json.load(fp))
+            if os.path.exists(hist_p):
+                with open(hist_p, encoding="utf-8") as fp:
+                    active |= set(json.load(fp))
+            with open(ls_p, encoding="utf-8") as fp:
+                lsrc = json.load(fp)
+            if isinstance(lsrc, dict):
+                pruned_lsrc = {k: v for k, v in lsrc.items() if k in active}
+                if len(pruned_lsrc) < len(lsrc):
+                    tmp = ls_p + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as fp:
+                        json.dump(pruned_lsrc, fp)
+                    os.replace(tmp, ls_p)
+                    freed["history"] += len(lsrc) - len(pruned_lsrc)
+        except Exception:
+            pass
+
+    if cdb is not None:
+        try:
+            db = cdb.CollectorDB()
+            comp = db.compact(history_days=HISTORY_DAYS, tested_days=7, links_days=7)
+            freed["history"] += sum(comp.values())
+            db.close()
+        except Exception:
+            pass
 
 
 def gc_web(freed):
     p = os.path.join(CACHE, "web_links.txt")
     if not os.path.exists(p):
         return
-    lines = [l.strip() for l in open(p) if l.strip().startswith(("ss://", "vless://", "vmess://",
-                                                               "trojan://", "hy2://", "hysteria2://",
-                                                               "tuic://", "anytls://"))]
+    with open(p, encoding="utf-8", errors="ignore") as fp:
+        lines = [l.strip() for l in fp if l.strip().startswith(("ss://", "vless://", "vmess://",
+                                                                "trojan://", "hy2://", "hysteria2://",
+                                                                "tuic://", "anytls://"))]
     uniq = list(dict.fromkeys(reversed(lines)))      # свежие в конце файла -> они первыми
     uniq = list(reversed(uniq))[:WEB_MAX]
     if len(uniq) != len(lines):
         tmp = p + ".tmp"
-        open(tmp, "w").write("\n".join(uniq) + "\n")
+        with open(tmp, "w", encoding="utf-8") as fp:
+            fp.write("\n".join(uniq) + ("\n" if uniq else ""))
         os.replace(tmp, p)
         freed["web_dedup"] = len(lines) - len(uniq)
 
@@ -126,13 +172,15 @@ def gc_logs(freed):
 def mem_state():
     info = {}
     try:
-        for line in open("/proc/meminfo"):
-            k, v = line.split(":", 1)
-            info[k] = int(v.split()[0]) // 1024
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                info[k] = int(v.split()[0]) // 1024
     except Exception:
         return None
     try:
-        ps = os.popen("ps -eo rss,args --sort=-rss | head -6").read().strip().splitlines()
+        r = subprocess.run(["ps", "-eo", "rss,args", "--sort=-rss"], capture_output=True, text=True, timeout=5)
+        ps = r.stdout.strip().splitlines()[:6] if r.returncode == 0 else []
     except Exception:
         ps = []
     return info, ps

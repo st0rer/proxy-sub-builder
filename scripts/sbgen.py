@@ -38,7 +38,7 @@ USE_RECORD_FRAGMENT = supports_record_fragment()
 def parse_vless(u):
     p = up.urlparse(u)
     q = dict(up.parse_qsl(p.query))
-    ob = {"type": "vless", "server": p.hostname, "server_port": p.port, "uuid": p.username}
+    ob = {"type": "vless", "server": p.hostname, "server_port": p.port, "uuid": up.unquote(p.username or "")}
     if q.get("flow"):
         ob["flow"] = q["flow"]
     sec = q.get("security", "none")
@@ -50,7 +50,7 @@ def parse_vless(u):
             tls["alpn"] = q["alpn"].split(",")
         if q.get("fp"):
             tls["utls"] = {"enabled": True, "fingerprint": q["fp"]}
-        if q.get("allowInsecure") in ("1", "true"):
+        if q.get("allowInsecure") in ("1", "true") or q.get("insecure") in ("1", "true"):
             tls["insecure"] = True
         if sec == "reality":
             tls["reality"] = {"enabled": True, "public_key": q.get("pbk", ""),
@@ -79,9 +79,9 @@ def parse_hy2(u):
     q = dict(up.parse_qsl(p.query))
     srv = p.hostname or ""
     is_ip = bool(re.match(r"^\d+\.\d+\.\d+\.\d+$", srv))
-    insecure = (q.get("insecure") in ("1", "true")) or is_ip
+    insecure = (q.get("insecure") in ("1", "true") or q.get("allowInsecure") in ("1", "true")) or is_ip
     ob = {"type": "hysteria2", "server": srv, "server_port": p.port,
-          "password": p.username or "",
+          "password": up.unquote(p.username or ""),
           "tls": {"enabled": True, "insecure": insecure}}
     if q.get("sni"):
         ob["tls"]["server_name"] = q["sni"]
@@ -92,8 +92,9 @@ def parse_hy2(u):
 
 def parse_ss(u):
     raw = u[5:].split("#", 1)[0]
+    query_str = ""
     if "?" in raw:
-        raw, _ = raw.split("?", 1)
+        raw, query_str = raw.split("?", 1)
     # SIP002 / Outline: вся связка (method:password@host:port) может быть закодирована в base64
     if "@" not in raw:
         try:
@@ -122,16 +123,26 @@ def parse_ss(u):
         host, _, port = hp.rpartition(":")
     if not host or not port.isdigit():
         return None
-    return {"type": "shadowsocks", "server": host, "server_port": int(port),
-            "method": method, "password": password}
+    ob = {"type": "shadowsocks", "server": host, "server_port": int(port),
+          "method": method, "password": password}
+    if query_str:
+        q = dict(up.parse_qsl(query_str))
+        if q.get("plugin"):
+            pl_name, _, pl_opts = q["plugin"].partition(";")
+            if pl_name in ("obfs-local", "simple-obfs"):
+                ob["plugin"] = "obfs-local"
+                if pl_opts:
+                    ob["plugin_opts"] = pl_opts
+    return ob
 
 
 def parse_trojan(u):
     p = up.urlparse(u)
     q = dict(up.parse_qsl(p.query))
     ob = {"type": "trojan", "server": p.hostname, "server_port": p.port,
-          "password": p.username or ""}
-    tls = {"enabled": True}
+          "password": up.unquote(p.username or "")}
+    tls = {"enabled": True,
+           "utls": {"enabled": True, "fingerprint": q.get("fp") or "chrome"}}
     if q.get("sni"):
         tls["server_name"] = q["sni"]
     if q.get("allowInsecure") in ("1", "true") or q.get("insecure") in ("1", "true"):
@@ -156,8 +167,9 @@ def parse_anytls(u):
     p = up.urlparse(u)
     q = dict(up.parse_qsl(p.query))
     ob = {"type": "anytls", "server": p.hostname, "server_port": p.port,
-          "password": p.username or ""}
-    tls = {"enabled": True}
+          "password": up.unquote(p.username or "")}
+    tls = {"enabled": True,
+           "utls": {"enabled": True, "fingerprint": q.get("fp") or "chrome"}}
     if q.get("sni"):
         tls["server_name"] = q["sni"]
     if q.get("allowInsecure") in ("1", "true") or q.get("insecure") in ("1", "true"):
@@ -424,7 +436,7 @@ def main():
             "sniff": True
         })
 
-    sniff_inbounds = [i["tag"] for i in inbounds if i["type"] in ("tun", "tproxy")]
+    sniff_inbounds = [i["tag"] for i in inbounds if i["type"] in ("tun", "tproxy", "socks") and not str(i["tag"]).startswith("socks-own")]
 
     # Пул для Google-сервисов (gcp): ноды вне Cloudflare, подтверждённые Gemini/CloudCode.
     # Приоритет: Hysteria2 (быстрый UDP/BBR без потерь), затем VLESS/Trojan/SS.
@@ -485,15 +497,27 @@ def main():
 
     cfg = {
         "log": {"level": "warn", "timestamp": True},
+        "dns": {
+            "servers": [
+                {"tag": "dns-direct", "type": "local"},
+                {"tag": "dns-proxy", "type": "udp", "server": "1.1.1.1", "detour": "proxy"}
+            ],
+            "rules": [
+                {"domain_suffix": [".ru", ".su", ".xn--p1ai"], "server": "dns-direct"}
+            ],
+            "final": "dns-proxy"
+        },
         "inbounds": inbounds,
         "endpoints": endpoints,
         "outbounds": own + out + [
             {"type": "urltest", "tag": "auto", "outbounds": auto_outbounds,
              "url": "https://www.gstatic.com/generate_204",
-             "interval": "1m", "tolerance": 30},
+             "interval": "1m", "tolerance": 30,
+             "interrupt_exist_connections": False},
             {"type": "urltest", "tag": "video-auto", "outbounds": video_candidates,
              "url": "https://www.gstatic.com/generate_204",
-             "interval": "2m", "tolerance": 25},
+             "interval": "2m", "tolerance": 25,
+             "interrupt_exist_connections": False},
             {"type": "selector", "tag": "video",
              "outbounds": own_tags + ["video-auto"] + video_candidates,
              "default": own_tags[0] if own_tags else "video-auto"},
@@ -509,6 +533,7 @@ def main():
                 *[{"inbound": [f"socks-own{i+1}"], "outbound": tag}
                   for i, tag in enumerate(own_tags[:2])],
                 {"inbound": sniff_inbounds, "action": "sniff"},
+                {"protocol": "dns", "action": "hijack-dns"},
                 # Universal QUIC reject (UDP 443): prevents stalls across all services
                 {
                     "network": "udp",
@@ -516,11 +541,14 @@ def main():
                     "action": "reject",
                     "method": "default",
                 },
+                {"ip_is_private": True, "outbound": "direct"},
+                {"domain_suffix": [".ru", ".su", ".xn--p1ai", ".local"], "outbound": "direct"},
                 {"domain_suffix": VIDEO_DOMAINS, "outbound": "video"},
                 {"domain_suffix": GCP_BYPASS, "outbound": "proxy"},
                 {"domain_suffix": GCP_DOMAINS, "outbound": "gcp"},
             ],
             "final": "proxy",
+            "default_domain_resolver": "dns-direct",
             "auto_detect_interface": True,
         },
         # unified_delay знает только sing-box >= 1.14; на 1.13.x роутерный check падает

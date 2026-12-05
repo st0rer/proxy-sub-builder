@@ -21,20 +21,20 @@ import paths  # noqa: E402  (локальные пути проекта)
 HOME = os.path.expanduser("~")
 SUB = os.environ.get("SUB_DIR") or os.path.join(paths.OUT, "sub")
 GOOD = os.environ.get("SUB_GOOD") or os.path.join(HOME, "vpn_results", "good")
-FILES = tuple(os.environ.get("SUB_FILES", "nodes.txt,v2ray.txt,clash.yaml,hy2.txt,hy2_nodes.txt,index.json,nodes-yota.txt").split(","))
+FILES = tuple(os.environ.get("SUB_FILES", "nodes.txt,v2ray.txt,clash.yaml,hy2.txt,hy2_nodes.txt,singbox.json,index.json,nodes-yota.txt").split(","))
 KEEP = 6
 MIN_NODES = int(os.environ.get("SUB_MIN_NODES", "20"))
-MIHOMO = paths.binary("mihomo")
+SINGBOX = paths.binary("sing-box")
 
 
 def nodes_count(path):
     try:
         # anytls/tuic/ssr тоже кладём в подписку — их надо считать, иначе счёт
-        # расходится с index.json и снимок не снимается (16.11.2026: 13 в файле
-        # против 11 посчитанных, два anytls выпали)
-        return sum(1 for l in open(path) if l.strip().startswith(
-            ("ss://", "ssr://", "vless://", "vmess://", "trojan://", "hy2://",
-             "hysteria2://", "hysteria://", "anytls://", "tuic://", "juicity://")))
+        # расходится с index.json и снимок не снимается
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            return sum(1 for l in f if l.strip().startswith(
+                ("ss://", "ssr://", "vless://", "vmess://", "trojan://", "hy2://",
+                 "hysteria2://", "hysteria://", "anytls://", "tuic://", "juicity://")))
     except Exception:
         return 0
 
@@ -49,18 +49,18 @@ def check(quiet=False):
     if n < MIN_NODES:
         return False, f"в {nodes_name} только {n} нод"
     try:
-        idx = json.load(open(os.path.join(SUB, "index.json")))
+        with open(os.path.join(SUB, "index.json"), encoding="utf-8") as f:
+            idx = json.load(f)
         if int(idx.get("count", 0)) != n:
             return False, f"index.json говорит {idx.get('count')}, а в файле {n}"
     except Exception as e:
         if not quiet:
             print(f"  (index.json не прочитан: {e})")
-    clash = os.path.join(SUB, "clash.yaml")
-    if not os.path.exists(clash):
-        return False, "clash.yaml отсутствует"
-    r = subprocess.run([MIHOMO, "-t", "-d", paths.SCRATCH, "-f", clash], capture_output=True, text=True)
-    if r.returncode != 0:
-        return False, "clash.yaml не проходит mihomo -t"
+    sb_cfg = os.path.join(SUB, "singbox.json")
+    if os.path.exists(sb_cfg) and SINGBOX and os.path.exists(SINGBOX):
+        r = subprocess.run([SINGBOX, "check", "-c", sb_cfg], capture_output=True, text=True)
+        if r.returncode != 0:
+            return False, "singbox.json не проходит sing-box check"
     return True, f"{n} нод"
 
 

@@ -159,7 +159,17 @@ def to_repo(repo, branch="main", readme=None):
     commit = api("POST", f"/repos/{repo}/git/commits", commit_body)["sha"]
 
     if head:
-        api("PATCH", f"/repos/{repo}/git/refs/heads/{branch}", {"sha": commit, "force": False})
+        try:
+            api("PATCH", f"/repos/{repo}/git/refs/heads/{branch}", {"sha": commit, "force": False})
+        except RuntimeError as e:
+            if "422" in str(e) or "fast forward" in str(e).lower():
+                # Конкурентный пуш сдвинул HEAD — перечитываем свежий HEAD и повторяем коммит поверх него
+                head = api("GET", f"/repos/{repo}/git/ref/heads/{branch}")["object"]["sha"]
+                commit_body["parents"] = [head]
+                commit = api("POST", f"/repos/{repo}/git/commits", commit_body)["sha"]
+                api("PATCH", f"/repos/{repo}/git/refs/heads/{branch}", {"sha": commit, "force": False})
+            else:
+                raise
     else:
         api("POST", f"/repos/{repo}/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit})
     # read-back: успешный ответ GitHub ещё не значит, что ветка сдвинулась на наш коммит

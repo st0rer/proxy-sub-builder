@@ -2,8 +2,8 @@
 Description=Mobile subscription refresh three times a day
 
 [Timer]
-# Nodes live for hours; three runs keep max staleness at 8 h.
-OnCalendar=*-*-* 02,10,18:30:00
+# Staggered from subs-refresh (:10) so N100 cache/GitHub pushes never race at 18:30.
+OnCalendar=*-*-* 02,10,18:45:00
 Persistent=true
 
 [Install]
