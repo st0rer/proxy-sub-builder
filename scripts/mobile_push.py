@@ -36,12 +36,12 @@ PI_PASS = os.environ.get("PI_PASS") or paths.secret("pi_pass", "")
 WORK = "/run/vpntest"          # tmpfs на малинке: SD-карту не изнашиваем
 OUT = os.path.join(paths.OUT, "mobile_results.json")
 CACHE = paths.CACHE
-# Квоты оптимизированы под Yota (ТСПУ режет QUIC/UDP, Keenetic Xray принимает VLESS и SS)
-N_HY2 = int(os.environ.get("PI_N_HY2", "10"))
-N_VLESS = int(os.environ.get("PI_N_VLESS", "260"))
+# Квоты оптимизированы под Yota и sing-box на всех клиентах
+N_HY2 = int(os.environ.get("PI_N_HY2", "20"))
+N_VLESS = int(os.environ.get("PI_N_VLESS", "250"))
 N_SS = int(os.environ.get("PI_N_SS", "25"))
-N_ANYTLS = int(os.environ.get("PI_N_ANYTLS", "5"))
-N_TUIC = int(os.environ.get("PI_N_TUIC", "0"))
+N_ANYTLS = int(os.environ.get("PI_N_ANYTLS", "15"))
+N_TUIC = int(os.environ.get("PI_N_TUIC", "5"))
 N_TROJAN = int(os.environ.get("PI_N_TROJAN", "5"))
 N_POOL = int(os.environ.get("PI_N_POOL", "100"))  # добор из пула
 N_SIB = int(os.environ.get("PI_N_SIB", "40"))     # адреса рабочих панелей (выход 45% против 8%)
@@ -290,7 +290,7 @@ def pick_candidates():
     groups["hy2"].sort(key=hy2_pri)
 
     picked, per_addr = [], {}
-    # Первыми отбираем VLESS и Shadowsocks — именно их поддерживает Keenetic Xray и не блокирует Yota
+    # Первыми отбираем VLESS и Shadowsocks — основной TCP-транспорт под Yota; остальные протоколы также поддерживаются sing-box
     for f, budget in (("vless", N_VLESS), ("ss", N_SS), ("hy2", N_HY2),
                       ("anytls", N_ANYTLS), ("trojan", N_TROJAN), ("tuic", N_TUIC)):
         taken = 0

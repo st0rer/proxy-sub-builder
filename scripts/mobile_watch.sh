@@ -4,7 +4,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/env.sh"
 #
 # Зачем: 16.11 клиент показывал «ни один не работает», потому что в gist лежала
 # версия двухчасовой давности из 10 мёртвых нод, а обновление происходило только
-# дважды в сутки. Теперь живой монитор на малинке (xray-checker, порт 2113) и
+# дважды в сутки. Теперь живой монитор на малинке (sb-checker на sing-box, порт 2113) и
 # проверка свежести публикации ловят это в течение получаса.
 set -uo pipefail
 
@@ -32,7 +32,7 @@ fi
 
 read -r total alive <<<"$(printf '%s\n' "$metrics" | python3 -c "
 import sys
-lat=[int(l.rsplit(' ',1)[1]) for l in sys.stdin if l.startswith('xray_proxy_latency_ms{')]
+lat=[int(l.rsplit(' ',1)[1]) for l in sys.stdin if l.startswith(('sb_proxy_latency_ms{','xray_proxy_latency_ms{'))]
 print(len(lat), sum(1 for v in lat if v>0))")"
 
 # 2. свежесть публикации: клиент видит gist, а не локальный файл

@@ -83,5 +83,24 @@ class TestSingboxSchema(unittest.TestCase):
         self.assertIsNone(sa.sanitize_proxy(bad_ss))
 
 
+    def test_sb_checker_probe_config_and_metrics(self):
+        import sb_checker as sbc
+        sample_sub = {
+            "outbounds": [
+                {"type": "selector", "tag": "PROXY", "outbounds": ["node-1"]},
+                {"type": "vless", "tag": "node-1", "server": "1.2.3.4", "server_port": 443, "uuid": "u"},
+                {"type": "anytls", "tag": "node-2", "server": "5.6.7.8", "server_port": 443, "password": "p"},
+                {"type": "direct", "tag": "direct"},
+            ]
+        }
+        cfg, items = sbc.build_probe_config(sample_sub, base_port=24000)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["port"], 24000)
+        self.assertEqual(items[1]["port"], 24001)
+        self.assertEqual([o["tag"] for o in cfg["outbounds"]], ["node-1", "node-2", "direct"])
+        txt = sbc.render_metrics([{"tag": "node-1", "proto": "vless", "address": "1.2.3.4:443", "latency_ms": 350}])
+        self.assertIn('sb_proxy_latency_ms{address="1.2.3.4:443",name="node-1",protocol="vless"} 350', txt)
+
+
 if __name__ == "__main__":
     unittest.main()
