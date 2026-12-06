@@ -65,7 +65,7 @@ def top_channels(limit):
     return [n for n, _ in rows[:limit]]
 
 
-def _tcp_prefilter(links, timeout=1.2, workers=64):
+def _tcp_prefilter(links, timeout=1.8, workers=96):
     """Отсеиваем закрытые TCP-порты за пару секунд до запуска sb_verify."""
     import concurrent.futures as cf, socket, scan_any as sa
     if not links or os.environ.get("SKIP_TCP_PRECHECK") == "1":
@@ -129,7 +129,7 @@ def verify(links, limit):
     with open(path, "w") as f:
         for l in links[:limit]:
             f.write(l + "\n")
-    env = dict(os.environ, SB_TIMEOUT="6", SB_PAR="16", SB_SPEED_TOP="6")
+    env = dict(os.environ, SB_TIMEOUT="7", SB_PAR="32", SB_SPEED_TOP="15")
     r = subprocess.run([sys.executable, os.path.join(B, "sb_verify.py"), path, str(limit)],
                        capture_output=True, text=True, env=env, timeout=900)
     rows = []
@@ -192,8 +192,8 @@ def merge_and_publish(rows, alive_links, link_origins=None):
 
 
 def main():
-    n_chan = int(sys.argv[1]) if len(sys.argv) > 1 else 15
-    n_links = int(sys.argv[2]) if len(sys.argv) > 2 else 150
+    n_chan = int(sys.argv[1]) if len(sys.argv) > 1 else 25
+    n_links = int(sys.argv[2]) if len(sys.argv) > 2 else 250
     t0 = time.time()
     channels = top_channels(n_chan)
     if not channels:

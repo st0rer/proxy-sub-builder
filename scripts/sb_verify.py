@@ -75,20 +75,29 @@ def tls_block(p, quic=False, enable_fragment=True):
     return tls
 
 
+def _clean_ws_path(raw_path):
+    path = raw_path or "/"
+    # "/?ed=2560" — это путь "/" плюс early-data в query; sing-box query в path не понимает
+    if "?" in path:
+        path = path.split("?", 1)[0] or "/"
+    path = re.sub(r"%(?![0-9a-fA-F]{2})", "%25", path)
+    return path if path.startswith("/") else "/" + path
+
+
 def transport_block(p):
     net = p.get("network")
     if net == "ws":
         ws = p.get("ws-opts") or {}
-        path = ws.get("path") or "/"
-        # "/?ed=2560" — это путь "/" плюс early-data в query; sing-box query в path не понимает
-        if "?" in path:
-            path = path.split("?", 1)[0] or "/"
-        path = re.sub(r"%(?![0-9a-fA-F]{2})", "%25", path)
-        if not path.startswith("/"):
-            path = "/" + path
-        t = {"type": "ws", "path": path}
+        t = {"type": "ws", "path": _clean_ws_path(ws.get("path"))}
         if (ws.get("headers") or {}).get("Host"):
             t["headers"] = {"Host": ws["headers"]["Host"]}
+        return t
+    if net == "httpupgrade":
+        hu = p.get("httpupgrade-opts") or {}
+        t = {"type": "httpupgrade", "path": _clean_ws_path(hu.get("path"))}
+        host = hu.get("host") or (hu.get("headers") or {}).get("Host")
+        if host:
+            t["host"] = host
         return t
     if net == "grpc":
         return {"type": "grpc", "service_name": (p.get("grpc-opts") or {}).get("grpc-service-name") or ""}
