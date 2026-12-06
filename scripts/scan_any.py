@@ -23,7 +23,9 @@ import paths  # noqa: E402  (локальные пути проекта)
 HOME = os.path.expanduser("~")
 BIN = paths.binary("mihomo")
 SB_BIN = paths.binary("sing-box")
+SB_PROBE = paths.binary("sb-probe")
 SCAN_ENGINE = os.environ.get("SCAN_ENGINE", "singbox").lower()
+SCAN_USE_SB_PROBE = os.environ.get("SCAN_USE_SB_PROBE", "1")
 SCRATCH = paths.SCRATCH
 CACHE = paths.CACHE
 RAW = os.path.join(CACHE, "raw")
@@ -1090,18 +1092,42 @@ def latency(n_vless=1400):
     k = kill_stale_mihomo()
     if k:
         print(f"  (убито осиротевших движков: {k})")
-    print(f"движок сканирования задержки: {'sing-box' if runner == run_chunk_sb else 'mihomo'}")
+    print(f"движок сканирования задержки: {'sb-probe' if (runner == run_chunk_sb and SCAN_USE_SB_PROBE != '0' and os.path.exists(SB_PROBE)) else ('sing-box' if runner == run_chunk_sb else 'mihomo')}")
     alive = {}
-    CH = CHUNK
-    for i in range(0, len(cand), CH):
+    used_native = False
+    if runner == run_chunk_sb and SCAN_USE_SB_PROBE != "0" and os.path.exists(SB_PROBE):
         t0 = time.time()
         try:
-            r = runner(cand[i:i + CH], i // CH)
+            import sb_verify as sbv
+            nodes = sbv.build_probe_nodes(cand, prefix="p", enable_fragment=True, filter_fn=_sb_supported, dedupe=True)
+            rows = sbv.run_sb_probe(
+                nodes,
+                probe_bin=SB_PROBE,
+                mode="latency",
+                par=int(os.environ.get("SCAN_PROBE_PAR", "64")),
+                timeout=int(os.environ.get("SCAN_PROBE_TIMEOUT", "4")),
+                tries=int(os.environ.get("SCAN_PROBE_TRIES", "2")),
+                check_16k=False,
+                ip=False,
+                speed_top=0,
+            )
+            if rows is not None:
+                alive = {r["link"]: int(r["delay"]) for r in rows if r.get("alive") and int(r.get("delay") or 0) > 0}
+                used_native = True
+                print(f"sb-probe latency: {len(alive)} alive из {len(nodes)} за {time.time() - t0:.1f}s", flush=True)
         except Exception as e:
-            print(f"  !! чанк {i // CH} упал ({type(e).__name__}: {str(e)[:60]}) — иду дальше", flush=True)
-            r = {}
-        alive.update(r)
-        print(f"chunk {i // CH}: {len(r)} alive за {time.time() - t0:.0f}s", flush=True)
+            print(f"  !! sb-probe latency упал ({type(e).__name__}: {str(e)[:60]}) — откат на sing-box", flush=True)
+    if not used_native:
+        CH = CHUNK
+        for i in range(0, len(cand), CH):
+            t0 = time.time()
+            try:
+                r = runner(cand[i:i + CH], i // CH)
+            except Exception as e:
+                print(f"  !! чанк {i // CH} упал ({type(e).__name__}: {str(e)[:60]}) — иду дальше", flush=True)
+                r = {}
+            alive.update(r)
+            print(f"chunk {i // CH}: {len(r)} alive за {time.time() - t0:.0f}s", flush=True)
     with open(ALIVE_F, "w", encoding="utf-8") as af:
         json.dump(alive, af, indent=1)
     # Ограничиваем размер TESTED_F актуальным окном, чтобы не пух до сотен тысяч строк
@@ -1457,6 +1483,88 @@ def _sb_filter_valid(outbounds):
     return bisect(obs)
 
 
+def _resolve_and_filter_ips(ips, geo_cache, skip_ccs, max_per_exit):
+    """Обогащает exit IP через maxmind/ipinfo и отфильтровывает RU/skip и дубли IP."""
+    import concurrent.futures as cf
+    missing = [ip for ip in set(ips.values()) if ip not in geo_cache]
+    if missing:
+        with cf.ThreadPoolExecutor(max_workers=12) as ex:
+            for ip, g in zip(missing, ex.map(lambda x: _geo(x), missing)):
+                if g.get("cc") and g["cc"] != "??":
+                    geo_cache[ip] = {**g, "ts": int(time.time())}
+    live, skipped_ru, skipped_dup, cnt = [], 0, 0, {}
+    for t, ip in ips.items():
+        g = _geo(ip, geo_cache)
+        if g["cc"] in skip_ccs:
+            skipped_ru += 1
+            continue
+        if max_per_exit > 0 and cnt.get(ip, 0) >= max_per_exit:
+            skipped_dup += 1
+            continue
+        cnt[ip] = cnt.get(ip, 0) + 1
+        live.append((t, ip, g))
+    if skipped_ru or skipped_dup:
+        print(f"  фильтр до замера скорости: -RU/skip={skipped_ru}, -дубли_IP={skipped_dup}, в замер={len(live)}", flush=True)
+    return live
+
+
+def _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv):
+    """Быстрая двухфазная верификация через нативный sb-probe (IP+16K -> фильтр -> скорость)."""
+    t0 = time.time()
+    nodes = sbv.build_probe_nodes([l for l, _ in top], prefix="v", enable_fragment=True, filter_fn=_sb_supported, dedupe=False)
+    if not nodes:
+        return []
+    delay_hint = {f"v{i}": d for i, (_, d) in enumerate(top)}
+    node_by_tag = {n["tag"]: n for n in nodes}
+    rows = sbv.run_sb_probe(
+        nodes,
+        probe_bin=SB_PROBE,
+        mode="verify",
+        par=int(os.environ.get("VERIFY_PROBE_PAR", "48")),
+        timeout=int(os.environ.get("VERIFY_PROBE_TIMEOUT", "7")),
+        tries=1,
+        check_16k=True,
+        ip=True,
+        speed_top=0,
+    )
+    if rows is None:
+        return None
+    ips = {r["tag"]: r["ip"] for r in rows if r.get("alive") and r.get("ip")}
+    probe_delay = {r["tag"]: int(r.get("delay") or 0) for r in rows if r.get("alive")}
+    print(f"  фаза IP (sb-probe): {len(ips)}/{len(nodes)} живы за {time.time() - t0:.1f}s "
+          f"(пропущено неподдерживаемых: {len(top) - len(nodes)})", flush=True)
+    live = _resolve_and_filter_ips(ips, geo_cache, skip_ccs, max_per_exit)
+    if not live:
+        return []
+    speed_nodes = [node_by_tag[t] for t, _, _ in live]
+    sp_rows = sbv.run_sb_probe(
+        speed_nodes,
+        probe_bin=SB_PROBE,
+        mode="verify",
+        par=max(VERIFY_SPEED_PAR, 8),
+        timeout=7,
+        tries=1,
+        check_16k=False,
+        ip=False,
+        speed_top=len(speed_nodes),
+        speed_par=VERIFY_SPEED_PAR,
+        speed_bytes=int(os.environ.get("VERIFY_SPEED_BYTES", "3000000")),
+        speed_timeout=int(os.environ.get("VERIFY_SPEED_TIMEOUT", "15")),
+    )
+    sp_map = {r["tag"]: float(r.get("speed_MBps") or 0.0) for r in (sp_rows or [])}
+    out = []
+    for t, ip, g in live:
+        link = node_by_tag[t]["link"]
+        delay = probe_delay.get(t) or delay_hint.get(t, 0)
+        sp = round(sp_map.get(t, 0.0), 2)
+        out.append({"link": link, "proto": link.split("://")[0], "ip": ip,
+                    "cc": g["cc"], "city": g["city"], "isp": g["isp"],
+                    "delay": delay, "speed_MBps": sp})
+        print(f"   {g['cc']} {g['city'][:14]:<14} {delay:>5}ms {sp:>6.2f} MB/s "
+              f"{ip:<15} {link[:44]}", flush=True)
+    return out
+
+
 def verify_batch_sb(top, base_port=20000):
     """top: [(link, delay)] -> список проверенных. Один sing-box на пачку: по mixed-inbound на ноду."""
     import concurrent.futures as cf
@@ -1467,6 +1575,14 @@ def verify_batch_sb(top, base_port=20000):
     skip_ccs = {c.strip().upper() for c in os.environ.get("SKIP_EXIT_CC", "").split(",") if c.strip()}
     max_per_exit = int(os.environ.get("MAX_PER_EXIT_IP", "2"))
     kill_stale_mihomo()
+    if SCAN_USE_SB_PROBE != "0" and os.path.exists(SB_PROBE):
+        try:
+            native_res = _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv)
+            if native_res is not None:
+                _save_geo_cache(geo_cache)
+                return native_res
+        except Exception as e:
+            print(f"  !! sb-probe verify упал ({type(e).__name__}: {str(e)[:60]}) — откат на sing-box", flush=True)
     for start in range(0, len(top), VERIFY_BATCH):
         chunk = top[start:start + VERIFY_BATCH]
         outbounds, meta, skipped = [], {}, 0
@@ -1529,25 +1645,7 @@ def verify_batch_sb(top, base_port=20000):
                         ips[t] = ip
             print(f"  фаза IP (sing-box): {len(ips)}/{len(port_of)} живы (пропущено неподдерживаемых: {skipped})", flush=True)
 
-            missing = [ip for ip in set(ips.values()) if ip not in geo_cache]
-            if missing:
-                with cf.ThreadPoolExecutor(max_workers=12) as ex:
-                    for ip, g in zip(missing, ex.map(lambda x: _geo(x), missing)):
-                        if g.get("cc") and g["cc"] != "??":
-                            geo_cache[ip] = {**g, "ts": int(time.time())}
-            live, skipped_ru, skipped_dup, cnt = [], 0, 0, {}
-            for t, ip in ips.items():
-                g = _geo(ip, geo_cache)
-                if g["cc"] in skip_ccs:
-                    skipped_ru += 1
-                    continue
-                if max_per_exit > 0 and cnt.get(ip, 0) >= max_per_exit:
-                    skipped_dup += 1
-                    continue
-                cnt[ip] = cnt.get(ip, 0) + 1
-                live.append((t, ip, g))
-            if skipped_ru or skipped_dup:
-                print(f"  фильтр до замера скорости: -RU/skip={skipped_ru}, -дубли_IP={skipped_dup}, в замер={len(live)}", flush=True)
+            live = _resolve_and_filter_ips(ips, geo_cache, skip_ccs, max_per_exit)
 
             with cf.ThreadPoolExecutor(max_workers=VERIFY_SPEED_PAR) as ex:
                 futs = {ex.submit(_speed, port_of[t]): (t, ip, g) for t, ip, g in live}

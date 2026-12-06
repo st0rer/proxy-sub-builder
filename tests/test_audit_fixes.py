@@ -14,8 +14,11 @@ import cache_db as cdb
 import find_free_vpn as ffv
 import gc_engine as gc
 import mobile_push as mp
+import pi_sb_verify as psb
 import publish_sub as ps
+import sb_verify as sbv
 import sbgen
+import scan_any as sa
 import sub_snapshot as ss_snap
 import tg_scrape as tgs
 
@@ -202,6 +205,107 @@ class TestAuditFixes(unittest.TestCase):
             cands = mp.pick_candidates()
         self.assertFalse(any("speedtest.net" in c for c in cands))
         self.assertTrue(any("45.86.158.10" in c for c in cands))
+
+    def test_sb_verify_native_probe_build_and_fallback(self):
+        v_ok = "vless://11111111-2222-3333-4444-555555555555@1.1.1.1:443?security=tls&sni=example.com#OK"
+        v_bad_flow = "vless://11111111-2222-3333-4444-555555555555@2.2.2.2:443?security=reality&flow=xtls-rprx-vision-udp443#Bad"
+        nodes = sbv.build_probe_nodes([v_ok, v_bad_flow])
+        self.assertEqual(len(nodes), 1)
+        self.assertEqual(nodes[0]["tag"], "N0")
+        self.assertEqual(nodes[0]["outbound"]["type"], "vless")
+
+        fake_bin = os.path.join(self.tmp, "sb-probe")
+        open(fake_bin, "w").close()
+        mock_ok = MagicMock(
+            returncode=0,
+            stdout=json.dumps({"tag": "N0", "link": v_ok, "proto": "vless", "alive": True, "delay": 210, "speed_MBps": 2.4, "stage": "gstatic"}) + "\n",
+        )
+        with patch("sb_verify.subprocess.run", return_value=mock_ok):
+            rows = sbv.run_sb_probe(nodes, probe_bin=fake_bin)
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["alive"])
+        self.assertEqual(rows[0]["delay"], 210)
+
+        mock_fail = MagicMock(returncode=1, stdout="")
+        with patch("sb_verify.subprocess.run", return_value=mock_fail):
+            self.assertIsNone(sbv.run_sb_probe(nodes, probe_bin=fake_bin))
+
+    def test_scan_any_verify_batch_sb_probe_filters_ru_and_dup_ip(self):
+        l1 = "vless://11111111-1111-1111-1111-111111111111@10.0.0.1:443?security=tls&sni=a.com#US1"
+        l2 = "vless://11111111-1111-1111-1111-111111111111@10.0.0.2:443?security=tls&sni=b.com#USDup"
+        l3 = "vless://11111111-1111-1111-1111-111111111111@10.0.0.3:443?security=tls&sni=c.com#RU1"
+        top = [(l1, 100), (l2, 120), (l3, 90)]
+
+        calls = []
+        def fake_run_probe(nodes, **kwargs):
+            calls.append((nodes, kwargs))
+            if kwargs.get("speed_top", 0) == 0:
+                return [
+                    {"tag": "v0", "link": l1, "alive": True, "delay": 180, "ip": "8.8.8.8", "cc": "US"},
+                    {"tag": "v1", "link": l2, "alive": True, "delay": 190, "ip": "8.8.8.8", "cc": "US"},
+                    {"tag": "v2", "link": l3, "alive": True, "delay": 150, "ip": "77.88.8.8", "cc": "RU"},
+                ]
+            return [{"tag": n["tag"], "speed_MBps": 4.25} for n in nodes]
+
+        geo_cache = {
+            "8.8.8.8": {"cc": "US", "city": "Ashburn", "isp": "Google", "ts": int(time.time())},
+            "77.88.8.8": {"cc": "RU", "city": "Moscow", "isp": "Yandex", "ts": int(time.time())},
+        }
+        with patch.object(sbv, "run_sb_probe", side_effect=fake_run_probe):
+            res = sa._verify_batch_sb_probe(top, geo_cache, {"RU"}, 1, sbv)
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["link"], l1)
+        self.assertEqual(res[0]["cc"], "US")
+        self.assertEqual(res[0]["speed_MBps"], 4.25)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls[1][0]), 1)
+        self.assertEqual(calls[1][0][0]["tag"], "v0")
+
+    def test_pi_sb_verify_native_probe_budget_and_gemini_priority(self):
+        cfg_p = os.path.join(self.tmp, "sb.json")
+        out_p = os.path.join(self.tmp, "out.json")
+        nodes = [
+            {"name": "N0", "port": 21000, "link": "vless://1@1.1.1.1:443", "dst": ["1.1.1.1", 443]},
+            {"name": "N1", "port": 21001, "link": "vless://2@2.2.2.2:443", "dst": ["2.2.2.2", 443]},
+            {"name": "N2", "port": 21002, "link": "vless://3@3.3.3.3:443", "dst": ["3.3.3.3", 443]},
+        ]
+        cfg = {"outbounds": [
+            {"type": "vless", "tag": "N0"},
+            {"type": "vless", "tag": "N1"},
+            {"type": "vless", "tag": "N2"},
+            {"type": "direct", "tag": "direct"},
+        ]}
+        json.dump(cfg, open(cfg_p, "w"))
+
+        calls = []
+        def fake_invoke(pnodes, **kwargs):
+            calls.append(([x["tag"] for x in pnodes], kwargs))
+            if kwargs.get("speed_top", 0) == 0:
+                return [
+                    {"tag": "N0", "alive": True, "delay": 100, "gemini": "sorry", "ip": "5.5.5.5", "cc": "DE", "stage": "gstatic", "bytes_used": 20000},
+                    {"tag": "N1", "alive": True, "delay": 350, "gemini": "ok", "ip": "6.6.6.6", "cc": "US", "stage": "gstatic", "bytes_used": 20000},
+                    {"tag": "N2", "alive": True, "delay": 90, "gemini": "ok", "ip": "7.7.7.7", "cc": "RU", "stage": "gstatic", "bytes_used": 20000},
+                ]
+            return [{"tag": "N1", "speed_MBps": 3.5, "speed_measured": True, "bytes_used": 2500000}]
+
+        with patch.object(psb, "_invoke_sb_probe", side_effect=fake_invoke), \
+             patch.object(psb, "BUDGET_MB", 3.0), \
+             patch.object(psb, "SPEED_TOP", 10), \
+             patch.dict(os.environ, {"ALLOW_RU": "0"}, clear=False):
+            rc = psb.run_native_probe(cfg_p, nodes, out_p, 300)
+        self.assertEqual(rc, 0)
+        # Пасс 2 вызван только для N1 (RU N2 отфильтрован, BUDGET_MB=3.0 -> 1 узел с приоритетом gemini=ok)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][0], ["N1"])
+        saved = json.load(open(out_p))
+        self.assertEqual({r["name"] for r in saved}, {"N0", "N1"})
+        by_name = {r["name"]: r for r in saved}
+        self.assertEqual(by_name["N1"]["speed"], 3.5)
+        self.assertTrue(by_name["N1"]["speed_measured"])
+        self.assertFalse(by_name["N0"]["speed_measured"])
+
+        with patch.object(psb, "_invoke_sb_probe", return_value=None):
+            self.assertIsNone(psb.run_native_probe(cfg_p, nodes, out_p, 300))
 
 
 if __name__ == "__main__":
