@@ -407,26 +407,39 @@ func checkGemini(ctx context.Context, client *http.Client, timeout time.Duration
 	return fmt.Sprintf("http-%d", gresp.StatusCode)
 }
 
-func measureSpeed(ctx context.Context, client *http.Client, speedURL string, timeout time.Duration) float64 {
+func measureSpeedOnce(ctx context.Context, client *http.Client, speedURL string, timeout time.Duration) (float64, int) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(cctx, http.MethodGet, speedURL, nil)
 	t0 := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0
+		return 0, 0
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return 0
+		return 0, resp.StatusCode
 	}
 	n, _ := io.Copy(io.Discard, resp.Body)
 	dt := time.Since(t0).Seconds()
 	if dt <= 0 || n < 4096 {
-		return 0
+		return 0, 200
 	}
 	mbps := (float64(n) / 1048576.0) / dt
-	return float64(int(mbps*100+0.5)) / 100.0
+	return float64(int(mbps*100+0.5)) / 100.0, 200
+}
+
+func measureSpeed(ctx context.Context, client *http.Client, speedURL string, timeout time.Duration) float64 {
+	sp, code := measureSpeedOnce(ctx, client, speedURL, timeout)
+	if sp > 0 {
+		return sp
+	}
+	// Rescue proxies whose exit IP gets 403/429/503 WAF-blocked on speed.cloudflare.com
+	if code != 0 && code != 200 && strings.Contains(speedURL, "cloudflare") {
+		sp2, _ := measureSpeedOnce(ctx, client, "http://cachefly.cachefly.net/1mb.test", timeout)
+		return sp2
+	}
+	return 0
 }
 
 func main() {

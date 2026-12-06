@@ -52,6 +52,7 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
     SUB_V2RAY=yota.txt \
     SUB_REQUIRE_GEMINI=1 \
     GATE_ENGINE=none \
+    SINGBOX_TLS_FRAGMENT=1 \
     python3 "$B/publish_sub.py" || { echo "fallback: публикация не собралась"; exit 1; }
     python3 "$B/publish_pub.py"        || echo "repo publish yota (fallback) failed"
     python3 "$B/publish_pub.py" --gist || echo "gist publish yota (fallback) failed"
@@ -73,6 +74,7 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
   SUB_V2RAY=yota.txt \
   SUB_REQUIRE_GEMINI=${SUB_REQUIRE_GEMINI:-0} \
   GATE_ENGINE=none \
+  SINGBOX_TLS_FRAGMENT=1 \
   python3 "$B/publish_sub.py" || echo "публикация yota не удалась"
 
   # публикация в repo и gist: без этого шага клиент продолжает тянуть старый файл,

@@ -68,7 +68,7 @@ curl -s -o /dev/null --max-time 6 https://api.github.com/rate_limit && gh_ok=1
   python3 "$S/scan_any.py" verify 360 || echo "verify failed"
   python3 "$S/scan_any.py" clean     || echo "clean failed"
 
-  out=$(python3 "$B/publish_sub.py" 2>&1); rc=$?
+  out=$(SUB_MIN_SPEED=${SUB_MIN_SPEED:-0.03} python3 "$B/publish_sub.py" 2>&1); rc=$?
   echo "$out"
 
   if [ $rc -eq 0 ]; then

@@ -26,6 +26,7 @@ SB_BIN = paths.binary("sing-box")
 SB_PROBE = paths.binary("sb-probe")
 SCAN_ENGINE = os.environ.get("SCAN_ENGINE", "singbox").lower()
 SCAN_USE_SB_PROBE = os.environ.get("SCAN_USE_SB_PROBE", "1")
+SCAN_FRAGMENT = os.environ.get("SCAN_FRAGMENT", "0") == "1"
 SCRATCH = paths.SCRATCH
 CACHE = paths.CACHE
 RAW = os.path.join(CACHE, "raw")
@@ -366,20 +367,19 @@ B64_BLOCK_RE = re.compile(r"[A-Za-z0-9+/=]{40,}")
 
 def extract_raw_links(raw_bytes):
     """Универсальное извлечение ссылок из сырых байтов источника:
-    1. html.unescape для очистки сущностей (&amp; ломал 10k+ Reality ссылок).
+    1. safe_url_unescape для очистки XML-сущностей без искажения `&note=` в `¬e=`.
     2. Прямой поиск протоколов через LINK_RE.
     3. URL-декодирование (для ссылок вида vless%3A%2F%2F).
     4. Base64 декодирование всего текста с добивкой паддинга.
     5. Поиск встроенных Base64-блоков (для файлов с шапками/комментариями).
-    6. Извлечение нод из Clash YAML (clash_to_links).
+    6. Извлечение нод из Clash YAML (clash_to_links) и sing-box JSON (singbox_to_links).
     """
     import base64
-    import html
     links = set()
     text = raw_bytes.decode("utf-8", "replace")
 
     def clean(l):
-        return html.unescape(l).rstrip(".,:;()[]{}&?'\"`")
+        return ffv.safe_url_unescape(l).rstrip(".,:;()[]{}&?'\"`")
 
     # 1. Прямой поиск
     for l in LINK_RE.findall(text):
@@ -405,6 +405,9 @@ def extract_raw_links(raw_bytes):
             if "proxies:" in dec or "proxy-groups:" in dec:
                 for l in ffv.clash_to_links(dec):
                     links.add(clean(l))
+            if '"outbounds"' in dec:
+                for l in ffv.singbox_to_links(dec):
+                    links.add(clean(l))
         except Exception:
             pass
 
@@ -418,12 +421,18 @@ def extract_raw_links(raw_bytes):
             if "proxies:" in dec or "proxy-groups:" in dec:
                 for l in ffv.clash_to_links(dec):
                     links.add(clean(l))
+            if '"outbounds"' in dec:
+                for l in ffv.singbox_to_links(dec):
+                    links.add(clean(l))
         except Exception:
             pass
 
-    # 5. Clash YAML в исходном тексте
+    # 5. Clash YAML / sing-box JSON в исходном тексте
     if "proxies:" in text or "proxy-groups:" in text:
         for l in ffv.clash_to_links(text):
+            links.add(clean(l))
+    if '"outbounds"' in text:
+        for l in ffv.singbox_to_links(text):
             links.add(clean(l))
 
     return links
@@ -504,7 +513,7 @@ def collect():
                 rnd_b.shuffle(other_list)
                 found = set(rare_keep) | set(other_list[:bloater_cap])
             for fl in found:
-                norm_fl = ffv.normalize_link(html.unescape(re.split(r"#", fl)[0]))
+                norm_fl = ffv.normalize_link(ffv.safe_url_unescape(re.split(r"#", fl)[0]))
                 link_sources.setdefault(norm_fl, name)
                 if is_t1:
                     tier1_raw.add(norm_fl)
@@ -515,7 +524,7 @@ def collect():
     WEB_F = os.path.join(paths.CACHE, "web_links.txt")
     if os.path.exists(WEB_F):
         with open(WEB_F, encoding="utf-8", errors="ignore") as wf:
-            web_lines = [html.unescape(l.strip()) for l in wf if l.strip()]
+            web_lines = [ffv.safe_url_unescape(l.strip()) for l in wf if l.strip()]
         print(f"{'web_scrape':14} {'':>9} links={len(set(web_lines))}")
         links |= set(web_lines)
         for wl in web_lines[-3000:]:
@@ -524,7 +533,7 @@ def collect():
             tier1_raw.add(norm_wl)
     # хвосты после '#' — это чужие ссылки/эмодзи, они ломают YAML: отрезаем
     links = {re.split(r"#", l)[0] for l in links}
-    links = {ffv.normalize_link(html.unescape(l)) for l in links}   # чиним перепутанные схемы
+    links = {ffv.normalize_link(ffv.safe_url_unescape(l)) for l in links}   # чиним перепутанные схемы
     ALLOWED = ("vless", "vmess", "hy2", "hysteria2", "hysteria",
                "trojan", "ss", "ssr", "tuic", "anytls", "juicity")
     links = [l for l in sorted(links) if l.split("://")[0] in ALLOWED]
@@ -826,7 +835,7 @@ def run_chunk_sb(links, idx, mixed=7891, api_port=9098):
         if key in seen:
             continue
         seen.add(key)
-        ob = sbv.to_singbox(p, name, enable_fragment=True)
+        ob = sbv.to_singbox(p, name, enable_fragment=SCAN_FRAGMENT)
         if not ob:
             continue
         flow = str(ob.get("flow") or "")
@@ -956,6 +965,105 @@ def tls_handshake_ok(link, timeout=1.5):
         return False
 
 
+def batch_dns_alive(links, ttl_sec=3600, max_workers=96):
+    """Быстрый DNS-предфильтр с кэшем на диске: отсекает мёртвые NXDOMAIN-домены (~10% пула) до сканера."""
+    import concurrent.futures as cf
+    import socket
+    if not links or os.environ.get("SKIP_DNS_PRECHECK") == "1":
+        return list(links)
+    cache_p = os.path.join(CACHE, "dns_cache.json")
+    now = time.time()
+    dcache = {}
+    if os.path.exists(cache_p):
+        try:
+            raw_dc = json.load(open(cache_p, encoding="utf-8"))
+            if isinstance(raw_dc, dict):
+                dcache = {k: v for k, v in raw_dc.items() if isinstance(v, dict) and now - float(v.get("ts", 0)) < ttl_sec}
+        except Exception:
+            pass
+    to_resolve = set()
+    for l in links:
+        hp = _host_of(l)
+        if not hp or not hp[0]:
+            continue
+        h = hp[0]
+        if re.match(r"^\d+\.\d+\.\d+\.\d+$", h) or ":" in h:
+            continue
+        if h not in dcache:
+            to_resolve.add(h)
+    if to_resolve:
+        def _res(h):
+            try:
+                socket.getaddrinfo(h, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
+                return h, True
+            except Exception:
+                return h, False
+        with cf.ThreadPoolExecutor(max_workers=max_workers) as ex:
+            for h, ok in ex.map(_res, sorted(to_resolve)):
+                dcache[h] = {"ok": ok, "ts": int(now)}
+        try:
+            os.makedirs(CACHE, exist_ok=True)
+            with open(cache_p + ".tmp", "w", encoding="utf-8") as df:
+                json.dump(dcache, df)
+            os.replace(cache_p + ".tmp", cache_p)
+        except Exception:
+            pass
+    kept = []
+    for l in links:
+        hp = _host_of(l)
+        if not hp or not hp[0]:
+            continue
+        h = hp[0]
+        if re.match(r"^\d+\.\d+\.\d+\.\d+$", h) or ":" in h or dcache.get(h, {}).get("ok", True):
+            kept.append(l)
+    return kept
+
+
+def _live_sibling_boost(links, recently_tested, limit=250):
+    """Находит в пуле ещё не проверенные узлы, разделяющие сильный UUID/пароль со свежими живыми нодами (<24ч)."""
+    now = time.time()
+    live_creds = set()
+    live_urls = set()
+    for path in (VERIFIED_F, os.path.join(paths.OUT, "mobile_results.json")):
+        if os.path.exists(path):
+            try:
+                if now - os.path.getmtime(path) < 86400:
+                    for row in json.load(open(path, encoding="utf-8")):
+                        if isinstance(row, dict) and row.get("link") and (row.get("delay") or row.get("speed_MBps")):
+                            live_urls.add(row["link"].split("#", 1)[0])
+            except Exception:
+                pass
+    if os.path.exists(ALIVE_F) and now - os.path.getmtime(ALIVE_F) < 86400:
+        try:
+            for lk in json.load(open(ALIVE_F, encoding="utf-8")):
+                live_urls.add(lk.split("#", 1)[0])
+        except Exception:
+            pass
+    for lk in live_urls:
+        pr = ffv.link_to_proxy(lk, "x")
+        if not pr:
+            continue
+        cred = str(pr.get("uuid") or pr.get("password") or "")
+        if len(cred) >= 12:
+            live_creds.add((pr.get("type"), cred))
+    if not live_creds:
+        return []
+    sibs = []
+    for l in links:
+        b = l.split("#", 1)[0]
+        if l in recently_tested or b in live_urls:
+            continue
+        pr = ffv.link_to_proxy(l, "x")
+        if not pr:
+            continue
+        cred = str(pr.get("uuid") or pr.get("password") or "")
+        if len(cred) >= 12 and (pr.get("type"), cred) in live_creds:
+            sibs.append(l)
+            if len(sibs) >= limit:
+                break
+    return sibs
+
+
 def latency(n_vless=1400):
     links = [re.split(r"#", l)[0] for l in json.load(open(LINKS_F))]
     # SCAN_ONLY=hy2 — весь бюджет теста уходит на один протокол.
@@ -973,6 +1081,10 @@ def latency(n_vless=1400):
     links = [l for l in links if not is_useless_candidate(l, for_singbox=use_sb)]
     if before_junk > len(links):
         print(f"отсев мусора/ловушек до скана: -{before_junk - len(links)} -> {len(links)}", flush=True)
+    before_dns = len(links)
+    links = batch_dns_alive(links)
+    if before_dns > len(links):
+        print(f"DNS NXDOMAIN предфильтр: -{before_dns - len(links)} -> {len(links)}", flush=True)
 
     hy2 = [l for l in links if l.startswith(("hy2://", "hysteria2://", "hysteria://"))]
     rare = [l for l in links if l.startswith(("anytls://", "tuic://", "juicity://"))]
@@ -1015,8 +1127,16 @@ def latency(n_vless=1400):
         return sorted(lst, key=item_key, reverse=True)
 
     use_native_probe = (runner == run_chunk_sb and SCAN_USE_SB_PROBE != "0" and os.path.exists(SB_PROBE))
-    max_hy2 = int(os.environ.get("SCAN_MAX_HY2", "450" if use_native_probe else "200"))
-    hy2 = diverse_cap(sort_untested_first(hy2), per_addr=1, per_net=4)[:max_hy2]
+    # На домашнем канале ISP дропает ~99% QUIC/hy2 (0/80), поэтому без SCAN_ONLY=hy2
+    # не тратим 450 слотов на hy2: отдаём 90 слотов non-443/obfs hy2 и +360 слотов TCP/TLS
+    def _hy2_sort_key(l):
+        hp = _host_of(l)
+        non_443 = 1 if (hp and hp[1] != 443) else 0
+        has_obfs = 1 if ("obfs=" in l or "salamander" in l) else 0
+        return (non_443, has_obfs)
+    default_hy2_cap = "450" if only else ("90" if use_native_probe else "200")
+    max_hy2 = int(os.environ.get("SCAN_MAX_HY2", default_hy2_cap))
+    hy2 = diverse_cap(sorted(sort_untested_first(hy2), key=_hy2_sort_key, reverse=True), per_addr=1, per_net=4)[:max_hy2]
     rare = diverse_cap(sort_untested_first(rare), per_addr=2, per_net=6)
     vless = sort_untested_first(vless)
     def has(l, *needles):
@@ -1092,13 +1212,17 @@ def latency(n_vless=1400):
     elif runner == run_chunk_sb:
         eff_vless = max(n_vless * 2, 2600) if use_native_probe else n_vless
         per_tcp = max(1200 if use_native_probe else 800, int(eff_vless * 0.65))
+        sibs = _live_sibling_boost(links, recently_tested, limit=250)
+        if sibs:
+            print(f"усиление пула: +{len(sibs)} непроверенных родственников живых панелей (<24ч)", flush=True)
         # Чередуем семейства round-robin, чтобы WS не вытеснял Reality/SS/Trojan при обрезке пула
         buckets = [bw[:per_tcp], br[:per_tcp], t_ss[:per_tcp], t_tr[:per_tcp], bo[:per_tcp], bg[:per_tcp // 2], t_vm[:max(180, per_tcp // 4)]]
-        tcp_raw = []
+        tcp_raw = list(sibs)
+        sib_set = set(sibs)
         max_b = max((len(b) for b in buckets), default=0)
         for idx_b in range(max_b):
             for b in buckets:
-                if idx_b < len(b):
+                if idx_b < len(b) and b[idx_b] not in sib_set:
                     tcp_raw.append(b[idx_b])
         precheck_pool = list(tcp_raw)
         tls_live = _fast_precheck(tcp_raw)
@@ -1119,7 +1243,7 @@ def latency(n_vless=1400):
         t0 = time.time()
         try:
             import sb_verify as sbv
-            nodes = sbv.build_probe_nodes(cand, prefix="p", enable_fragment=True, filter_fn=_sb_supported, dedupe=True)
+            nodes = sbv.build_probe_nodes(cand, prefix="p", enable_fragment=SCAN_FRAGMENT, filter_fn=_sb_supported, dedupe=True)
             rows = sbv.run_sb_probe(
                 nodes,
                 probe_bin=SB_PROBE,
@@ -1532,7 +1656,7 @@ def _resolve_and_filter_ips(ips, geo_cache, skip_ccs, max_per_exit):
 def _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv):
     """Быстрая двухфазная верификация через нативный sb-probe (IP+16K -> фильтр -> скорость)."""
     t0 = time.time()
-    nodes = sbv.build_probe_nodes([l for l, _ in top], prefix="v", enable_fragment=True, filter_fn=_sb_supported, dedupe=False)
+    nodes = sbv.build_probe_nodes([l for l, _ in top], prefix="v", enable_fragment=SCAN_FRAGMENT, filter_fn=_sb_supported, dedupe=False)
     if not nodes:
         return []
     delay_hint = {f"v{i}": d for i, (_, d) in enumerate(top)}
@@ -1572,15 +1696,16 @@ def _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv):
         speed_bytes=int(os.environ.get("VERIFY_SPEED_BYTES", "3000000")),
         speed_timeout=int(os.environ.get("VERIFY_SPEED_TIMEOUT", "15")),
     )
-    sp_map = {r["tag"]: float(r.get("speed_MBps") or 0.0) for r in (sp_rows or [])}
+    sp_map = {r["tag"]: (float(r.get("speed_MBps") or 0.0), bool(r.get("speed_measured", True))) for r in (sp_rows or [])}
     out = []
     for t, ip, g in live:
         link = node_by_tag[t]["link"]
         delay = probe_delay.get(t) or delay_hint.get(t, 0)
-        sp = round(sp_map.get(t, 0.0), 2)
+        sp_val, sp_ok = sp_map.get(t, (0.0, True))
+        sp = round(sp_val, 2)
         out.append({"link": link, "proto": link.split("://")[0], "ip": ip,
                     "cc": g["cc"], "city": g["city"], "isp": g["isp"],
-                    "delay": delay, "speed_MBps": sp})
+                    "delay": delay, "speed_MBps": sp, "speed_measured": sp_ok})
         print(f"   {g['cc']} {g['city'][:14]:<14} {delay:>5}ms {sp:>6.2f} MB/s "
               f"{ip:<15} {link[:44]}", flush=True)
     return out
@@ -1614,7 +1739,7 @@ def verify_batch_sb(top, base_port=20000):
             if not p or not _sb_supported(p):
                 skipped += 1
                 continue
-            ob = sbv.to_singbox(p, name, enable_fragment=True)
+            ob = sbv.to_singbox(p, name, enable_fragment=SCAN_FRAGMENT)
             if not ob:
                 skipped += 1
                 continue

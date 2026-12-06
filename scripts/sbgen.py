@@ -79,6 +79,9 @@ def parse_vless(u):
         # Защита от блокировки ТСПУ/DPI на сотовых и стационарных сетях (sing-box >= 1.12)
         if USE_RECORD_FRAGMENT:
             tls["record_fragment"] = True
+        if os.environ.get("SINGBOX_TLS_FRAGMENT") == "1":
+            tls["fragment"] = True
+            tls["fragment_fallback_delay"] = os.environ.get("SB_FRAGMENT_DELAY", "150ms")
         ob["tls"] = tls
     tr = _query_transport(q)
     if tr:
@@ -163,6 +166,9 @@ def parse_trojan(u):
         tls["alpn"] = q["alpn"].split(",")
     if USE_RECORD_FRAGMENT:
         tls["record_fragment"] = True
+    if os.environ.get("SINGBOX_TLS_FRAGMENT") == "1":
+        tls["fragment"] = True
+        tls["fragment_fallback_delay"] = os.environ.get("SB_FRAGMENT_DELAY", "150ms")
     ob["tls"] = tls
     tr = _query_transport(q)
     if tr:

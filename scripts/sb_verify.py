@@ -65,7 +65,7 @@ def tls_block(p, quic=False, enable_fragment=True):
             # Фрагментация ClientHello для обхода мобильного ТСПУ/DPI (Yota/Мегафон)
             tls["fragment"] = True
             tls["record_fragment"] = True
-            tls["fragment_fallback_delay"] = "500ms"
+            tls["fragment_fallback_delay"] = os.environ.get("SB_FRAGMENT_DELAY", "500ms")
     ro = p.get("reality-opts") or {}
     if p.get("reality-opts"):
         # Reality в sing-box требует uTLS — отпечаток обязателен, не выкидывать
