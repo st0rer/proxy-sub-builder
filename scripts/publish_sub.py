@@ -408,8 +408,11 @@ def main():
     # на Yota наоборот: QUIC не проходит, а vless с рабочим SNI живёт.
     # Внутри протокола первыми идут ноды с наивысшей надёжностью (Score)
     if os.environ.get("SUB_ORDER") == "tcp":
-        rank = lambda l: 0 if l.startswith("vless") else 1 if l.startswith("trojan") else 2 if l.startswith("ss") else 3
-        links.sort(key=lambda l: (rank(l), -scores.get(l, 0.0), -(speeds.get(l) or 0)))
+        def tcp_rank(l):
+            has_sp = 0 if (speeds.get(l) or 0.0) >= 0.03 else 1
+            pr_r = 0 if l.startswith("vless") else 1 if l.startswith(("anytls", "trojan")) else 2 if l.startswith("ss") else 3
+            return (has_sp, pr_r, -scores.get(l, 0.0), -(speeds.get(l) or 0))
+        links.sort(key=tcp_rank)
     else:
         def proto_priority(l):
             if is_hy2(l) or l.startswith("tuic://"):

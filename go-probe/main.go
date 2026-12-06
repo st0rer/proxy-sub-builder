@@ -268,6 +268,9 @@ func probe204(ctx context.Context, ob N.Dialer, client *http.Client, testURLs []
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		req, _ := http.NewRequestWithContext(cctx, http.MethodGet, u, nil)
 		setBrowserHeaders(req)
+		if check16k && strings.Contains(u, "cachefly") {
+			req.Header.Set("Range", "bytes=0-16383")
+		}
 		type httpOut struct {
 			code int
 			n    int64
@@ -291,7 +294,7 @@ func probe204(ctx context.Context, ob N.Dialer, client *http.Client, testURLs []
 		case res := <-hch:
 			cancel()
 			if res.err == nil {
-				if res.code == 200 && (!check16k || res.n >= 15000) {
+				if (res.code == 200 || res.code == 206) && (!check16k || res.n >= 15000) {
 					return int(time.Since(t0).Milliseconds()), "body16k", ""
 				}
 				if res.code == 200 && res.n < 15000 {
@@ -583,6 +586,14 @@ func main() {
 				}
 				if *mode != "latency" && *check16k && stage != "body16k" {
 					d16, _, r16 := probe204(baseCtx, a.outbound, client, []string{"https://speed.cloudflare.com/__down?bytes=16384"}, passTmo+2*time.Second, true)
+					if d16 <= 0 && strings.HasPrefix(r16, "http-") && r16 != "http-short" {
+						d16_2, _, r16_2 := probe204(baseCtx, a.outbound, client, []string{"http://cachefly.cachefly.net/1mb.test"}, passTmo+2*time.Second, true)
+						if d16_2 > 0 {
+							d16, r16 = d16_2, ""
+						} else if r16_2 != "" {
+							r16 = r16 + "/" + r16_2
+						}
+					}
 					if d16 <= 0 {
 						results[i].Alive = false
 						results[i].Reason = "16k-" + r16
