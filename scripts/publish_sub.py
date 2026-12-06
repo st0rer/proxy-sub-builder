@@ -120,7 +120,7 @@ def cc_to_flag(cc):
     return ""
 
 
-def calc_node_score(hist_entry, speed=None):
+def calc_node_score(hist_entry, speed=None, gemini=None):
     """Вычисляет оценку надёжности (Reliability Score).
 
     Использует байесовское сглаживание по истории проверок (runs_ok / runs_total)
@@ -130,9 +130,11 @@ def calc_node_score(hist_entry, speed=None):
     """
     sp = float(speed if speed is not None else (hist_entry.get("speed") if isinstance(hist_entry, dict) else 0) or 0.0)
     sp_factor = min(1.0, max(0.0, sp / 3.0))
+    is_gem = (gemini == "ok") or (isinstance(hist_entry, dict) and hist_entry.get("gemini") == "ok")
 
     if not hist_entry or not isinstance(hist_entry, dict):
-        return round(0.5 * 0.6 + sp_factor * 0.4, 4)
+        base = round(0.5 * 0.6 + sp_factor * 0.4, 4)
+        return round(base + (0.25 if is_gem else 0.0), 4)
 
     runs_ok = hist_entry.get("runs_ok", 1 if hist_entry.get("ts") else 0)
     runs_total = hist_entry.get("runs_total", 1 if hist_entry.get("ts") else 0)
@@ -146,7 +148,7 @@ def calc_node_score(hist_entry, speed=None):
         score *= (0.5 ** min(fails, 4))
 
     # Бонус за подтверждённый доступ к Gemini/Antigravity
-    if hist_entry and isinstance(hist_entry, dict) and hist_entry.get("gemini") == "ok":
+    if is_gem:
         score += 0.25
 
     return round(score, 4)
@@ -386,8 +388,10 @@ def main():
     if min_speed > 0:
         links = [l for l in links if speeds.get(l, None) is None or speeds.get(l, 0) >= min_speed]
 
-    # Расчёт Reliability Score (байесовская надёжность + затухание истории + скорость)
-    hist_f = os.path.join(CACHE, "mobile_history.json" if src else "history.json")
+    # Расчёт Reliability Score (байесовская надёжность + затухание истории + скорость + Gemini)
+    is_mobile_src = bool(src) and ("mobile" in os.path.basename(src).lower() or "yota" in (os.environ.get("SUB_OUT") or "").lower())
+    row_gemini = {r["link"]: r.get("gemini") for r in rows if isinstance(r, dict) and r.get("link")} if src else {}
+    hist_f = os.path.join(CACHE, "mobile_history.json" if is_mobile_src else "history.json")
     hist_data = {}
     if os.path.exists(hist_f):
         try:
@@ -397,7 +401,7 @@ def main():
                     hist_data = hd
         except Exception:
             pass
-    scores = {l: calc_node_score(hist_data.get(l), speeds.get(l)) for l in links}
+    scores = {l: calc_node_score(hist_data.get(l), speeds.get(l), gemini=row_gemini.get(l)) for l in links}
 
     # Порядок в списке = приоритет в клиенте. Дома hy2/tuic впереди (TCP там режут),
     # на Yota наоборот: QUIC не проходит, а vless с рабочим SNI живёт.
@@ -483,7 +487,7 @@ def main():
                     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tf:
                         tf.write("\n".join(stale_cands) + "\n")
                         tmp_gate = tf.name
-                    env_sb = dict(os.environ, NO_RECOVERY="1", SB_SPEED_TOP="0", SB_TIMEOUT="6", SB_PAR="16")
+                    env_sb = dict(os.environ, NO_RECOVERY="0", SB_SPEED_TOP="0", SB_TIMEOUT="8", SB_PAR="32")
                     rr = subprocess.run([sys.executable, os.path.join(SCRIPTS, "sb_verify.py"),
                                          tmp_gate, str(len(stale_cands))],
                                         capture_output=True, text=True, env=env_sb, timeout=300)
@@ -493,6 +497,24 @@ def main():
                     stale_gate_pruned = dropped_stale
                     if dropped_stale:
                         print(f"sing-box гейт отбросил {dropped_stale} устаревших нод из {len(stale_cands)}")
+                        if hist_data and os.path.exists(hist_f):
+                            changed_hist = False
+                            for dl in set(stale_cands) - alive_stale:
+                                ent = hist_data.get(dl)
+                                if isinstance(ent, dict):
+                                    fails = int(ent.get("consecutive_fails", 0)) + 1
+                                    if fails >= 2:
+                                        hist_data.pop(dl, None)
+                                    else:
+                                        ent["consecutive_fails"] = fails
+                                    changed_hist = True
+                            if changed_hist:
+                                try:
+                                    with open(hist_f + ".tmp", "w", encoding="utf-8") as hf:
+                                        json.dump(hist_data, hf, ensure_ascii=False)
+                                    os.replace(hist_f + ".tmp", hist_f)
+                                except Exception:
+                                    pass
                     links = [l for l in links if l in fresh_ok or l in alive_stale]
                 except Exception as e:
                     print(f"sing-box гейт пропущен ({type(e).__name__})")

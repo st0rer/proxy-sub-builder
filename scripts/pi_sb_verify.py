@@ -29,9 +29,9 @@ DELAY_STAGES = (
     ("http://cp.cloudflare.com/generate_204", 6, "cp-cf"),
 )
 QUIC_PROTOS = ("hy2", "hysteria2", "hysteria", "tuic")
-# Для Yota LTE (30-50 Мбит/с): 2.5 МБ даёт TCP выйти из Slow Start и измерить реальную скорость (3-6 МБ/с)
-SPEED_URL = os.environ.get("SPEED_URL", "https://speed.cloudflare.com/__down?bytes=2500000")
-SPEED_TOP = int(os.environ.get("SPEED_TOP", "15"))
+# Для Yota LTE: 1.2 МБ достаточно для выхода из TCP Slow Start и замера скорости для большего числа нод в бюджете 45 МБ
+SPEED_URL = os.environ.get("SPEED_URL", "https://speed.cloudflare.com/__down?bytes=1200000")
+SPEED_TOP = int(os.environ.get("SPEED_TOP", "30"))
 BUDGET_MB = float(os.environ.get("BUDGET_MB", "45"))
 DELAY_TIMEOUT = int(os.environ.get("DELAY_TIMEOUT", "7"))
 DNS_Q = bytes.fromhex("abcd01000001000000000000076578616d706c6503636f6d0000010001")
@@ -209,7 +209,7 @@ def check_gemini_gate(port, timeout=5):
 
 def _parse_speed_bytes(url):
     m = re.search(r"bytes=(\d+)", url or "")
-    return int(m.group(1)) if m else 2500000
+    return int(m.group(1)) if m else 1200000
 
 
 def _invoke_sb_probe(nodes, mode="verify", par=16, timeout=7, tries=2,
@@ -275,7 +275,7 @@ def run_native_probe(cfg_path, nodes, out_f, avail):
     need_exit_ip = os.environ.get("REQUIRE_EXIT_IP") == "1"
     allow_ru = os.environ.get("ALLOW_RU") == "1"
     skip_16k = os.environ.get("SKIP_16K_GATE") == "1"
-    par = int(os.environ.get("PI_PROBE_PAR", str(16 if avail > 250 else 8)))
+    par = int(os.environ.get("PI_PROBE_PAR", str(40 if avail > 200 else 20)))
     tries = int(os.environ.get("PI_PROBE_TRIES", "2"))
 
     t0 = time.time()

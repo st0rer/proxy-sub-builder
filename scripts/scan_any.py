@@ -42,7 +42,8 @@ HIST_F = os.path.join(CACHE, "history.json")   # link -> время послед
 TIER1_SOURCES = {
     "au1rxx_v1", "au1rxx_v2", "au1rxx_v3", "au1rxx_hy2", "au1rxx_vless", "au1rxx_trojan",
     "byewhitelists", "flat447_white", "kort_ss", "kort_vless", "kort_runsni",
-    "kort_clean_hy2", "kort_ru_hy2", "kort_ru_ss", "igareck_ru", "igareck_ss",
+    "kort_clean_hy2", "kort_clean_hy2_2", "kort_clean_tuic", "kort_ru_hy2", "kort_ru_ss",
+    "coldwater_tuic", "coldwater_hy2", "igareck_ru", "igareck_ss",
     "igareck_mobile", "igareck_wl", "tgparse", "web_scrape",
 }
 TRAP_SNIS = (
@@ -143,6 +144,12 @@ SOURCES = {
     "tahmaseb_ss":      "tahmaseb73/configs-collector-v2ray/main/data/sub/protocols/shadowsocks.txt",
     "tahmaseb_trojan":  "tahmaseb73/configs-collector-v2ray/main/data/sub/protocols/trojan.txt",
     "coldwater_ss":     "coldwater-10/V2ray-Config-Lite/main/Splitted-By-Protocol/ss.txt",
+    "coldwater_tuic":   "coldwater-10/V2ray-Config-Lite/main/Splitted-By-Protocol/tuic.txt",
+    "coldwater_hy2":    "coldwater-10/V2ray-Config-Lite/main/Splitted-By-Protocol/hysteria2.txt",
+    "coldwater_vl":     "coldwater-10/V2ray-Config-Lite/main/Splitted-By-Protocol/vless.txt",
+    "kort_clean_hy2_2": "kort0881/vpn-vless-configs-russia/main/data/githubmirror/clean/hysteria2.txt",
+    "kort_clean_tuic":  "kort0881/vpn-vless-configs-russia/main/data/githubmirror/clean/tuic.txt",
+    "au1rxx_tuic":      "Au1rxx/free-vpn-subscriptions/main/output/protocol/tuic/v2ray-base64-0001.txt",
     "nyeinkoko_all":    "nyeinkokoaung404/V2ray-Configs/main/All_Configs_Sub.txt",
     "nyeinkoko_vl":     "nyeinkokoaung404/V2ray-Configs/main/Splitted-By-Protocol/vless.txt",
     "anaer_clash":      "https://raw.githubusercontent.com/anaer/Sub/main/clash.yaml",
@@ -488,13 +495,14 @@ def collect():
             with open(os.path.join(RAW, name + ".txt"), "wb") as rf:
                 rf.write(raw)
             found = extract_raw_links(raw)
-            # Ограничиваем "шумные" фиды (0% отдачи на >=150 тестов), чтобы они не забивали 70% базы
-            if ucb_weights.get(name, {}).get("bloater") and len(found) > bloater_cap:
-                found_list = sorted(found)
-                rnd_b = random.Random(int(time.time() // 3600))
-                rnd_b.shuffle(found_list)
-                found = set(found_list[:bloater_cap])
             is_t1 = name in TIER1_SOURCES or name in good_learned_sources
+            # Ограничиваем "шумные" не-Tier1 фиды, но никогда не теряем редкие схемы (anytls/tuic/hy2)
+            if (not is_t1) and ucb_weights.get(name, {}).get("bloater") and len(found) > bloater_cap:
+                rare_keep = [x for x in found if x.startswith(("anytls://", "tuic://", "hy2://", "hysteria2://", "hysteria://"))]
+                other_list = sorted(x for x in found if x not in set(rare_keep))
+                rnd_b = random.Random(int(time.time() // 3600))
+                rnd_b.shuffle(other_list)
+                found = set(rare_keep) | set(other_list[:bloater_cap])
             for fl in found:
                 norm_fl = ffv.normalize_link(html.unescape(re.split(r"#", fl)[0]))
                 link_sources.setdefault(norm_fl, name)
@@ -1006,22 +1014,23 @@ def latency(n_vless=1400):
             return (is_new, is_t1, round(ucb, 2), rnd.random())
         return sorted(lst, key=item_key, reverse=True)
 
-    max_hy2 = int(os.environ.get("SCAN_MAX_HY2", "200"))
-    hy2 = diverse_cap(sort_untested_first(hy2), per_addr=1, per_net=3)[:max_hy2]
-    rare = diverse_cap(sort_untested_first(rare), per_addr=2, per_net=4)
+    use_native_probe = (runner == run_chunk_sb and SCAN_USE_SB_PROBE != "0" and os.path.exists(SB_PROBE))
+    max_hy2 = int(os.environ.get("SCAN_MAX_HY2", "450" if use_native_probe else "200"))
+    hy2 = diverse_cap(sort_untested_first(hy2), per_addr=1, per_net=4)[:max_hy2]
+    rare = diverse_cap(sort_untested_first(rare), per_addr=2, per_net=6)
     vless = sort_untested_first(vless)
     def has(l, *needles):
         return any(n in l for n in needles)
     bx = [l for l in vless if has(l, "type=xhttp")]
-    bg = diverse_cap([l for l in vless if has(l, "type=grpc")], per_addr=2, per_net=4)
-    bw = diverse_cap([l for l in vless if has(l, "type=ws", "type=httpupgrade")], per_addr=2, per_net=4)
+    bg = diverse_cap([l for l in vless if has(l, "type=grpc")], per_addr=2, per_net=6)
+    bw = diverse_cap([l for l in vless if has(l, "type=ws", "type=httpupgrade")], per_addr=2, per_net=6)
     br = diverse_cap([l for l in vless if ("security=reality" in l and has(l, "type=tcp", "type=raw")) or
-                      ("security=reality" in l and "type=" not in l)], per_addr=2, per_net=4)
-    bo = diverse_cap([l for l in vless if l not in bx and l not in bg and l not in bw and l not in br], per_addr=2, per_net=4)
+                      ("security=reality" in l and "type=" not in l)], per_addr=2, per_net=6)
+    bo = diverse_cap([l for l in vless if l not in bx and l not in bg and l not in bw and l not in br], per_addr=2, per_net=6)
     per = max(150, n_vless // 5)
-    t_ss = diverse_cap(sort_untested_first([l for l in links if l.startswith("ss://")]), per_addr=2, per_net=4)
-    t_tr = diverse_cap(sort_untested_first([l for l in links if l.startswith("trojan://")]), per_addr=2, per_net=4)
-    t_vm = diverse_cap(sort_untested_first([l for l in links if l.startswith("vmess://")]), per_addr=2, per_net=4)
+    t_ss = diverse_cap(sort_untested_first([l for l in links if l.startswith("ss://")]), per_addr=2, per_net=6)
+    t_tr = diverse_cap(sort_untested_first([l for l in links if l.startswith("trojan://")]), per_addr=2, per_net=6)
+    t_vm = diverse_cap(sort_untested_first([l for l in links if l.startswith("vmess://")]), per_addr=2, per_net=6)
     per2 = max(80, n_vless // 8)
     tjs = t_ss[:per2] + t_tr[:per2] + t_vm[:max(40, per2 // 2)]
 
@@ -1055,7 +1064,10 @@ def latency(n_vless=1400):
         if cdb is not None and os.environ.get("SCAN_ASYNC_PREFILTER", "1") == "1":
             kept = cdb.async_tcp_tls_prefilter(
                 tcp_links, _host_of, sni_of_fn=_sni_of,
-                check_tls=do_tls, tcp_timeout=1.2, tls_timeout=1.6, concurrency=256,
+                check_tls=do_tls,
+                tcp_timeout=float(os.environ.get("SCAN_PRE_TCP_TIMEOUT", "1.8")),
+                tls_timeout=float(os.environ.get("SCAN_PRE_TLS_TIMEOUT", "2.6")),
+                concurrency=int(os.environ.get("SCAN_PRE_CONC", "384")),
             )
             print(f"Async TCP+TLS предфильтр: {len(kept)}/{len(tcp_links)} за {time.time()-t_pre:.1f}s", flush=True)
             return kept
@@ -1078,11 +1090,19 @@ def latency(n_vless=1400):
     if only:
         cand = links
     elif runner == run_chunk_sb:
-        per_tcp = max(800, int(n_vless * 0.65))
-        tcp_raw = bw[:per_tcp] + t_ss[:per_tcp] + br[:per_tcp] + bo[:per_tcp] + t_tr[:per_tcp] + bg[:per_tcp // 2] + t_vm[:max(150, per_tcp // 4)]
+        eff_vless = max(n_vless * 2, 2600) if use_native_probe else n_vless
+        per_tcp = max(1200 if use_native_probe else 800, int(eff_vless * 0.65))
+        # Чередуем семейства round-robin, чтобы WS не вытеснял Reality/SS/Trojan при обрезке пула
+        buckets = [bw[:per_tcp], br[:per_tcp], t_ss[:per_tcp], t_tr[:per_tcp], bo[:per_tcp], bg[:per_tcp // 2], t_vm[:max(180, per_tcp // 4)]]
+        tcp_raw = []
+        max_b = max((len(b) for b in buckets), default=0)
+        for idx_b in range(max_b):
+            for b in buckets:
+                if idx_b < len(b):
+                    tcp_raw.append(b[idx_b])
         precheck_pool = list(tcp_raw)
         tls_live = _fast_precheck(tcp_raw)
-        cand = hy2 + rare + tls_live[:max(n_vless, 1400)]
+        cand = hy2 + rare + tls_live[:max(eff_vless, 2600 if use_native_probe else 1400)]
     else:
         cand = hy2 + rare + bx[:per] + bg[:per] + bw[:per] + br[:per] + bo[:per] + tjs
     print(f"RAM {RAM_MB} МБ -> чанк {CHUNK}, верификация {VERIFY_BATCH} нод "
@@ -1104,8 +1124,8 @@ def latency(n_vless=1400):
                 nodes,
                 probe_bin=SB_PROBE,
                 mode="latency",
-                par=int(os.environ.get("SCAN_PROBE_PAR", "64")),
-                timeout=int(os.environ.get("SCAN_PROBE_TIMEOUT", "4")),
+                par=int(os.environ.get("SCAN_PROBE_PAR", "96")),
+                timeout=int(os.environ.get("SCAN_PROBE_TIMEOUT", "5")),
                 tries=int(os.environ.get("SCAN_PROBE_TRIES", "2")),
                 check_16k=False,
                 ip=False,
@@ -1136,7 +1156,9 @@ def latency(n_vless=1400):
         json.dump(tested_now, tf_out)
     if db is not None:
         db.mark_tested("home", tested_now, ok_urls=alive.keys())
-        db.record_source_outcomes(link_src_map, tested_now, alive_urls=alive.keys(), scope="home")
+        # В UCB1 source_roi учитываем реально прогнанные через движок ноды (cand),
+        # а не ложные таймауты 1.8s TCP-предфильтра — иначе хорошие фиды помечаются bloater
+        db.record_source_outcomes(link_src_map, list(cand), alive_urls=alive.keys(), scope="home")
         db.close()
     print("ALIVE:", len(alive))
 
@@ -1447,9 +1469,8 @@ def verify_batch_mihomo(top, base_port=20000, api_port=9097):
     return results
 
 def _sb_supported(p):
-    """sing-box не умеет xhttp/splithttp/httpupgrade/kcp: без этой проверки такая нода
-    молча превращалась в обычный TCP и давала ложный результат."""
-    return (p.get("network") or "tcp") not in ("xhttp", "splithttp", "httpupgrade", "kcp", "quic")
+    """sing-box 1.14 не умеет xhttp/splithttp/kcp/quic: оставляем ws, grpc, h2 и httpupgrade."""
+    return (p.get("network") or "tcp") not in ("xhttp", "splithttp", "kcp", "quic")
 
 
 def _sb_filter_valid(outbounds):
@@ -1520,9 +1541,9 @@ def _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv):
         nodes,
         probe_bin=SB_PROBE,
         mode="verify",
-        par=int(os.environ.get("VERIFY_PROBE_PAR", "48")),
+        par=int(os.environ.get("VERIFY_PROBE_PAR", "64")),
         timeout=int(os.environ.get("VERIFY_PROBE_TIMEOUT", "7")),
-        tries=1,
+        tries=int(os.environ.get("VERIFY_PROBE_TRIES", "2")),
         check_16k=True,
         ip=True,
         speed_top=0,
@@ -1729,7 +1750,7 @@ def verify(n=45):
     stale = sorted(((_hist_ts(v), l) for l, v in hist.items()
                     if now - _hist_ts(v) > STALE_H * 3600 and l not in chosen),
                    key=lambda x: x[0])
-    budget_stale = max(4, min(40, int(n * 0.25)))
+    budget_stale = max(6, min(80, int(n * 0.25)))
     stale_picked = [l for _ts, l in stale[:budget_stale]]
     for l in stale_picked:
         top.append((l, 0))

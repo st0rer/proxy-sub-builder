@@ -31,6 +31,7 @@ fi
 
 shopt -s nullglob
 for junk in "$BIN_DIR"/*.bak.* "$BIN_DIR"/refresh_hy2.sh "$BIN_DIR"/refresh_multi.sh; do
+    [ -e "$junk" ] || [ -L "$junk" ] || continue
     mv "$junk" "$BAK_DIR/"
 done
 
