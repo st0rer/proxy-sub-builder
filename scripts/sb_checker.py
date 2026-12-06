@@ -145,6 +145,20 @@ def run_probe_once():
             code = parts[0] if parts else "000"
             sz = int(float(parts[1])) if len(parts) > 1 else 0
             ms = max(1, int(float(parts[2]) * 1000)) if len(parts) > 2 else 1
+            if code in ("403", "429", "503") and "cloudflare" in CHECK_URL:
+                r2 = subprocess.run(
+                    ["curl", "-s", "-o", "/dev/null", "-r", "0-16383",
+                     "-w", "%{http_code} %{size_download} %{time_total}",
+                     "--max-time", "18", "--socks5-hostname", f"127.0.0.1:{it['port']}",
+                     "http://cachefly.cachefly.net/1mb.test"],
+                    capture_output=True, text=True, timeout=22,
+                )
+                p2 = r2.stdout.split()
+                c2 = p2[0] if p2 else "000"
+                sz2 = int(float(p2[1])) if len(p2) > 1 else 0
+                ms2 = max(1, int(float(p2[2]) * 1000)) if len(p2) > 2 else 1
+                lat = ms2 if (c2 in ("200", "206") and sz2 >= MIN_BYTES) else 0
+                return {**it, "latency_ms": lat}
             lat = ms if (code == "200" and sz >= MIN_BYTES) else 0
             return {**it, "latency_ms": lat}
 
