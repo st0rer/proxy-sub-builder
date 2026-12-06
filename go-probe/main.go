@@ -1,0 +1,617 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/include"
+	boxLog "github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	singJson "github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+)
+
+type InputNode struct {
+	Tag      string          `json:"tag"`
+	Link     string          `json:"link"`
+	Proto    string          `json:"proto"`
+	Outbound json.RawMessage `json:"outbound"`
+}
+
+type InputPayload struct {
+	Nodes []InputNode `json:"nodes"`
+}
+
+type ProbeResult struct {
+	Tag           string  `json:"tag"`
+	Link          string  `json:"link"`
+	Proto         string  `json:"proto"`
+	Alive         bool    `json:"alive"`
+	Delay         int     `json:"delay"`
+	SpeedMBps     float64 `json:"speed_MBps"`
+	SpeedMeasured bool    `json:"speed_measured"`
+	IP            string  `json:"ip,omitempty"`
+	CC            string  `json:"cc,omitempty"`
+	Gemini        string  `json:"gemini,omitempty"`
+	Stage         string  `json:"stage,omitempty"`
+	Reason        string  `json:"reason,omitempty"`
+	BytesUsed     int64   `json:"bytes_used,omitempty"`
+}
+
+type activeNode struct {
+	node     InputNode
+	outbound adapter.Outbound
+	scope    *adapter.Scope
+}
+
+func makeClient(ctxBase context.Context, ob adapter.Outbound, timeout time.Duration, bytesCounter *atomic.Int64) *http.Client {
+	tr := &http.Transport{
+		DisableKeepAlives:     false,
+		MaxIdleConns:          4,
+		IdleConnTimeout:       15 * time.Second,
+		TLSHandshakeTimeout:   timeout,
+		ResponseHeaderTimeout: timeout,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dest := M.ParseSocksaddr(addr)
+			if !dest.IsValid() {
+				return nil, fmt.Errorf("invalid destination: %s", addr)
+			}
+			conn, err := dialWithCtx(ctx, ob, network, dest)
+			if err != nil {
+				return nil, err
+			}
+			if bytesCounter != nil {
+				return &countedConn{Conn: conn, n: bytesCounter}, nil
+			}
+			return conn, nil
+		},
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout + 3*time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func dialWithCtx(ctx context.Context, d N.Dialer, network string, dest M.Socksaddr) (net.Conn, error) {
+	type res struct {
+		c   net.Conn
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		c, err := d.DialContext(ctx, network, dest)
+		ch <- res{c, err}
+	}()
+	select {
+	case <-ctx.Done():
+		go func() {
+			r := <-ch
+			if r.c != nil {
+				_ = r.c.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	case r := <-ch:
+		return r.c, r.err
+	}
+}
+
+type countedConn struct {
+	net.Conn
+	n *atomic.Int64
+}
+
+func (c *countedConn) Read(p []byte) (int, error) {
+	k, err := c.Conn.Read(p)
+	if k > 0 {
+		c.n.Add(int64(k))
+	}
+	return k, err
+}
+
+func (c *countedConn) Write(p []byte) (int, error) {
+	k, err := c.Conn.Write(p)
+	if k > 0 {
+		c.n.Add(int64(k))
+	}
+	return k, err
+}
+
+func initOutbound(baseCtx context.Context, b *box.Box, reg adapter.OutboundRegistry, lf boxLog.Factory, n InputNode) (*activeNode, error) {
+	obOpt, err := singJson.UnmarshalExtendedContext[option.Outbound](baseCtx, n.Outbound)
+	if err != nil {
+		return nil, fmt.Errorf("json: %w", err)
+	}
+	logger := lf.NewLogger("probe/" + n.Tag)
+	ob, err := reg.CreateOutbound(baseCtx, b.Router(), logger, n.Tag, obOpt.Type, obOpt.Options)
+	if err != nil {
+		return nil, fmt.Errorf("create: %w", err)
+	}
+	scope := adapter.NewScope(baseCtx, logger)
+	if lc, ok := ob.(adapter.Lifecycle); ok {
+		stages := []adapter.StartStage{
+			adapter.StartStateInitialize,
+			adapter.StartStateStart,
+			adapter.StartStatePostStart,
+			adapter.StartStateStarted,
+		}
+		for _, st := range stages {
+			if err := scope.Start(n.Tag, lc, st); err != nil {
+				_ = scope.Close()
+				return nil, fmt.Errorf("start(%s): %w", st.String(), err)
+			}
+		}
+	}
+	return &activeNode{node: n, outbound: ob, scope: scope}, nil
+}
+
+type countedDialer struct {
+	N.Dialer
+	n *atomic.Int64
+}
+
+func (d countedDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	conn, err := dialWithCtx(ctx, d.Dialer, network, destination)
+	if err != nil {
+		return nil, err
+	}
+	if d.n != nil {
+		return &countedConn{Conn: conn, n: d.n}, nil
+	}
+	return conn, nil
+}
+
+func urlTestWithCtx(ctx context.Context, u string, ob N.Dialer) (uint16, error) {
+	type res struct {
+		d   uint16
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		d, err := urltest.URLTest(ctx, u, ob)
+		ch <- res{d, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case r := <-ch:
+		return r.d, r.err
+	}
+}
+
+func probe204(ctx context.Context, ob N.Dialer, client *http.Client, testURLs []string, timeout time.Duration, check16k bool) (int, string, string) {
+	// Fast native urltest first on 204 URLs, or HTTP GET with body verification for 16KB
+	lastErr := "timeout"
+	for _, u := range testURLs {
+		t0 := time.Now()
+		cctx, cancel := context.WithTimeout(ctx, timeout)
+		if strings.Contains(u, "bytes=") {
+			req, _ := http.NewRequestWithContext(cctx, http.MethodGet, u, nil)
+			resp, err := client.Do(req)
+			if err == nil {
+				n, rerr := io.Copy(io.Discard, io.LimitReader(resp.Body, 32768))
+				resp.Body.Close()
+				cancel()
+				if resp.StatusCode == 200 && rerr == nil && (!check16k || n >= 15000) {
+					return int(time.Since(t0).Milliseconds()), "body16k", ""
+				}
+				if resp.StatusCode == 200 && n < 15000 {
+					lastErr = "http-short"
+				} else {
+					lastErr = fmt.Sprintf("http-%d", resp.StatusCode)
+				}
+				continue
+			}
+			cancel()
+			lastErr = err.Error()
+			continue
+		}
+		delay, err := urlTestWithCtx(cctx, u, ob)
+		cancel()
+		if err == nil && delay > 0 {
+			lbl := "gstatic"
+			if strings.Contains(u, "cloudflare") {
+				lbl = "cp-cf"
+			}
+			return int(delay), lbl, ""
+		}
+		if err != nil {
+			lastErr = err.Error()
+		}
+	}
+	return 0, "", shortenErr(lastErr)
+}
+
+func shortenErr(s string) string {
+	if len(s) > 80 {
+		return s[:80]
+	}
+	return s
+}
+
+func fetchCFTrace(ctx context.Context, client *http.Client, timeout time.Duration) (string, string) {
+	for _, u := range []string{"https://1.1.1.1/cdn-cgi/trace", "https://speed.cloudflare.com/cdn-cgi/trace"} {
+		cctx, cancel := context.WithTimeout(ctx, timeout)
+		req, _ := http.NewRequestWithContext(cctx, http.MethodGet, u, nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		cancel()
+		if resp.StatusCode != 200 {
+			continue
+		}
+		var ip, cc string
+		sc := bufio.NewScanner(bytes.NewReader(body))
+		for sc.Scan() {
+			ln := sc.Text()
+			if strings.HasPrefix(ln, "ip=") {
+				ip = strings.TrimSpace(strings.TrimPrefix(ln, "ip="))
+			} else if strings.HasPrefix(ln, "loc=") {
+				cc = strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(ln, "loc=")))
+			}
+		}
+		if ip != "" {
+			return ip, cc
+		}
+	}
+	// Fallback: api.ipify.org
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(cctx, http.MethodGet, "https://api.ipify.org?format=json", nil)
+	resp, err := client.Do(req)
+	if err == nil {
+		var j struct {
+			IP string `json:"ip"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&j)
+		resp.Body.Close()
+		if j.IP != "" {
+			return j.IP, ""
+		}
+	}
+	return "", ""
+}
+
+func checkGemini(ctx context.Context, client *http.Client, timeout time.Duration) string {
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	req, _ := http.NewRequestWithContext(cctx, http.MethodPost,
+		"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+		strings.NewReader("{}"))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	cancel()
+	if err == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
+		resp.Body.Close()
+		if resp.StatusCode == 400 || resp.StatusCode == 403 {
+			return "geoblock"
+		}
+		if resp.StatusCode == 401 {
+			// Double-check anti-bot sorry on gemini.google.com/app
+			gctx, gcancel := context.WithTimeout(ctx, timeout)
+			greq, _ := http.NewRequestWithContext(gctx, http.MethodGet, "https://gemini.google.com/app", nil)
+			gresp, gerr := client.Do(greq)
+			gcancel()
+			if gerr != nil {
+				return "ok"
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(gresp.Body, 2048))
+			gresp.Body.Close()
+			loc := strings.ToLower(gresp.Header.Get("Location"))
+			if strings.Contains(loc, "sorry") {
+				return "sorry"
+			}
+			if gresp.StatusCode == 403 {
+				return "geoblock"
+			}
+			return "ok"
+		}
+	}
+	// Fallback direct gemini.google.com/app
+	gctx, gcancel := context.WithTimeout(ctx, timeout)
+	defer gcancel()
+	greq, _ := http.NewRequestWithContext(gctx, http.MethodGet, "https://gemini.google.com/app", nil)
+	gresp, gerr := client.Do(greq)
+	if gerr != nil {
+		return "err"
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(gresp.Body, 2048))
+	gresp.Body.Close()
+	loc := strings.ToLower(gresp.Header.Get("Location"))
+	if strings.Contains(loc, "sorry") {
+		return "sorry"
+	}
+	if gresp.StatusCode == 403 {
+		return "geoblock"
+	}
+	if gresp.StatusCode == 200 || (gresp.StatusCode == 302 && strings.Contains(loc, "accounts.google")) {
+		return "ok"
+	}
+	return fmt.Sprintf("http-%d", gresp.StatusCode)
+}
+
+func measureSpeed(ctx context.Context, client *http.Client, speedURL string, timeout time.Duration) float64 {
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(cctx, http.MethodGet, speedURL, nil)
+	t0 := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return 0
+	}
+	n, _ := io.Copy(io.Discard, resp.Body)
+	dt := time.Since(t0).Seconds()
+	if dt <= 0 || n < 4096 {
+		return 0
+	}
+	mbps := (float64(n) / 1048576.0) / dt
+	return float64(int(mbps*100+0.5)) / 100.0
+}
+
+func main() {
+	inputPath := flag.String("input", "-", "input JSON file or - for stdin")
+	mode := flag.String("mode", "verify", "latency | verify")
+	par := flag.Int("par", 32, "probe concurrency")
+	timeoutSec := flag.Int("timeout", 7, "per-probe timeout seconds")
+	tries := flag.Int("tries", 1, "retry count on dead nodes in recovery pass")
+	check16k := flag.Bool("check-16k", true, "verify 16KB body download")
+	needIP := flag.Bool("ip", true, "probe exit IP and CF trace CC")
+	needGemini := flag.Bool("gemini", false, "probe Gemini/Antigravity gate")
+	speedTop := flag.Int("speed-top", 25, "measure download speed for top N alive nodes (0 = skip)")
+	speedPar := flag.Int("speed-par", 6, "speed download concurrency")
+	speedBytes := flag.Int("speed-bytes", 1048576, "speed download size in bytes")
+	speedTimeout := flag.Int("speed-timeout", 12, "speed download timeout seconds")
+	flag.Parse()
+
+	var rawIn []byte
+	var err error
+	if *inputPath == "-" {
+		rawIn, err = io.ReadAll(os.Stdin)
+	} else {
+		rawIn, err = os.ReadFile(*inputPath)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read input error: %v\n", err)
+		os.Exit(2)
+	}
+	var payload InputPayload
+	if err := json.Unmarshal(rawIn, &payload); err != nil {
+		fmt.Fprintf(os.Stderr, "json input error: %v\n", err)
+		os.Exit(2)
+	}
+	if len(payload.Nodes) == 0 {
+		return
+	}
+
+	baseCtx := include.Context(context.Background())
+	baseCfgJSON := []byte(`{
+		"log": {"level": "panic"},
+		"dns": {"servers": [{"tag": "local", "type": "local"}]},
+		"outbounds": [{"type": "direct", "tag": "direct"}],
+		"route": {"default_domain_resolver": "local", "final": "direct"}
+	}`)
+	baseOpts, err := singJson.UnmarshalExtendedContext[option.Options](baseCtx, baseCfgJSON)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "base options error: %v\n", err)
+		os.Exit(2)
+	}
+	b, err := box.New(box.Options{Context: baseCtx, Options: baseOpts})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "box.New error: %v\n", err)
+		os.Exit(2)
+	}
+	if err := b.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "box.Start error: %v\n", err)
+		os.Exit(2)
+	}
+	defer b.Close()
+
+	reg := include.OutboundRegistry()
+	lf := b.LogFactory()
+
+	results := make([]ProbeResult, len(payload.Nodes))
+	actives := make([]*activeNode, len(payload.Nodes))
+	for i, n := range payload.Nodes {
+		if n.Proto == "" {
+			if idx := strings.Index(n.Link, "://"); idx > 0 {
+				n.Proto = n.Link[:idx]
+			}
+		}
+		an, ierr := initOutbound(baseCtx, b, reg, lf, n)
+		if ierr != nil {
+			results[i] = ProbeResult{
+				Tag: n.Tag, Link: n.Link, Proto: n.Proto,
+				Alive: false, Reason: "init: " + shortenErr(ierr.Error()),
+			}
+			continue
+		}
+		actives[i] = an
+		results[i] = ProbeResult{Tag: n.Tag, Link: n.Link, Proto: n.Proto}
+	}
+	defer func() {
+		for _, an := range actives {
+			if an != nil && an.scope != nil {
+				_ = an.scope.Close()
+			}
+		}
+	}()
+
+	testURLs := []string{
+		"https://www.gstatic.com/generate_204",
+		"http://cp.cloudflare.com/generate_204",
+	}
+	if *mode != "latency" && *check16k {
+		testURLs = append(testURLs, "https://speed.cloudflare.com/__down?bytes=16384")
+	}
+
+	tmo := time.Duration(*timeoutSec) * time.Second
+	var totalBytes atomic.Int64
+
+	runPass := func(indices []int, passTmo time.Duration, urls []string) {
+		sem := make(chan struct{}, maxInt(1, *par))
+		var wg sync.WaitGroup
+		for _, idx := range indices {
+			an := actives[idx]
+			if an == nil {
+				continue
+			}
+			wg.Add(1)
+			go func(i int, a *activeNode) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				var nodeBytes atomic.Int64
+				dialer := countedDialer{Dialer: a.outbound, n: &nodeBytes}
+				client := makeClient(baseCtx, a.outbound, passTmo, &nodeBytes)
+				defer client.CloseIdleConnections()
+
+				delay, stage, reason := probe204(baseCtx, dialer, client, urls, passTmo, false)
+				if delay <= 0 {
+					results[i].Alive = false
+					results[i].Reason = reason
+					results[i].BytesUsed += nodeBytes.Load()
+					totalBytes.Add(nodeBytes.Load())
+					return
+				}
+				if *mode != "latency" && *check16k && stage != "body16k" {
+					d16, _, r16 := probe204(baseCtx, a.outbound, client, []string{"https://speed.cloudflare.com/__down?bytes=16384"}, passTmo+2*time.Second, true)
+					if d16 <= 0 {
+						results[i].Alive = false
+						results[i].Reason = "16k-" + r16
+						results[i].BytesUsed += nodeBytes.Load()
+						totalBytes.Add(nodeBytes.Load())
+						return
+					}
+				}
+				results[i].Alive = true
+				results[i].Delay = delay
+				results[i].Stage = stage
+				results[i].Reason = ""
+
+				if *mode != "latency" && *needIP {
+					ip, cc := fetchCFTrace(baseCtx, client, passTmo)
+					results[i].IP = ip
+					results[i].CC = cc
+				}
+				if *mode != "latency" && *needGemini {
+					results[i].Gemini = checkGemini(baseCtx, client, passTmo+2*time.Second)
+				}
+				bUsed := nodeBytes.Load()
+				results[i].BytesUsed += bUsed
+				totalBytes.Add(bUsed)
+			}(idx, an)
+		}
+		wg.Wait()
+	}
+
+	allIdx := make([]int, len(payload.Nodes))
+	for i := range payload.Nodes {
+		allIdx[i] = i
+	}
+	runPass(allIdx, tmo, testURLs)
+
+	if *tries > 1 {
+		for pass := 1; pass < *tries; pass++ {
+			var deadIdx []int
+			for i := range results {
+				if actives[i] != nil && !results[i].Alive {
+					deadIdx = append(deadIdx, i)
+				}
+			}
+			if len(deadIdx) == 0 {
+				break
+			}
+			runPass(deadIdx, tmo+time.Duration(pass*4)*time.Second, testURLs)
+		}
+	}
+
+	if *mode != "latency" && *speedTop > 0 {
+		var aliveIdx []int
+		for i, r := range results {
+			if r.Alive && actives[i] != nil {
+				aliveIdx = append(aliveIdx, i)
+			}
+		}
+		sort.Slice(aliveIdx, func(a, b int) bool {
+			ra, rb := results[aliveIdx[a]], results[aliveIdx[b]]
+			if *needGemini && (ra.Gemini == "ok") != (rb.Gemini == "ok") {
+				return ra.Gemini == "ok"
+			}
+			return ra.Delay < rb.Delay
+		})
+		if len(aliveIdx) > *speedTop {
+			aliveIdx = aliveIdx[:*speedTop]
+		}
+		speedURL := fmt.Sprintf("https://speed.cloudflare.com/__down?bytes=%d", *speedBytes)
+		spSem := make(chan struct{}, maxInt(1, *speedPar))
+		var wg sync.WaitGroup
+		spTmo := time.Duration(*speedTimeout) * time.Second
+		for _, idx := range aliveIdx {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				spSem <- struct{}{}
+				defer func() { <-spSem }()
+				var nodeBytes atomic.Int64
+				client := makeClient(baseCtx, actives[i].outbound, spTmo, &nodeBytes)
+				defer client.CloseIdleConnections()
+				sp := measureSpeed(baseCtx, client, speedURL, spTmo)
+				results[i].SpeedMBps = sp
+				results[i].SpeedMeasured = true
+				results[i].BytesUsed += nodeBytes.Load()
+				totalBytes.Add(nodeBytes.Load())
+			}(idx)
+		}
+		wg.Wait()
+	}
+
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	aliveCount := 0
+	for _, r := range results {
+		if r.Alive {
+			aliveCount++
+		}
+		if err := enc.Encode(r); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+			fmt.Fprintf(os.Stderr, "encode error: %v\n", err)
+		}
+	}
+	fmt.Fprintf(os.Stderr, "# sb-probe(%s): %d/%d alive, traffic=%.2f MB\n",
+		*mode, aliveCount, len(results), float64(totalBytes.Load())/1048576.0)
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
