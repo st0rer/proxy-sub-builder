@@ -447,5 +447,65 @@ class TestAuditFixes(unittest.TestCase):
             )
             self.assertTrue(ok_chk, err_chk)
 
+    def test_tail_speed_and_tcp_order_measured_first(self):
+        # 1) SUB_ORDER=tcp ставит измеренные рабочие ноды (даже anytls/hy2) выше непроверенных vless
+        sub_from = os.path.join(self.tmp, "mobile_results.json")
+        out_dir = os.path.join(self.tmp, "sub-yota")
+        l_unmeas = "vless://11111111-1111-1111-1111-111111111111@1.1.1.1:443?security=tls&sni=a.com#UnmeasVless"
+        l_any = "anytls://pw@2.2.2.2:443?sni=b.com#FastAny"
+        l_vless = "vless://22222222-2222-2222-2222-222222222222@3.3.3.3:443?security=tls&sni=c.com#FastVless"
+        rows = [
+            {"name": "N0", "link": l_unmeas, "delay": 3200, "speed": None, "speed_measured": False, "cc": "DE", "gemini": "ok"},
+            {"name": "N1", "link": l_any, "delay": 500, "speed": 0.45, "speed_measured": True, "cc": "NL", "gemini": "ok"},
+            {"name": "N2", "link": l_vless, "delay": 450, "speed": 0.55, "speed_measured": True, "cc": "FI", "gemini": "ok"},
+        ]
+        json.dump(rows, open(sub_from, "w"))
+        env = {
+            "SUB_FROM": sub_from, "SUB_OUT": out_dir, "SUB_ORDER": "tcp",
+            "SUB_MIN_SPEED": "0.03", "SUB_MIN_NODES": "1", "SKIP_XRAY_GATE": "1",
+            "NO_MERGE": "1", "SUB_NODES": "nodes-yota.txt", "SUB_V2RAY": "yota.txt",
+            "PROXY_SUB_CACHE": self.tmp,
+        }
+        with patch.dict(os.environ, env), patch("publish_sub.CACHE", self.tmp):
+            rc = ps.main()
+        self.assertEqual(rc, 0)
+        pub = [l.strip() for l in open(os.path.join(out_dir, "nodes-yota.txt")) if l.strip()]
+        self.assertEqual(pub, [l_vless, l_any, l_unmeas])
+
+        # 2) pi_sb_verify проливает 128 КБ на хвост (live[SPEED_TOP:]) и отсекает зависающие на 128 КБ
+        cfg_p = os.path.join(self.tmp, "sb2.json")
+        out_p = os.path.join(self.tmp, "out2.json")
+        nodes = [
+            {"name": "N0", "port": 21000, "link": "vless://1@1.1.1.1:443", "dst": ["1.1.1.1", 443]},
+            {"name": "N1", "port": 21001, "link": "vless://2@2.2.2.2:443", "dst": ["2.2.2.2", 443]},
+        ]
+        cfg = {"outbounds": [{"type": "vless", "tag": "N0"}, {"type": "vless", "tag": "N1"}, {"type": "direct", "tag": "direct"}]}
+        calls = []
+        def fake_probe(pnodes, **kw):
+            calls.append(kw)
+            if len(calls) == 1:
+                return [
+                    {"tag": "N0", "alive": True, "delay": 200, "ip": "1.1.1.1", "cc": "DE", "gemini": "ok", "bytes_used": 20000},
+                    {"tag": "N1", "alive": True, "delay": 800, "ip": "2.2.2.2", "cc": "NL", "gemini": "ok", "bytes_used": 20000},
+                ]
+            if len(calls) == 2:
+                return [{"tag": "N0", "speed_MBps": 1.2, "speed_measured": True, "bytes_used": 1200000}]
+            return [{"tag": "N1", "speed_MBps": 0.0, "speed_measured": True, "bytes_used": 10000}]
+        with open(cfg_p, "w", encoding="utf-8") as cf_f:
+            json.dump(cfg, cf_f)
+        with patch.dict(os.environ, {"PI_TAIL_SPEED_BYTES": "131072"}), \
+             patch.object(psb, "SPEED_TOP", 1), \
+             patch.object(psb, "BUDGET_MB", 50), \
+             patch.object(psb, "_invoke_sb_probe", side_effect=fake_probe):
+            rc2 = psb.run_native_probe(cfg_p, nodes, out_p, 500)
+        self.assertEqual(rc2, 0)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[2]["speed_bytes"], 131072)
+        out_rows = json.load(open(out_p))
+        by_n = {r["name"]: r for r in out_rows}
+        self.assertEqual(by_n["N0"]["speed"], 1.2)
+        self.assertTrue(by_n["N1"]["speed_measured"])
+        self.assertEqual(by_n["N1"]["speed"], 0.0)
+
 if __name__ == "__main__":
     unittest.main()

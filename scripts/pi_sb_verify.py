@@ -346,6 +346,32 @@ def run_native_probe(cfg_path, nodes, out_f, avail):
     elif live and BUDGET_MB - traffic < per_mb:
         print(f"  бюджет {BUDGET_MB} МБ исчерпан — скорость дальше не меряю", flush=True)
 
+    tail = live[len(cands):]
+    tail_bytes = int(os.environ.get("PI_TAIL_SPEED_BYTES", "131072"))
+    tail_mb = max(0.15, tail_bytes / 1e6)
+    max_tail = int(max(0.0, BUDGET_MB - traffic) // tail_mb)
+    tail_cands = tail[:max_tail]
+    if tail_cands and tail_bytes > 0:
+        t_nodes = [probe_by_tag[r["name"]] for r in tail_cands if r["name"] in probe_by_tag]
+        p3 = _invoke_sb_probe(
+            t_nodes, mode="verify", par=min(max(len(t_nodes), 2), 8), timeout=DELAY_TIMEOUT,
+            tries=1, check_16k=False, ip=False, gemini=False,
+            speed_top=len(t_nodes), speed_par=4, speed_bytes=tail_bytes, speed_timeout=10,
+        )
+        if p3 is not None:
+            t_map = {r.get("tag", ""): r for r in p3}
+            traffic += sum(int(r.get("bytes_used") or 0) for r in p3) / 1e6
+            t_ok, t_zero = 0, 0
+            for r in tail_cands:
+                sr = t_map.get(r["name"], {})
+                r["speed"] = round(float(sr.get("speed_MBps") or 0.0), 2)
+                r["speed_measured"] = bool(sr.get("speed_measured", True))
+                if r["speed"] > 0:
+                    t_ok += 1
+                else:
+                    t_zero += 1
+            print(f"  добор замера скорости ({tail_bytes // 1024} КБ) для {len(tail_cands)} нод: едут {t_ok}, встали {t_zero}", flush=True)
+
     live_final = [r for r in rows if r["delay"]]
     json.dump(rows, open(out_f, "w"))
     print(f"итог: {len(live_final)} из {len(nodes)} живых, трафик ≈ {traffic:.1f} МБ", flush=True)
