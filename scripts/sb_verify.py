@@ -47,7 +47,7 @@ SUPPORTED = {"vless", "vmess", "trojan", "shadowsocks", "ss", "anytls", "tuic", 
 VALID_UTLS_FPS = {"chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized"}
 
 
-def tls_block(p, quic=False, enable_fragment=True):
+def tls_block(p, quic=False, enable_fragment=True, enable_tcp_fragment=None):
     srv = p.get("server", "")
     is_ip = bool(re.match(r"^\d+\.\d+\.\d+\.\d+$", srv))
     insecure = bool(p.get("skip-cert-verify") or is_ip or quic)
@@ -56,18 +56,23 @@ def tls_block(p, quic=False, enable_fragment=True):
            "insecure": insecure}
     if p.get("alpn"):
         tls["alpn"] = p["alpn"]
+    ro = p.get("reality-opts") or {}
     if not quic:   # QUIC-протоколы (hy2/tuic) не умеют uTLS: "unsupported usage for uTLS"
         fp = str(p.get("client-fingerprint") or "chrome").strip().lower()
         if fp not in VALID_UTLS_FPS:
             fp = "chrome"
+        # На Reality случайный отпечаток выделяется против реального донора на ТСПУ
+        if ro and fp in ("random", "randomized"):
+            fp = "chrome"
         tls["utls"] = {"enabled": True, "fingerprint": fp}
         if enable_fragment:
-            # Фрагментация ClientHello для обхода мобильного ТСПУ/DPI (Yota/Мегафон)
-            tls["fragment"] = True
+            # На Yota record_fragment даёт ту же проходимость без задержки 380-600ms от TCP fragment
             tls["record_fragment"] = True
-            tls["fragment_fallback_delay"] = os.environ.get("SB_FRAGMENT_DELAY", "500ms")
-    ro = p.get("reality-opts") or {}
-    if p.get("reality-opts"):
+            use_tcp = enable_tcp_fragment if enable_tcp_fragment is not None else (os.environ.get("SB_TCP_FRAGMENT", "0") == "1")
+            if use_tcp:
+                tls["fragment"] = True
+                tls["fragment_fallback_delay"] = os.environ.get("SB_FRAGMENT_DELAY", "500ms")
+    if ro:
         # Reality в sing-box требует uTLS — отпечаток обязателен, не выкидывать
         tls["reality"] = {"enabled": True,
                           "public_key": ro.get("public-key", ""),
@@ -76,21 +81,25 @@ def tls_block(p, quic=False, enable_fragment=True):
 
 
 def _clean_ws_path(raw_path):
-    path = raw_path or "/"
-    # "/?ed=2560" — это путь "/" плюс early-data в query; sing-box query в path не понимает
-    if "?" in path:
-        path = path.split("?", 1)[0] or "/"
-    path = re.sub(r"%(?![0-9a-fA-F]{2})", "%25", path)
-    return path if path.startswith("/") else "/" + path
+    clean_p, _, _ = ffv.parse_ws_path_ed(raw_path)
+    return clean_p
 
 
 def transport_block(p):
     net = p.get("network")
     if net == "ws":
         ws = p.get("ws-opts") or {}
-        t = {"type": "ws", "path": _clean_ws_path(ws.get("path"))}
+        cpath, ed_val, eh_val = ffv.parse_ws_path_ed(
+            ws.get("path"),
+            ws.get("max-early-data"),
+            ws.get("early-data-header-name"),
+        )
+        t = {"type": "ws", "path": cpath}
         if (ws.get("headers") or {}).get("Host"):
             t["headers"] = {"Host": ws["headers"]["Host"]}
+        if ed_val > 0:
+            t["max_early_data"] = ed_val
+            t["early_data_header_name"] = eh_val or "Sec-WebSocket-Protocol"
         return t
     if net == "httpupgrade":
         hu = p.get("httpupgrade-opts") or {}
@@ -108,13 +117,16 @@ def transport_block(p):
     return None
 
 
-def to_singbox(p, tag, enable_fragment=True):
+def to_singbox(p, tag, enable_fragment=True, is_mobile=None):
     t = p["type"]
+    mobile_mode = enable_fragment if is_mobile is None else bool(is_mobile)
     ob = {"type": t, "tag": tag, "server": p["server"], "server_port": int(p["port"])}
     if t == "vless":
         ob["uuid"] = p["uuid"]
         if p.get("flow"):
             ob["flow"] = p["flow"]
+        if p.get("packet-encoding") in ("xudp", "packetaddr"):
+            ob["packet_encoding"] = p["packet-encoding"]
         if p.get("tls"):
             ob["tls"] = tls_block(p, enable_fragment=enable_fragment)
         tr = transport_block(p)
@@ -144,21 +156,41 @@ def to_singbox(p, tag, enable_fragment=True):
             ob["plugin_opts"] = f"obfs={p['plugin-opts'].get('mode','http')};obfs-host={p['plugin-opts'].get('host','')}"
     elif t == "anytls":
         ob["password"] = p["password"]
+        ob["idle_session_check_interval"] = "30s"
+        ob["idle_session_timeout"] = "30s"
+        ob["min_idle_session"] = 0 if mobile_mode else int(os.environ.get("ANYTLS_MIN_IDLE", "1"))
         ob["tls"] = tls_block(p, enable_fragment=enable_fragment)
     elif t == "tuic":
         ob["uuid"] = p["uuid"]
         ob["password"] = p["password"]
-        ob["tls"] = tls_block(p, quic=True)
-        if p.get("congestion-controller"):
-            ob["congestion_control"] = p["congestion-controller"]
-        if p.get("udp-relay-mode"):
-            ob["udp_relay_mode"] = p["udp-relay-mode"]
+        tls = tls_block(p, quic=True)
+        tls["alpn"] = tls.get("alpn") or ["h3"]
+        ob["tls"] = tls
+        ob["congestion_control"] = p.get("congestion-controller") or "bbr"
+        ob["udp_relay_mode"] = p.get("udp-relay-mode") or "native"
+        ob["heartbeat"] = "10s"
+        if p.get("reduce-rtt"):
+            ob["zero_rtt_handshake"] = True
     elif t == "hysteria2":
         ob["password"] = p["password"]
         tls = tls_block(p, quic=True)
         # hysteria2 работает только поверх ALPN h3 — без него рукопожатие не поднимется
         tls["alpn"] = tls.get("alpn") or ["h3"]
         ob["tls"] = tls
+        if p.get("ports"):
+            sp = ffv.parse_mport_spec(p["ports"])
+            if sp:
+                ob.pop("server_port", None)
+                ob["server_ports"] = sp
+                ob["hop_interval"] = "30s"
+                ob["hop_interval_max"] = "60s"
+        if not mobile_mode and os.environ.get("SB_HY2_BBR") != "1":
+            up_m = ffv.parse_mbps(p.get("up"))
+            dn_m = ffv.parse_mbps(p.get("down"))
+            if up_m:
+                ob["up_mbps"] = up_m
+            if dn_m:
+                ob["down_mbps"] = dn_m
         if p.get("obfs") and p.get("obfs-password"):
             ob["obfs"] = {"type": p["obfs"], "password": p["obfs-password"]}
     else:

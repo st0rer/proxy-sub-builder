@@ -773,7 +773,7 @@ def main():
             pr = sa.sanitize_proxy(pr) if pr else None
             if not pr:
                 continue
-            ob = sbv.to_singbox(pr, name, enable_fragment=is_mobile_src)
+            ob = sbv.to_singbox(pr, name, enable_fragment=is_mobile_src, is_mobile=is_mobile_src)
             if not ob:
                 continue
             flow = str(ob.get("flow") or "")
@@ -801,7 +801,10 @@ def main():
                 ],
                 "outbounds": sb_outbounds + [
                     {"type": "urltest", "tag": "auto", "outbounds": sb_tags,
-                     "url": "https://www.gstatic.com/generate_204", "interval": "2m", "tolerance": 50,
+                     "url": "https://www.gstatic.com/generate_204",
+                     "interval": "8m" if is_mobile_src else "3m",
+                     "tolerance": 120 if is_mobile_src else 80,
+                     "idle_timeout": "20m" if is_mobile_src else "30m",
                      "interrupt_exist_connections": False},
                     {"type": "selector", "tag": "proxy", "outbounds": ["auto"] + sb_tags, "default": "auto"},
                     {"type": "direct", "tag": "direct"}

@@ -35,14 +35,60 @@ def supports_record_fragment():
 USE_RECORD_FRAGMENT = supports_record_fragment()
 
 
+def _parse_ws_path_ed(raw_path, explicit_ed="", explicit_eh=""):
+    path = (raw_path or "/").strip()
+    ed_val = 0
+    if explicit_ed and str(explicit_ed).strip().isdigit():
+        ed_val = int(str(explicit_ed).strip())
+    if "?" in path:
+        base, qs = path.split("?", 1)
+        kept = []
+        for k, v in up.parse_qsl(qs, keep_blank_values=True):
+            if k.lower() == "ed" and v.isdigit():
+                if ed_val <= 0:
+                    ed_val = int(v)
+            else:
+                kept.append(f"{k}={v}" if v != "" else k)
+        base = base or "/"
+        path = f"{base}?{'&'.join(kept)}" if kept else base
+    path = re.sub(r"%(?![0-9a-fA-F]{2})", "%25", path)
+    if not path.startswith("/"):
+        path = "/" + path
+    eh_val = (explicit_eh or "").strip() or ("Sec-WebSocket-Protocol" if ed_val > 0 else "")
+    return path, ed_val, eh_val
+
+
+def _parse_mport_spec(mport_str):
+    if not mport_str:
+        return []
+    out = []
+    for raw_part in str(mport_str).split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        sep = ":" if ":" in part else ("-" if "-" in part else "")
+        if sep:
+            a, b = part.split(sep, 1)
+            a, b = a.strip(), b.strip()
+            if a.isdigit() and b.isdigit() and 1 <= int(a) <= int(b) <= 65535:
+                out.append(f"{int(a)}:{int(b)}")
+        elif part.isdigit() and 1 <= int(part) <= 65535:
+            out.append(f"{int(part)}:{int(part)}")
+    return out
+
+
 def _query_transport(q):
     t = q.get("type", "tcp")
     if t == "grpc":
         return {"type": "grpc", "service_name": q.get("serviceName", "")}
     if t == "ws":
-        tr = {"type": "ws", "path": q.get("path", "/")}
+        wpath, ed_val, eh_val = _parse_ws_path_ed(q.get("path", "/"), q.get("ed", ""), q.get("eh", ""))
+        tr = {"type": "ws", "path": wpath}
         if q.get("host"):
             tr["headers"] = {"Host": q["host"]}
+        if ed_val > 0:
+            tr["max_early_data"] = ed_val
+            tr["early_data_header_name"] = eh_val
         return tr
     if t == "httpupgrade":
         tr = {"type": "httpupgrade", "path": q.get("path", "/")}
@@ -60,6 +106,9 @@ def parse_vless(u):
     ob = {"type": "vless", "server": p.hostname, "server_port": p.port, "uuid": up.unquote(p.username or "")}
     if q.get("flow"):
         ob["flow"] = q["flow"]
+    pe = q.get("packetEncoding") or q.get("packet_encoding")
+    if pe in ("xudp", "packetaddr"):
+        ob["packet_encoding"] = pe
     sec = q.get("security", "none")
     if sec in ("tls", "reality"):
         tls = {"enabled": True}
@@ -67,8 +116,11 @@ def parse_vless(u):
             tls["server_name"] = q["sni"]
         if q.get("alpn"):
             tls["alpn"] = q["alpn"].split(",")
-        if q.get("fp"):
-            tls["utls"] = {"enabled": True, "fingerprint": q["fp"]}
+        fp = (q.get("fp") or "").strip().lower()
+        if sec == "reality" and fp in ("", "random", "randomized"):
+            fp = "chrome"
+        if fp:
+            tls["utls"] = {"enabled": True, "fingerprint": fp}
         if q.get("allowInsecure") in ("1", "true") or q.get("insecure") in ("1", "true"):
             tls["insecure"] = True
         if sec == "reality":
@@ -95,11 +147,19 @@ def parse_hy2(u):
     srv = p.hostname or ""
     is_ip = bool(re.match(r"^\d+\.\d+\.\d+\.\d+$", srv))
     insecure = (q.get("insecure") in ("1", "true") or q.get("allowInsecure") in ("1", "true")) or is_ip
-    ob = {"type": "hysteria2", "server": srv, "server_port": p.port,
-          "password": up.unquote(p.username or ""),
-          "tls": {"enabled": True, "insecure": insecure}}
+    tls = {"enabled": True, "insecure": insecure, "alpn": ["h3"]}
     if q.get("sni"):
-        ob["tls"]["server_name"] = q["sni"]
+        tls["server_name"] = q["sni"]
+    if q.get("alpn"):
+        tls["alpn"] = [a for a in q["alpn"].split(",") if a] or ["h3"]
+    ob = {"type": "hysteria2", "server": srv, "server_port": p.port,
+          "password": up.unquote(p.username or ""), "tls": tls}
+    sp = _parse_mport_spec(q.get("mport") or q.get("ports") or "")
+    if sp:
+        ob.pop("server_port", None)
+        ob["server_ports"] = sp
+        ob["hop_interval"] = "30s"
+        ob["hop_interval_max"] = "60s"
     if q.get("obfs") and q.get("obfs-password"):
         ob["obfs"] = {"type": q["obfs"], "password": q["obfs-password"]}
     return ob
@@ -180,13 +240,21 @@ def parse_anytls(u):
     p = up.urlparse(u)
     q = dict(up.parse_qsl(p.query))
     ob = {"type": "anytls", "server": p.hostname, "server_port": p.port,
-          "password": up.unquote(p.username or "")}
+          "password": up.unquote(p.username or ""),
+          "idle_session_check_interval": "30s",
+          "idle_session_timeout": "30s",
+          "min_idle_session": 0 if os.environ.get("SINGBOX_MOBILE") == "1" else int(os.environ.get("ANYTLS_MIN_IDLE", "1"))}
     tls = {"enabled": True,
            "utls": {"enabled": True, "fingerprint": q.get("fp") or "chrome"}}
     if q.get("sni"):
         tls["server_name"] = q["sni"]
     if q.get("allowInsecure") in ("1", "true") or q.get("insecure") in ("1", "true"):
         tls["insecure"] = True
+    if USE_RECORD_FRAGMENT:
+        tls["record_fragment"] = True
+    if os.environ.get("SINGBOX_TLS_FRAGMENT") == "1":
+        tls["fragment"] = True
+        tls["fragment_fallback_delay"] = os.environ.get("SB_FRAGMENT_DELAY", "150ms")
     ob["tls"] = tls
     return ob
 
@@ -199,17 +267,19 @@ def parse_tuic(u):
     if not uuid and pwd:
         uuid, pwd = pwd, ""
     ob = {"type": "tuic", "server": p.hostname, "server_port": p.port,
-          "uuid": uuid, "password": pwd}
-    tls = {"enabled": True}
+          "uuid": uuid, "password": pwd, "heartbeat": "10s"}
+    tls = {"enabled": True, "alpn": ["h3"]}
     if q.get("sni"):
         tls["server_name"] = q["sni"]
-    if q.get("allowInsecure") in ("1", "true") or q.get("insecure") in ("1", "true"):
+    if q.get("alpn"):
+        tls["alpn"] = [a for a in q["alpn"].split(",") if a] or ["h3"]
+    if q.get("allowInsecure") in ("1", "true") or q.get("insecure") in ("1", "true") or q.get("allow_insecure") in ("1", "true"):
         tls["insecure"] = True
     ob["tls"] = tls
-    if q.get("congestion_control") or q.get("congestion"):
-        ob["congestion_control"] = q.get("congestion_control") or q.get("congestion")
-    if q.get("udp_relay_mode"):
-        ob["udp_relay_mode"] = q["udp_relay_mode"]
+    ob["congestion_control"] = q.get("congestion_control") or q.get("congestion") or "bbr"
+    ob["udp_relay_mode"] = q.get("udp_relay_mode") or "native"
+    if q.get("reduce_rtt") in ("1", "true") or q.get("zero_rtt_handshake") in ("1", "true"):
+        ob["zero_rtt_handshake"] = True
     return ob
 
 
@@ -260,7 +330,8 @@ def load_lines(path):
 
 
 def key_of(ob):
-    return f"{ob['type']}|{ob['server']}|{ob['server_port']}"
+    port = ob.get("server_port") or (ob.get("server_ports") or [""])[0]
+    return f"{ob['type']}|{ob['server']}|{port}"
 
 
 def sni_score(ob):
@@ -525,11 +596,11 @@ def main():
         "outbounds": own + out + [
             {"type": "urltest", "tag": "auto", "outbounds": auto_outbounds,
              "url": "https://www.gstatic.com/generate_204",
-             "interval": "1m", "tolerance": 30,
+             "interval": "3m", "tolerance": 60, "idle_timeout": "30m",
              "interrupt_exist_connections": False},
             {"type": "urltest", "tag": "video-auto", "outbounds": video_candidates,
              "url": "https://www.gstatic.com/generate_204",
-             "interval": "2m", "tolerance": 25,
+             "interval": "3m", "tolerance": 50, "idle_timeout": "30m",
              "interrupt_exist_connections": False},
             {"type": "selector", "tag": "video",
              "outbounds": own_tags + ["video-auto"] + video_candidates,

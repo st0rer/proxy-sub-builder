@@ -35,12 +35,80 @@ def supports_record_fragment():
 USE_RECORD_FRAGMENT = supports_record_fragment()
 
 
+def _parse_ws_path_ed(raw_path, explicit_ed="", explicit_eh=""):
+    path = (raw_path or "/").strip()
+    ed_val = 0
+    if explicit_ed and str(explicit_ed).strip().isdigit():
+        ed_val = int(str(explicit_ed).strip())
+    if "?" in path:
+        base, qs = path.split("?", 1)
+        kept = []
+        for k, v in up.parse_qsl(qs, keep_blank_values=True):
+            if k.lower() == "ed" and v.isdigit():
+                if ed_val <= 0:
+                    ed_val = int(v)
+            else:
+                kept.append(f"{k}={v}" if v != "" else k)
+        base = base or "/"
+        path = f"{base}?{'&'.join(kept)}" if kept else base
+    path = re.sub(r"%(?![0-9a-fA-F]{2})", "%25", path)
+    if not path.startswith("/"):
+        path = "/" + path
+    eh_val = (explicit_eh or "").strip() or ("Sec-WebSocket-Protocol" if ed_val > 0 else "")
+    return path, ed_val, eh_val
+
+
+def _parse_mport_spec(mport_str):
+    if not mport_str:
+        return []
+    out = []
+    for raw_part in str(mport_str).split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        sep = ":" if ":" in part else ("-" if "-" in part else "")
+        if sep:
+            a, b = part.split(sep, 1)
+            a, b = a.strip(), b.strip()
+            if a.isdigit() and b.isdigit() and 1 <= int(a) <= int(b) <= 65535:
+                out.append(f"{int(a)}:{int(b)}")
+        elif part.isdigit() and 1 <= int(part) <= 65535:
+            out.append(f"{int(part)}:{int(part)}")
+    return out
+
+
+def _query_transport(q):
+    t = q.get("type", "tcp")
+    if t == "grpc":
+        return {"type": "grpc", "service_name": q.get("serviceName", "")}
+    if t == "ws":
+        wpath, ed_val, eh_val = _parse_ws_path_ed(q.get("path", "/"), q.get("ed", ""), q.get("eh", ""))
+        tr = {"type": "ws", "path": wpath}
+        if q.get("host"):
+            tr["headers"] = {"Host": q["host"]}
+        if ed_val > 0:
+            tr["max_early_data"] = ed_val
+            tr["early_data_header_name"] = eh_val
+        return tr
+    if t == "httpupgrade":
+        tr = {"type": "httpupgrade", "path": q.get("path", "/")}
+        if q.get("host"):
+            tr["host"] = q["host"]
+        return tr
+    if t == "http":
+        return {"type": "http", "path": q.get("path", "/")}
+    return None
+
+
 def parse_vless(u):
     p = up.urlparse(u)
     q = dict(up.parse_qsl(p.query))
-    ob = {"type": "vless", "server": p.hostname, "server_port": p.port, "uuid": p.username}
+    ob = {"type": "vless", "server": p.hostname, "server_port": p.port, "uuid": up.unquote(p.username or "")}
     if q.get("flow"):
         ob["flow"] = q["flow"]
+    pe = q.get("packetEncoding") or q.get("packet_encoding")
+    if pe in ("xudp", "packetaddr"):
+        ob["packet_encoding"] = pe
     sec = q.get("security", "none")
     if sec in ("tls", "reality"):
         tls = {"enabled": True}
@@ -48,9 +116,12 @@ def parse_vless(u):
             tls["server_name"] = q["sni"]
         if q.get("alpn"):
             tls["alpn"] = q["alpn"].split(",")
-        if q.get("fp"):
-            tls["utls"] = {"enabled": True, "fingerprint": q["fp"]}
-        if q.get("allowInsecure") in ("1", "true"):
+        fp = (q.get("fp") or "").strip().lower()
+        if sec == "reality" and fp in ("", "random", "randomized"):
+            fp = "chrome"
+        if fp:
+            tls["utls"] = {"enabled": True, "fingerprint": fp}
+        if q.get("allowInsecure") in ("1", "true") or q.get("insecure") in ("1", "true"):
             tls["insecure"] = True
         if sec == "reality":
             tls["reality"] = {"enabled": True, "public_key": q.get("pbk", ""),
@@ -60,17 +131,13 @@ def parse_vless(u):
         # Защита от блокировки ТСПУ/DPI на сотовых и стационарных сетях (sing-box >= 1.12)
         if USE_RECORD_FRAGMENT:
             tls["record_fragment"] = True
+        if os.environ.get("SINGBOX_TLS_FRAGMENT") == "1":
+            tls["fragment"] = True
+            tls["fragment_fallback_delay"] = os.environ.get("SB_FRAGMENT_DELAY", "150ms")
         ob["tls"] = tls
-    t = q.get("type", "tcp")
-    if t == "grpc":
-        ob["transport"] = {"type": "grpc", "service_name": q.get("serviceName", "")}
-    elif t == "ws":
-        tr = {"type": "ws", "path": q.get("path", "/")}
-        if q.get("host"):
-            tr["headers"] = {"Host": q["host"]}
+    tr = _query_transport(q)
+    if tr:
         ob["transport"] = tr
-    elif t == "http":
-        ob["transport"] = {"type": "http", "path": q.get("path", "/")}
     return ob
 
 
@@ -79,12 +146,20 @@ def parse_hy2(u):
     q = dict(up.parse_qsl(p.query))
     srv = p.hostname or ""
     is_ip = bool(re.match(r"^\d+\.\d+\.\d+\.\d+$", srv))
-    insecure = (q.get("insecure") in ("1", "true")) or is_ip
-    ob = {"type": "hysteria2", "server": srv, "server_port": p.port,
-          "password": p.username or "",
-          "tls": {"enabled": True, "insecure": insecure}}
+    insecure = (q.get("insecure") in ("1", "true") or q.get("allowInsecure") in ("1", "true")) or is_ip
+    tls = {"enabled": True, "insecure": insecure, "alpn": ["h3"]}
     if q.get("sni"):
-        ob["tls"]["server_name"] = q["sni"]
+        tls["server_name"] = q["sni"]
+    if q.get("alpn"):
+        tls["alpn"] = [a for a in q["alpn"].split(",") if a] or ["h3"]
+    ob = {"type": "hysteria2", "server": srv, "server_port": p.port,
+          "password": up.unquote(p.username or ""), "tls": tls}
+    sp = _parse_mport_spec(q.get("mport") or q.get("ports") or "")
+    if sp:
+        ob.pop("server_port", None)
+        ob["server_ports"] = sp
+        ob["hop_interval"] = "30s"
+        ob["hop_interval_max"] = "60s"
     if q.get("obfs") and q.get("obfs-password"):
         ob["obfs"] = {"type": q["obfs"], "password": q["obfs-password"]}
     return ob
@@ -92,8 +167,9 @@ def parse_hy2(u):
 
 def parse_ss(u):
     raw = u[5:].split("#", 1)[0]
+    query_str = ""
     if "?" in raw:
-        raw, _ = raw.split("?", 1)
+        raw, query_str = raw.split("?", 1)
     # SIP002 / Outline: вся связка (method:password@host:port) может быть закодирована в base64
     if "@" not in raw:
         try:
@@ -122,16 +198,26 @@ def parse_ss(u):
         host, _, port = hp.rpartition(":")
     if not host or not port.isdigit():
         return None
-    return {"type": "shadowsocks", "server": host, "server_port": int(port),
-            "method": method, "password": password}
+    ob = {"type": "shadowsocks", "server": host, "server_port": int(port),
+          "method": method, "password": password}
+    if query_str:
+        q = dict(up.parse_qsl(query_str))
+        if q.get("plugin"):
+            pl_name, _, pl_opts = q["plugin"].partition(";")
+            if pl_name in ("obfs-local", "simple-obfs"):
+                ob["plugin"] = "obfs-local"
+                if pl_opts:
+                    ob["plugin_opts"] = pl_opts
+    return ob
 
 
 def parse_trojan(u):
     p = up.urlparse(u)
     q = dict(up.parse_qsl(p.query))
     ob = {"type": "trojan", "server": p.hostname, "server_port": p.port,
-          "password": p.username or ""}
-    tls = {"enabled": True}
+          "password": up.unquote(p.username or "")}
+    tls = {"enabled": True,
+           "utls": {"enabled": True, "fingerprint": q.get("fp") or "chrome"}}
     if q.get("sni"):
         tls["server_name"] = q["sni"]
     if q.get("allowInsecure") in ("1", "true") or q.get("insecure") in ("1", "true"):
@@ -140,15 +226,13 @@ def parse_trojan(u):
         tls["alpn"] = q["alpn"].split(",")
     if USE_RECORD_FRAGMENT:
         tls["record_fragment"] = True
+    if os.environ.get("SINGBOX_TLS_FRAGMENT") == "1":
+        tls["fragment"] = True
+        tls["fragment_fallback_delay"] = os.environ.get("SB_FRAGMENT_DELAY", "150ms")
     ob["tls"] = tls
-    t = q.get("type", "tcp")
-    if t == "ws":
-        tr = {"type": "ws", "path": q.get("path", "/")}
-        if q.get("host"):
-            tr["headers"] = {"Host": q["host"]}
+    tr = _query_transport(q)
+    if tr:
         ob["transport"] = tr
-    elif t == "grpc":
-        ob["transport"] = {"type": "grpc", "service_name": q.get("serviceName", "")}
     return ob
 
 
@@ -156,12 +240,21 @@ def parse_anytls(u):
     p = up.urlparse(u)
     q = dict(up.parse_qsl(p.query))
     ob = {"type": "anytls", "server": p.hostname, "server_port": p.port,
-          "password": p.username or ""}
-    tls = {"enabled": True}
+          "password": up.unquote(p.username or ""),
+          "idle_session_check_interval": "30s",
+          "idle_session_timeout": "30s",
+          "min_idle_session": 0 if os.environ.get("SINGBOX_MOBILE") == "1" else int(os.environ.get("ANYTLS_MIN_IDLE", "1"))}
+    tls = {"enabled": True,
+           "utls": {"enabled": True, "fingerprint": q.get("fp") or "chrome"}}
     if q.get("sni"):
         tls["server_name"] = q["sni"]
     if q.get("allowInsecure") in ("1", "true") or q.get("insecure") in ("1", "true"):
         tls["insecure"] = True
+    if USE_RECORD_FRAGMENT:
+        tls["record_fragment"] = True
+    if os.environ.get("SINGBOX_TLS_FRAGMENT") == "1":
+        tls["fragment"] = True
+        tls["fragment_fallback_delay"] = os.environ.get("SB_FRAGMENT_DELAY", "150ms")
     ob["tls"] = tls
     return ob
 
@@ -174,17 +267,19 @@ def parse_tuic(u):
     if not uuid and pwd:
         uuid, pwd = pwd, ""
     ob = {"type": "tuic", "server": p.hostname, "server_port": p.port,
-          "uuid": uuid, "password": pwd}
-    tls = {"enabled": True}
+          "uuid": uuid, "password": pwd, "heartbeat": "10s"}
+    tls = {"enabled": True, "alpn": ["h3"]}
     if q.get("sni"):
         tls["server_name"] = q["sni"]
-    if q.get("allowInsecure") in ("1", "true") or q.get("insecure") in ("1", "true"):
+    if q.get("alpn"):
+        tls["alpn"] = [a for a in q["alpn"].split(",") if a] or ["h3"]
+    if q.get("allowInsecure") in ("1", "true") or q.get("insecure") in ("1", "true") or q.get("allow_insecure") in ("1", "true"):
         tls["insecure"] = True
     ob["tls"] = tls
-    if q.get("congestion_control") or q.get("congestion"):
-        ob["congestion_control"] = q.get("congestion_control") or q.get("congestion")
-    if q.get("udp_relay_mode"):
-        ob["udp_relay_mode"] = q["udp_relay_mode"]
+    ob["congestion_control"] = q.get("congestion_control") or q.get("congestion") or "bbr"
+    ob["udp_relay_mode"] = q.get("udp_relay_mode") or "native"
+    if q.get("reduce_rtt") in ("1", "true") or q.get("zero_rtt_handshake") in ("1", "true"):
+        ob["zero_rtt_handshake"] = True
     return ob
 
 
@@ -235,7 +330,8 @@ def load_lines(path):
 
 
 def key_of(ob):
-    return f"{ob['type']}|{ob['server']}|{ob['server_port']}"
+    port = ob.get("server_port") or (ob.get("server_ports") or [""])[0]
+    return f"{ob['type']}|{ob['server']}|{port}"
 
 
 def sni_score(ob):
@@ -333,7 +429,29 @@ def main():
     # Держим отдельно от подписки: её не фильтруем и ставим первой, потому что Google
     # принимает выход Cloudflare (доверенный CDN), а датацентровые IP free-нод часто
     # помечает как VPN/не ту страну. Если файла нет — просто пропускаем.
+    # 3-Tier Failover: Tier 1 — свой WireGuard endpoint, Tier 2 — свой Hysteria2, Tier 3 — ноды подписки.
+    # ⚠️ Секреты в код не кладём: свои узлы читаются из JSON вне репозитория (chmod 600).
+    # Формат: {"endpoints": [<sing-box endpoint>, ...], "outbounds": [<sing-box outbound>, ...]}
+    # Порядок важен: первый тег — приоритетный выход для gcp/proxy/video.
+    endpoints = []
     own = []
+    own_tags = []
+    own_path = os.environ.get(
+        "SINGBOX_OWN_NODES",
+        os.path.join(os.environ.get("VPN_SECRETS", os.path.expanduser("~/.hermes/secrets")), "own_nodes.json"))
+    if os.path.exists(own_path):
+        try:
+            own_cfg = json.load(open(own_path))
+            endpoints = own_cfg.get("endpoints") or []
+            own = own_cfg.get("outbounds") or []
+            own_tags = [e["tag"] for e in endpoints] + [o["tag"] for o in own]
+            print(f"own nodes: {own_tags}")
+        except Exception as e:
+            print(f"own nodes skipped: {e}")
+            endpoints, own, own_tags = [], [], []
+    else:
+        print(f"own nodes: файла {own_path} нет — только подписка")
+
     cfp = os.environ.get("SINGBOX_CF_NODE",
                          os.path.join(os.environ.get("VPN_SECRETS", os.path.expanduser("~/.hermes/secrets")),
                                       "cf_node.json"))
@@ -348,19 +466,24 @@ def main():
                         "transport": {"type": "ws", "path": c["ws_path"],
                                       "headers": {"Host": c["host"]}}})
         except Exception as e:
-            print(f"own node skipped: {e}")
+            print(f"cf node skipped: {e}")
 
     # домены, которым нужен чистый Google-выход (ноды вне Cloudflare, прошедшие проверку Gemini/IDE),
     # и которые при этом не тянут за собой видео-трафик YouTube
     GCP_DOMAINS = [
         "google.com", "googleapis.com", "gstatic.com", "googleusercontent.com",
         "google.dev", "antigravity.google", "recaptcha.net",
+        "gemini.google.com", "ai.google.dev", "generativelanguage.googleapis.com",
+        "alkalimakersuite-pa.googleapis.com", "maker-suite.google.com",
+        "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com",
+        "aicode.googleapis.com", "deepmind.google", "deepmind.com",
     ]
     # видео-стриминг YouTube: выделенный скоростной пул европейских кэшей GGC
     # с принудительным сбросом QUIC (UDP 443) на стабильный TCP
     VIDEO_DOMAINS = [
         "googlevideo.com", "youtube.com", "ytimg.com", "youtubei.googleapis.com",
-        "yt.be", "gvt1.com",
+        "yt.be", "gvt1.com", "youtu.be", "yt3.ggpht.com", "redirector.googlevideo.com",
+        "wide-youtube.l.google.com", "jnn-pa.googleapis.com",
     ]
     EU_GEO = {"FI", "SE", "EE", "LV", "LT", "DE", "NL", "PL", "FR", "GB", "CZ", "AT"}
     # фоновые опросы устройств и Chrome: через воркер им не нужно, Gemini они не обслуживают,
@@ -380,6 +503,10 @@ def main():
     inbounds = [
         {"type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": 1080},
     ]
+    # отдельные socks-входы для проверки каждого своего узла по отдельности
+    for i, tag in enumerate(own_tags[:2]):
+        inbounds.append({"type": "socks", "tag": f"socks-own{i+1}",
+                         "listen": "127.0.0.1", "listen_port": 1081 + i})
     if mode in ("tun", "mixed"):
         inbounds.append({
             "type": "tun", "tag": "tun-in", "interface_name": tun_dev,
@@ -393,7 +520,7 @@ def main():
             "sniff": True
         })
 
-    sniff_inbounds = [i["tag"] for i in inbounds if i["type"] in ("tun", "tproxy")]
+    sniff_inbounds = [i["tag"] for i in inbounds if i["type"] in ("tun", "tproxy", "socks") and not str(i["tag"]).startswith("socks-own")]
 
     # Пул для Google-сервисов (gcp): ноды вне Cloudflare, подтверждённые Gemini/CloudCode.
     # Приоритет: Hysteria2 (быстрый UDP/BBR без потерь), затем VLESS/Trojan/SS.
@@ -420,15 +547,15 @@ def main():
     if not gcp_pool:
         gcp_pool = [t for t in tags if t != "cf"]
 
-    hy_nodes = [t for t in gcp_pool if t.startswith("hyst")]
-    other_nodes = [t for t in gcp_pool if not t.startswith("hyst")]
-    gcp_sorted = hy_nodes + other_nodes
-    gcp_candidates = gcp_sorted[:8]
-    if not gcp_candidates or gcp_candidates == ["auto"]:
+    hy_nodes = [t for t in gcp_pool if t.startswith("hyst") and t not in own_tags]
+    other_nodes = [t for t in gcp_pool if not t.startswith("hyst") and t not in own_tags]
+    gcp_sorted = own_tags + hy_nodes + other_nodes
+    gcp_candidates = gcp_sorted[:10]
+    if not gcp_candidates:
         gcp_candidates = ["direct"]
     elif "auto" not in gcp_candidates:
         gcp_candidates.append("auto")
-    default_gcp = gcp_candidates[0]
+    default_gcp = own_tags[0] if own_tags else gcp_candidates[0]
 
     # Пул для YouTube / видео-стриминга (video):
     # Приоритет: 1) замер скорости (speed_mbps), 2) близость к кэшам Google Video в Европе (EU_GEO),
@@ -443,58 +570,69 @@ def main():
         return (speed, is_eu, is_fast_proto)
 
     video_sorted = sorted(out, key=video_rank, reverse=True)
-    video_candidates = [ob["tag"] for ob in video_sorted[:8] if ob["tag"] != "cf"]
+    video_candidates = [ob["tag"] for ob in video_sorted[:8] if ob["tag"] not in ["cf"] + own_tags]
     if not video_candidates:
-        video_candidates = [t for t in tags[:8] if t != "cf"]
+        video_candidates = [t for t in tags[:8] if t not in ["cf"] + own_tags]
     if not video_candidates:
         video_candidates = ["direct"]
 
     auto_outbounds = tags if tags else ["direct"]
-    proxy_outbounds = ["auto"] + (["cf"] if own else []) + (tags if tags else ["direct"])
+    proxy_outbounds = own_tags + ["auto"] + [t for t in tags if t not in own_tags]
 
     cfg = {
         "log": {"level": "warn", "timestamp": True},
+        "dns": {
+            "servers": [
+                {"tag": "dns-direct", "type": "local"},
+                {"tag": "dns-proxy", "type": "udp", "server": "1.1.1.1", "detour": "proxy"}
+            ],
+            "rules": [
+                {"domain_suffix": [".ru", ".su", ".xn--p1ai"], "server": "dns-direct"}
+            ],
+            "final": "dns-proxy"
+        },
         "inbounds": inbounds,
+        "endpoints": endpoints,
         "outbounds": own + out + [
             {"type": "urltest", "tag": "auto", "outbounds": auto_outbounds,
              "url": "https://www.gstatic.com/generate_204",
-             "interval": "1m", "tolerance": 30},
-            # video — выделенный скоростной пул для YouTube (минимизирует RTT к GGC кэшам, изолирован от Gemini)
+             "interval": "3m", "tolerance": 60, "idle_timeout": "30m",
+             "interrupt_exist_connections": False},
             {"type": "urltest", "tag": "video-auto", "outbounds": video_candidates,
              "url": "https://www.gstatic.com/generate_204",
-             "interval": "2m", "tolerance": 25},
+             "interval": "3m", "tolerance": 50, "idle_timeout": "30m",
+             "interrupt_exist_connections": False},
             {"type": "selector", "tag": "video",
-             "outbounds": ["video-auto"] + video_candidates,
-             "default": "video-auto"},
-            # gcp — чистый Google-выход (Antigravity/CloudCode/Gemini): ротация по пулу проверенных нод
+             "outbounds": own_tags + ["video-auto"] + video_candidates,
+             "default": own_tags[0] if own_tags else "video-auto"},
             {"type": "selector", "tag": "gcp",
              "outbounds": gcp_candidates,
              "default": default_gcp},
-            {"type": "selector", "tag": "proxy", "outbounds": proxy_outbounds, "default": "auto"},
+            {"type": "selector", "tag": "proxy", "outbounds": proxy_outbounds,
+             "default": own_tags[0] if own_tags else "auto"},
             {"type": "direct", "tag": "direct"},
         ],
         "route": {
             "rules": [
-                # без sniff правила по домену не сработают: из tun приходит только IP
+                *[{"inbound": [f"socks-own{i+1}"], "outbound": tag}
+                  for i, tag in enumerate(own_tags[:2])],
                 {"inbound": sniff_inbounds, "action": "sniff"},
-                # 1. Принудительный сброс QUIC (UDP 443) для видеодоменов:
-                # заставляет браузеры мгновенно переключаться на стабильный TCP HTTP/2
-                # без 3-5-секундных таймаутов и дропов пакетов ТСПУ
+                {"protocol": "dns", "action": "hijack-dns"},
+                # Universal QUIC reject (UDP 443): prevents stalls across all services
                 {
                     "network": "udp",
                     "port": 443,
-                    "domain_suffix": VIDEO_DOMAINS,
                     "action": "reject",
                     "method": "default",
                 },
-                # 2. Видеопотоки YouTube -> выделенный видео-пул
+                {"ip_is_private": True, "outbound": "direct"},
+                {"domain_suffix": [".ru", ".su", ".xn--p1ai", ".local"], "outbound": "direct"},
                 {"domain_suffix": VIDEO_DOMAINS, "outbound": "video"},
-                # 3. Исключения фоновых запросов Google -> proxy
                 {"domain_suffix": GCP_BYPASS, "outbound": "proxy"},
-                # 4. Google AI / Antigravity / Gemini -> gcp
                 {"domain_suffix": GCP_DOMAINS, "outbound": "gcp"},
             ],
             "final": "proxy",
+            "default_domain_resolver": "dns-direct",
             "auto_detect_interface": True,
         },
         # unified_delay знает только sing-box >= 1.14; на 1.13.x роутерный check падает

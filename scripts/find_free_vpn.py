@@ -197,6 +197,67 @@ def normalize_link(l):
     return l
 
 
+def parse_ws_path_ed(raw_path, explicit_ed=None, explicit_eh=None):
+    # Extracts ?ed=2560 into max_early_data while keeping other query args (e.g. proxyip=).
+    path = (raw_path or "/").strip()
+    ed_val = 0
+    if explicit_ed not in (None, ""):
+        try:
+            ed_val = max(0, int(str(explicit_ed).strip()))
+        except ValueError:
+            ed_val = 0
+    if "?" in path:
+        base, qs = path.split("?", 1)
+        kept = []
+        for k, v in urllib.parse.parse_qsl(qs, keep_blank_values=True):
+            if k.lower() == "ed" and v.isdigit():
+                if ed_val <= 0:
+                    ed_val = int(v)
+            else:
+                kept.append(f"{k}={v}" if v != "" else k)
+        base = base or "/"
+        path = f"{base}?{'&'.join(kept)}" if kept else base
+    path = re.sub(r"%(?![0-9a-fA-F]{2})", "%25", path)
+    if not path.startswith("/"):
+        path = "/" + path
+    eh_val = (explicit_eh or "").strip() or ("Sec-WebSocket-Protocol" if ed_val > 0 else "")
+    return path, ed_val, eh_val
+
+
+def parse_mport_spec(mport_str):
+    # Converts mport like '20000-30000,31000' -> ['20000:30000', '31000:31000'].
+    if not mport_str:
+        return []
+    out = []
+    for raw_part in str(mport_str).split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        sep = ":" if ":" in part else ("-" if "-" in part else "")
+        if sep:
+            a, b = part.split(sep, 1)
+            a, b = a.strip(), b.strip()
+            if a.isdigit() and b.isdigit():
+                pa, pb = int(a), int(b)
+                if 1 <= pa <= pb <= 65535:
+                    out.append(f"{pa}:{pb}")
+        elif part.isdigit():
+            pno = int(part)
+            if 1 <= pno <= 65535:
+                out.append(f"{pno}:{pno}")
+    return out
+
+
+def parse_mbps(val, cap=1000):
+    if val in (None, ""):
+        return 0
+    m = re.search(r"(\d+)", str(val))
+    if not m:
+        return 0
+    n = int(m.group(1))
+    return min(cap, n) if n > 0 else 0
+
+
 def clash_to_links(text: str):
     """Извлекает URI-ссылки из Clash YAML подписки/файла."""
     links = []
@@ -250,6 +311,10 @@ def clash_to_links(text: str):
                     ws_host = (ws_opts.get("headers") or {}).get("Host")
                     if ws_host:
                         q.append(f"host={ws_host}")
+                    if ws_opts.get("max-early-data"):
+                        q.append(f"ed={int(ws_opts['max-early-data'])}")
+                    if ws_opts.get("early-data-header-name"):
+                        q.append(f"eh={urllib.parse.quote(str(ws_opts['early-data-header-name']), safe='')}")
                 grpc_opts = p.get("grpc-opts") or {}
                 if net == "grpc" and grpc_opts.get("grpc-service-name"):
                     q.append(f"serviceName={grpc_opts['grpc-service-name']}")
@@ -258,6 +323,8 @@ def clash_to_links(text: str):
                     q.append(f"alpn={alpn_v}")
                 if p.get("skip-cert-verify"):
                     q.append("allowInsecure=1")
+                if p.get("packet-encoding"):
+                    q.append(f"packetEncoding={p['packet-encoding']}")
                 if p.get("flow") and p["flow"] == "xtls-rprx-vision":
                     q.append("flow=xtls-rprx-vision")
                 query = ("?" + "&".join(q)) if q else ""
@@ -270,20 +337,63 @@ def clash_to_links(text: str):
                 if p.get("obfs"):
                     q.append(f"obfs={p['obfs']}")
                     if p.get("obfs-password"): q.append(f"obfs-password={p['obfs-password']}")
+                if p.get("ports"):
+                    q.append(f"mport={p['ports']}")
+                up_m = parse_mbps(p.get("up"))
+                dn_m = parse_mbps(p.get("down"))
+                if up_m: q.append(f"upmbps={up_m}")
+                if dn_m: q.append(f"downmbps={dn_m}")
+                if p.get("alpn"):
+                    alpn_v = ",".join(p["alpn"]) if isinstance(p["alpn"], list) else str(p["alpn"])
+                    q.append(f"alpn={alpn_v}")
                 qs = ("?" + "&".join(q)) if q else ""
                 links.append(f"hysteria2://{p['password']}@{server}:{port}{qs}#{name}")
             elif t in ("ss", "shadowsocks") and p.get("password") and p.get("cipher"):
                 userinfo = base64.b64encode(f"{p['cipher']}:{p['password']}".encode()).decode()
-                links.append(f"ss://{userinfo}@{server}:{port}#{name}")
+                qs = ""
+                if p.get("plugin") == "obfs" and isinstance(p.get("plugin-opts"), dict):
+                    po = p["plugin-opts"]
+                    pl = f"obfs-local;obfs={po.get('mode','http')};obfs-host={po.get('host','')}"
+                    qs = "?plugin=" + urllib.parse.quote(pl, safe="")
+                links.append(f"ss://{userinfo}@{server}:{port}{qs}#{name}")
             elif t == "trojan" and p.get("password"):
                 sni = p.get("sni") or p.get("servername", "")
-                q = f"?sni={sni}" if sni else ""
-                links.append(f"trojan://{p['password']}@{server}:{port}{q}#{name}")
+                q = [f"sni={sni}"] if sni else []
+                if p.get("client-fingerprint"):
+                    q.append(f"fp={p['client-fingerprint']}")
+                if p.get("alpn"):
+                    alpn_v = ",".join(p["alpn"]) if isinstance(p["alpn"], list) else str(p["alpn"])
+                    q.append(f"alpn={alpn_v}")
+                net = p.get("network")
+                if net and net != "tcp":
+                    q.append(f"type={net}")
+                    ws_opts = p.get("ws-opts") or {}
+                    if net == "ws":
+                        if ws_opts.get("path"):
+                            q.append(f"path={urllib.parse.quote(str(ws_opts['path']), safe='/?=&')}")
+                        ws_host = (ws_opts.get("headers") or {}).get("Host")
+                        if ws_host:
+                            q.append(f"host={ws_host}")
+                        if ws_opts.get("max-early-data"):
+                            q.append(f"ed={int(ws_opts['max-early-data'])}")
+                qs = ("?" + "&".join(q)) if q else ""
+                links.append(f"trojan://{p['password']}@{server}:{port}{qs}#{name}")
             elif t == "tuic" and p.get("uuid"):
                 pwd = p.get("password") or ""
                 sni = p.get("sni") or p.get("servername", "")
-                q = f"?sni={sni}" if sni else ""
-                links.append(f"tuic://{p['uuid']}:{pwd}@{server}:{port}{q}#{name}")
+                q = [f"sni={sni}"] if sni else []
+                if p.get("skip-cert-verify"): q.append("allow_insecure=1")
+                cc = p.get("congestion-controller") or p.get("congestion_control")
+                if cc: q.append(f"congestion_control={cc}")
+                urm = p.get("udp-relay-mode") or p.get("udp_relay_mode")
+                if urm: q.append(f"udp_relay_mode={urm}")
+                if p.get("alpn"):
+                    alpn_v = ",".join(p["alpn"]) if isinstance(p["alpn"], list) else str(p["alpn"])
+                    q.append(f"alpn={alpn_v}")
+                if p.get("reduce-rtt"):
+                    q.append("reduce_rtt=1")
+                qs = ("?" + "&".join(q)) if q else ""
+                links.append(f"tuic://{p['uuid']}:{pwd}@{server}:{port}{qs}#{name}")
             elif t == "anytls" and p.get("password"):
                 sni = p.get("sni") or p.get("servername", "")
                 q = f"?sni={sni}" if sni else ""
@@ -338,7 +448,7 @@ def singbox_to_links(text: str):
         t = str(ob.get("type") or "").lower()
         srv = str(ob.get("server") or "").strip()
         port = ob.get("server_port")
-        if not srv or not port:
+        if not srv or (not port and not ob.get("server_ports")):
             continue
         tag = urllib.parse.quote(str(ob.get("tag") or f"{t}-{srv}"), safe="")
         tls = ob.get("tls") or {}
@@ -346,10 +456,20 @@ def singbox_to_links(text: str):
         fp = str((tls.get("utls") or {}).get("fingerprint") or "").strip()
         tr = ob.get("transport") or {}
         tr_type = str(tr.get("type") or "").strip()
+        if not port and ob.get("server_ports"):
+            first_p = str(ob["server_ports"][0]).split(":", 1)[0].split("-", 1)[0]
+            if first_p.isdigit():
+                port = int(first_p)
+        if not port:
+            continue
+        alpn_list = tls.get("alpn") or []
+        alpn_str = ",".join(alpn_list) if isinstance(alpn_list, list) else str(alpn_list)
         if t == "vless" and ob.get("uuid"):
             q = []
             if ob.get("flow"):
                 q.append(f"flow={ob['flow']}")
+            if ob.get("packet_encoding"):
+                q.append(f"packetEncoding={ob['packet_encoding']}")
             real = tls.get("reality") or {}
             if real.get("enabled") and real.get("public_key"):
                 q.append("security=reality")
@@ -362,6 +482,8 @@ def singbox_to_links(text: str):
                 q.append(f"sni={sni}")
             if fp:
                 q.append(f"fp={fp}")
+            if alpn_str:
+                q.append(f"alpn={alpn_str}")
             if tr_type:
                 q.append(f"type={tr_type}")
                 if tr.get("path"):
@@ -371,6 +493,10 @@ def singbox_to_links(text: str):
                     q.append(f"host={host_hdr}")
                 if tr.get("service_name"):
                     q.append(f"serviceName={tr['service_name']}")
+                if tr.get("max_early_data"):
+                    q.append(f"ed={int(tr['max_early_data'])}")
+                if tr.get("early_data_header_name"):
+                    q.append(f"eh={urllib.parse.quote(str(tr['early_data_header_name']), safe='')}")
             links.append(f"vless://{ob['uuid']}@{srv}:{port}?{'&'.join(q)}#{tag}" if q else f"vless://{ob['uuid']}@{srv}:{port}#{tag}")
         elif t == "anytls" and ob.get("password"):
             q = [f"sni={sni}"] if sni else []
@@ -387,6 +513,12 @@ def singbox_to_links(text: str):
                 q.append("insecure=1")
             if ob.get("congestion_control"):
                 q.append(f"congestion_control={ob['congestion_control']}")
+            if ob.get("udp_relay_mode"):
+                q.append(f"udp_relay_mode={ob['udp_relay_mode']}")
+            if ob.get("zero_rtt_handshake"):
+                q.append("reduce_rtt=1")
+            if alpn_str:
+                q.append(f"alpn={alpn_str}")
             qs = ("?" + "&".join(q)) if q else ""
             links.append(f"tuic://{ob['uuid']}:{pwd}@{srv}:{port}{qs}#{tag}")
         elif t in ("hysteria2", "hy2") and ob.get("password"):
@@ -398,17 +530,43 @@ def singbox_to_links(text: str):
                 q.append(f"obfs={obfs['type']}")
                 if obfs.get("password"):
                     q.append(f"obfs-password={obfs['password']}")
+            if ob.get("server_ports"):
+                mp = ",".join(str(sp).replace(":", "-") for sp in ob["server_ports"])
+                q.append(f"mport={mp}")
+            if ob.get("up_mbps"):
+                q.append(f"upmbps={int(ob['up_mbps'])}")
+            if ob.get("down_mbps"):
+                q.append(f"downmbps={int(ob['down_mbps'])}")
+            if alpn_str:
+                q.append(f"alpn={alpn_str}")
             qs = ("?" + "&".join(q)) if q else ""
             links.append(f"hysteria2://{urllib.parse.quote(str(ob['password']), safe='')}@{srv}:{port}{qs}#{tag}")
         elif t == "trojan" and ob.get("password"):
             q = [f"sni={sni}"] if sni else []
+            if fp:
+                q.append(f"fp={fp}")
+            if alpn_str:
+                q.append(f"alpn={alpn_str}")
             if tr_type:
                 q.append(f"type={tr_type}")
+                if tr.get("path"):
+                    q.append(f"path={urllib.parse.quote(str(tr['path']), safe='/?=&')}")
+                host_hdr = tr.get("host") or (tr.get("headers") or {}).get("Host")
+                if host_hdr:
+                    q.append(f"host={host_hdr}")
+                if tr.get("service_name"):
+                    q.append(f"serviceName={tr['service_name']}")
+                if tr.get("max_early_data"):
+                    q.append(f"ed={int(tr['max_early_data'])}")
             qs = ("?" + "&".join(q)) if q else ""
             links.append(f"trojan://{urllib.parse.quote(str(ob['password']), safe='')}@{srv}:{port}{qs}#{tag}")
         elif t in ("shadowsocks", "ss") and ob.get("method") and ob.get("password"):
             ui = base64.b64encode(f"{ob['method']}:{ob['password']}".encode()).decode()
-            links.append(f"ss://{ui}@{srv}:{port}#{tag}")
+            qs = ""
+            if ob.get("plugin"):
+                pl = ob["plugin"] + (f";{ob['plugin_opts']}" if ob.get("plugin_opts") else "")
+                qs = "?plugin=" + urllib.parse.quote(pl, safe="")
+            links.append(f"ss://{ui}@{srv}:{port}{qs}#{tag}")
     return links
 
 
@@ -448,7 +606,10 @@ def parse_vless(url):
         'fp': g('fp', 'chrome'), 'pbk': g('pbk', ''),
         'sid': sid, 'serviceName': g('serviceName', ''),
         'path': g('path', ''), 'hosthdr': g('host', ''),
-        'alpn': g('alpn', ''), 'mode': g('mode', ''), 'remark': remark.strip(),
+        'alpn': g('alpn', ''), 'mode': g('mode', ''),
+        'ed': g('ed', ''), 'eh': g('eh', ''),
+        'packetEncoding': g('packetEncoding', '') or g('packet_encoding', ''),
+        'remark': remark.strip(),
     }
 
 def parse_hy2(url):
@@ -467,8 +628,12 @@ def parse_hy2(url):
     def g(k, d=None): return (q.get(k) or [d])[0]
     return {
         'auth': auth, 'host': host, 'port': port,
-        'sni': g('sni', host), 'insecure': g('insecure', '0') in ('1', 'true', 'yes'),
+        'sni': g('sni', host), 'insecure': g('insecure', '0') in ('1', 'true', 'yes') or g('allowInsecure', '0') in ('1', 'true', 'yes'),
         'obfs': g('obfs', ''), 'obfs_pass': g('obfs-password', ''),
+        'mport': g('mport', '') or g('ports', ''),
+        'upmbps': g('upmbps', '') or g('up', ''),
+        'downmbps': g('downmbps', '') or g('down', ''),
+        'alpn': g('alpn', ''),
         'remark': remark.strip(),
     }
 
@@ -578,6 +743,8 @@ def parse_trojan(url):
         "sni": g('sni', '') or '', "type": (g('type', 'tcp') or 'tcp').lower(),
         "path": g('path', '') or '', "hosthdr": g('host', '') or '',
         "serviceName": g('serviceName', '') or '', "alpn": g('alpn', '') or '',
+        "fp": g('fp', 'chrome') or 'chrome',
+        "ed": g('ed', '') or '', "eh": g('eh', '') or '',
         "insecure": (g('allowInsecure', '1') in ('1', 'true')),
         "remark": remark.strip(),
     }
@@ -780,10 +947,16 @@ def link_to_proxy(link, name):
             proxy["client-fingerprint"] = p['fp'] or 'chrome'
         if p.get('alpn'):
             proxy["alpn"] = [a for a in p['alpn'].split(',') if a]
+        if p.get('packetEncoding') in ('xudp', 'packetaddr'):
+            proxy["packet-encoding"] = p['packetEncoding']
         if p['type'] == 'ws':
-            ws = {"path": p['path'] or '/'}
+            wpath, ed_val, eh_val = parse_ws_path_ed(p['path'], p.get('ed'), p.get('eh'))
+            ws = {"path": wpath}
             if p['hosthdr']:
                 ws["headers"] = {"Host": p['hosthdr']}
+            if ed_val > 0:
+                ws["max-early-data"] = ed_val
+                ws["early-data-header-name"] = eh_val
             proxy["ws-opts"] = ws
         elif p['type'] == 'grpc':
             proxy["grpc-opts"] = {"grpc-service-name": p['serviceName'] or ''}
@@ -821,6 +994,8 @@ def link_to_proxy(link, name):
         urm = _q(q, "udp_relay_mode", "udp-relay-mode")
         if urm:
             proxy["udp-relay-mode"] = urm
+        if _bool(q, "reduce_rtt", "zero_rtt_handshake", "0rtt"):
+            proxy["reduce-rtt"] = True
         return proxy
     elif link.startswith('anytls://'):
         ui, host, port, q, _ = _split_link(link)
@@ -879,6 +1054,18 @@ def link_to_proxy(link, name):
         if p['obfs']:
             proxy["obfs"] = p['obfs']
             proxy["obfs-password"] = p['obfs_pass']
+        if p.get('mport'):
+            mports = parse_mport_spec(p['mport'])
+            if mports:
+                proxy["ports"] = ",".join(sp.replace(":", "-") for sp in mports)
+        up_m = parse_mbps(p.get('upmbps'))
+        dn_m = parse_mbps(p.get('downmbps'))
+        if up_m:
+            proxy["up"] = f"{up_m} Mbps"
+        if dn_m:
+            proxy["down"] = f"{dn_m} Mbps"
+        if p.get('alpn'):
+            proxy["alpn"] = [a for a in p['alpn'].split(',') if a]
         return proxy
     elif link.startswith('vmess://'):
         p = parse_vmess(link)
@@ -892,11 +1079,17 @@ def link_to_proxy(link, name):
             proxy["skip-cert-verify"] = True
         if p['alpn']:
             proxy["alpn"] = [a for a in re.split(r'[,\s]+', p['alpn']) if a]
+        if p.get('fp'):
+            proxy["client-fingerprint"] = p['fp']
         if p['net'] == 'ws':
             proxy["network"] = "ws"
-            ws = {"path": p['path'] or '/'}
+            wpath, ed_val, eh_val = parse_ws_path_ed(p['path'])
+            ws = {"path": wpath}
             if p['hosthdr']:
                 ws["headers"] = {"Host": p['hosthdr']}
+            if ed_val > 0:
+                ws["max-early-data"] = ed_val
+                ws["early-data-header-name"] = eh_val
             proxy["ws-opts"] = ws
         elif p['net'] == 'grpc':
             proxy["network"] = "grpc"
@@ -912,14 +1105,26 @@ def link_to_proxy(link, name):
         proxy = {"name": name, "type": "trojan", "server": p['host'], "port": p['port'],
                  "password": p['password'], "sni": p['sni'] or p['hosthdr'] or p['host'],
                  "skip-cert-verify": True, "udp": True}
+        if p.get('fp'):
+            proxy["client-fingerprint"] = p['fp']
         if p['alpn']:
             proxy["alpn"] = [a for a in re.split(r'[,\s]+', p['alpn']) if a]
         if p['type'] == 'ws':
             proxy["network"] = "ws"
-            ws = {"path": p['path'] or '/'}
+            wpath, ed_val, eh_val = parse_ws_path_ed(p['path'], p.get('ed'), p.get('eh'))
+            ws = {"path": wpath}
             if p['hosthdr']:
                 ws["headers"] = {"Host": p['hosthdr']}
+            if ed_val > 0:
+                ws["max-early-data"] = ed_val
+                ws["early-data-header-name"] = eh_val
             proxy["ws-opts"] = ws
+        elif p['type'] == 'httpupgrade':
+            proxy["network"] = "httpupgrade"
+            ho = {"path": p['path'] or '/'}
+            if p['hosthdr']:
+                ho["host"] = p['hosthdr']
+            proxy["httpupgrade-opts"] = ho
         elif p['type'] == 'grpc':
             proxy["network"] = "grpc"
             proxy["grpc-opts"] = {"grpc-service-name": p['serviceName'] or p['path'] or ''}

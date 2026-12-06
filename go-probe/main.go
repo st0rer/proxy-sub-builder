@@ -62,6 +62,17 @@ type activeNode struct {
 	scope    *adapter.Scope
 }
 
+const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+func setBrowserHeaders(req *http.Request) {
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", browserUA)
+	}
+	if req.Header.Get("Accept") == "" {
+		req.Header.Set("Accept", "*/*")
+	}
+}
+
 func makeClient(ctxBase context.Context, ob adapter.Outbound, timeout time.Duration, bytesCounter *atomic.Int64) *http.Client {
 	tr := &http.Transport{
 		DisableKeepAlives:     false,
@@ -256,6 +267,7 @@ func probe204(ctx context.Context, ob N.Dialer, client *http.Client, testURLs []
 		t0 := time.Now()
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		req, _ := http.NewRequestWithContext(cctx, http.MethodGet, u, nil)
+		setBrowserHeaders(req)
 		type httpOut struct {
 			code int
 			n    int64
@@ -303,9 +315,10 @@ func shortenErr(s string) string {
 }
 
 func fetchCFTrace(ctx context.Context, client *http.Client, timeout time.Duration) (string, string) {
-	for _, u := range []string{"http://cp.cloudflare.com/cdn-cgi/trace", "https://1.1.1.1/cdn-cgi/trace"} {
+	for _, u := range []string{"https://speed.cloudflare.com/cdn-cgi/trace", "http://cp.cloudflare.com/cdn-cgi/trace", "https://1.1.1.1/cdn-cgi/trace"} {
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		req, _ := http.NewRequestWithContext(cctx, http.MethodGet, u, nil)
+		setBrowserHeaders(req)
 		resp, err := client.Do(req)
 		if err != nil {
 			cancel()
@@ -355,6 +368,7 @@ func checkGemini(ctx context.Context, client *http.Client, timeout time.Duration
 		"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
 		strings.NewReader("{}"))
 	req.Header.Set("Content-Type", "application/json")
+	setBrowserHeaders(req)
 	resp, err := client.Do(req)
 	cancel()
 	if err == nil {
@@ -367,6 +381,7 @@ func checkGemini(ctx context.Context, client *http.Client, timeout time.Duration
 			// Double-check anti-bot sorry on gemini.google.com/app
 			gctx, gcancel := context.WithTimeout(ctx, timeout)
 			greq, _ := http.NewRequestWithContext(gctx, http.MethodGet, "https://gemini.google.com/app", nil)
+			setBrowserHeaders(greq)
 			gresp, gerr := client.Do(greq)
 			gcancel()
 			if gerr != nil {
@@ -388,6 +403,7 @@ func checkGemini(ctx context.Context, client *http.Client, timeout time.Duration
 	gctx, gcancel := context.WithTimeout(ctx, timeout)
 	defer gcancel()
 	greq, _ := http.NewRequestWithContext(gctx, http.MethodGet, "https://gemini.google.com/app", nil)
+	setBrowserHeaders(greq)
 	gresp, gerr := client.Do(greq)
 	if gerr != nil {
 		return "err"
@@ -411,6 +427,7 @@ func measureSpeedOnce(ctx context.Context, client *http.Client, speedURL string,
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(cctx, http.MethodGet, speedURL, nil)
+	setBrowserHeaders(req)
 	t0 := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
