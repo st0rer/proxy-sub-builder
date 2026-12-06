@@ -390,5 +390,62 @@ class TestAuditFixes(unittest.TestCase):
         self.assertEqual(boosted, [sib])
 
 
+    def test_protocol_architecture_upgrades(self):
+        import sb_verify as sbv, find_free_vpn as ffv, scan_any as sa, paths
+        # 1) WS ?ed=2560 + ?proxyip= сохраняет proxyip в path и выносит max_early_data
+        ws_url = "vless://11111111-2222-3333-4444-555555555555@cdn.example.com:443?security=tls&type=ws&path=%2F%3Fproxyip%3D1.2.3.4%26ed%3D2560&packetEncoding=xudp&sni=cdn.example.com"
+        p_ws = sa.sanitize_proxy(ffv.link_to_proxy(ws_url, "W0"))
+        ob_ws = sbv.to_singbox(p_ws, "W0", enable_fragment=True, is_mobile=True)
+        self.assertEqual(ob_ws["packet_encoding"], "xudp")
+        self.assertEqual(ob_ws["transport"]["path"], "/?proxyip=1.2.3.4")
+        self.assertEqual(ob_ws["transport"]["max_early_data"], 2560)
+        self.assertEqual(ob_ws["transport"]["early_data_header_name"], "Sec-WebSocket-Protocol")
+        sg_ws = sbgen.parse_vless(ws_url)
+        self.assertEqual(sg_ws["packet_encoding"], "xudp")
+        self.assertEqual(sg_ws["transport"]["max_early_data"], 2560)
+
+        # 2) Reality fp=random нормализуется в chrome
+        rel_url = "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=reality&pbk=4guBGe6r_cFxgQJeUGvfPCYwcQ2TXURlGOs6vyqH1kY&sni=cloudflare.com&fp=random"
+        ob_rel = sbv.to_singbox(sa.sanitize_proxy(ffv.link_to_proxy(rel_url, "R0")), "R0", enable_fragment=False)
+        self.assertEqual(ob_rel["tls"]["utls"]["fingerprint"], "chrome")
+        self.assertEqual(sbgen.parse_vless(rel_url)["tls"]["utls"]["fingerprint"], "chrome")
+
+        # 3) Hysteria2 mport + Brutal (дома) vs BBR (на Yota/mobile)
+        hy_url = "hy2://pass@1.2.3.4:443?mport=20000-21000&upmbps=30&downmbps=80&sni=bing.com&insecure=1"
+        p_hy = sa.sanitize_proxy(ffv.link_to_proxy(hy_url, "H0"))
+        ob_hy_home = sbv.to_singbox(p_hy, "H0", enable_fragment=False, is_mobile=False)
+        ob_hy_mob = sbv.to_singbox(p_hy, "H0", enable_fragment=True, is_mobile=True)
+        self.assertEqual(ob_hy_home["server_ports"], ["20000:21000"])
+        self.assertNotIn("server_port", ob_hy_home)
+        self.assertEqual(ob_hy_home["up_mbps"], 30)
+        self.assertEqual(ob_hy_home["down_mbps"], 80)
+        self.assertNotIn("up_mbps", ob_hy_mob)
+        self.assertNotIn("down_mbps", ob_hy_mob)
+
+        # 4) TUIC heartbeat + zero_rtt + ALPN h3, AnyTLS idle pool
+        tuic_url = "tuic://11111111-2222-3333-4444-555555555555:pw@1.2.3.4:8443?reduce_rtt=1&udp_relay_mode=quic&sni=t.example.com"
+        ob_tuic = sbv.to_singbox(sa.sanitize_proxy(ffv.link_to_proxy(tuic_url, "T0")), "T0", enable_fragment=False)
+        self.assertEqual(ob_tuic["heartbeat"], "10s")
+        self.assertTrue(ob_tuic["zero_rtt_handshake"])
+        self.assertEqual(ob_tuic["udp_relay_mode"], "quic")
+        self.assertEqual(ob_tuic["tls"]["alpn"], ["h3"])
+
+        any_url = "anytls://pw@a.example.com:443?sni=a.example.com"
+        p_any = sa.sanitize_proxy(ffv.link_to_proxy(any_url, "A0"))
+        self.assertEqual(sbv.to_singbox(p_any, "A0", enable_fragment=False, is_mobile=False)["min_idle_session"], 1)
+        self.assertEqual(sbv.to_singbox(p_any, "A0", enable_fragment=True, is_mobile=True)["min_idle_session"], 0)
+        self.assertTrue(sbgen.parse_anytls(any_url)["tls"].get("record_fragment"))
+
+        # 5) Валидация через реальный sing-box check
+        sb_bin = paths.binary("sing-box")
+        if os.path.exists(sb_bin):
+            ok_chk, err_chk = sbv.check_cfg(
+                {"log": {"level": "error"}, "outbounds": [ob_ws, ob_rel, ob_hy_home, ob_tuic,
+                 sbv.to_singbox(p_any, "A0", enable_fragment=False, is_mobile=False),
+                 {"type": "direct", "tag": "direct"}]},
+                os.path.join(self.tmp, "proto_chk.json"),
+            )
+            self.assertTrue(ok_chk, err_chk)
+
 if __name__ == "__main__":
     unittest.main()

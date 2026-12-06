@@ -30,10 +30,16 @@ class TestSingboxSchema(unittest.TestCase):
         self.assertTrue(tls.get("reality", {}).get("enabled"))
         self.assertEqual(tls["reality"]["public_key"], "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF=")
         self.assertEqual(tls["reality"]["short_id"], "123456")
-        # Проверяем TLS ClientHello fragmentation для обхода DPI/ТСПУ
-        self.assertTrue(tls.get("fragment"))
+        # По умолчанию мобильная фрагментация использует record_fragment без задержки TCP-сегментации
         self.assertTrue(tls.get("record_fragment"))
-        self.assertEqual(tls.get("fragment_fallback_delay"), "500ms")
+        self.assertNotIn("fragment", tls)
+        # А при явном SB_TCP_FRAGMENT=1 включается и TCP fragment с fallback_delay
+        ob_tcp = sbv.to_singbox(p, "N0", enable_fragment=True)
+        import unittest.mock as _mock
+        with _mock.patch.dict(os.environ, {"SB_TCP_FRAGMENT": "1"}):
+            ob_tcp = sbv.to_singbox(p, "N0", enable_fragment=True)
+        self.assertTrue(ob_tcp["tls"].get("fragment"))
+        self.assertEqual(ob_tcp["tls"].get("fragment_fallback_delay"), "500ms")
 
     def test_unsupported_flow_excluded_in_sb_verify(self):
         # Если flow битый (например xtls-rprx-vision-udp443), build() должен его выбросить,
