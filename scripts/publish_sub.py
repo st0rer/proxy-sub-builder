@@ -375,7 +375,8 @@ def main():
         try:
             for v in json.load(open(vf)):
                 if isinstance(v, dict) and v.get("link"):
-                    speeds[v["link"]] = float(v.get("speed_MBps") or 0)
+                    if v.get("speed_measured", True):
+                        speeds[v["link"]] = float(v.get("speed_MBps") or 0)
         except Exception:
             pass
     # hy2 первыми: на мобильных операторах (Yota/МегаФон) VLESS режут по отпечатку,
@@ -772,7 +773,7 @@ def main():
             pr = sa.sanitize_proxy(pr) if pr else None
             if not pr:
                 continue
-            ob = sbv.to_singbox(pr, name)
+            ob = sbv.to_singbox(pr, name, enable_fragment=is_mobile_src)
             if not ob:
                 continue
             flow = str(ob.get("flow") or "")

@@ -304,13 +304,123 @@ def clash_to_links(text: str):
     return links
 
 
+_SAFE_HTML_ENTITY_RE = re.compile(r"&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);")
+
+
+def safe_url_unescape(text: str) -> str:
+    """Декодирует явные XML/HTML-сущности с `;`, не ломая `&note=` в `¬e=`."""
+    if not text or "&" not in text:
+        return text or ""
+    return _SAFE_HTML_ENTITY_RE.sub(lambda m: html.unescape(m.group(0)), str(text))
+
+
+def singbox_to_links(text: str):
+    """Извлекает ссылки из sing-box JSON (`outbounds`: vless/anytls/tuic/hysteria2/trojan/ss/vmess)."""
+    if '"outbounds"' not in text:
+        return []
+    try:
+        data = json.loads(text)
+    except Exception:
+        m = re.search(r'\{.*"outbounds"\s*:\s*\[.*\].*\}', text, re.S)
+        if not m:
+            return []
+        try:
+            data = json.loads(m.group(0))
+        except Exception:
+            return []
+    obs = data.get("outbounds") if isinstance(data, dict) else None
+    if not isinstance(obs, list):
+        return []
+    links = []
+    for ob in obs:
+        if not isinstance(ob, dict):
+            continue
+        t = str(ob.get("type") or "").lower()
+        srv = str(ob.get("server") or "").strip()
+        port = ob.get("server_port")
+        if not srv or not port:
+            continue
+        tag = urllib.parse.quote(str(ob.get("tag") or f"{t}-{srv}"), safe="")
+        tls = ob.get("tls") or {}
+        sni = str(tls.get("server_name") or "").strip()
+        fp = str((tls.get("utls") or {}).get("fingerprint") or "").strip()
+        tr = ob.get("transport") or {}
+        tr_type = str(tr.get("type") or "").strip()
+        if t == "vless" and ob.get("uuid"):
+            q = []
+            if ob.get("flow"):
+                q.append(f"flow={ob['flow']}")
+            real = tls.get("reality") or {}
+            if real.get("enabled") and real.get("public_key"):
+                q.append("security=reality")
+                q.append(f"pbk={real['public_key']}")
+                if real.get("short_id"):
+                    q.append(f"sid={real['short_id']}")
+            elif tls.get("enabled"):
+                q.append("security=tls")
+            if sni:
+                q.append(f"sni={sni}")
+            if fp:
+                q.append(f"fp={fp}")
+            if tr_type:
+                q.append(f"type={tr_type}")
+                if tr.get("path"):
+                    q.append(f"path={urllib.parse.quote(str(tr['path']), safe='/?=&')}")
+                host_hdr = tr.get("host") or (tr.get("headers") or {}).get("Host")
+                if host_hdr:
+                    q.append(f"host={host_hdr}")
+                if tr.get("service_name"):
+                    q.append(f"serviceName={tr['service_name']}")
+            links.append(f"vless://{ob['uuid']}@{srv}:{port}?{'&'.join(q)}#{tag}" if q else f"vless://{ob['uuid']}@{srv}:{port}#{tag}")
+        elif t == "anytls" and ob.get("password"):
+            q = [f"sni={sni}"] if sni else []
+            if fp:
+                q.append(f"fp={fp}")
+            if tls.get("insecure"):
+                q.append("insecure=1")
+            qs = ("?" + "&".join(q)) if q else ""
+            links.append(f"anytls://{urllib.parse.quote(str(ob['password']), safe='')}@{srv}:{port}{qs}#{tag}")
+        elif t == "tuic" and ob.get("uuid"):
+            pwd = urllib.parse.quote(str(ob.get("password") or ""), safe="")
+            q = [f"sni={sni}"] if sni else []
+            if tls.get("insecure"):
+                q.append("insecure=1")
+            if ob.get("congestion_control"):
+                q.append(f"congestion_control={ob['congestion_control']}")
+            qs = ("?" + "&".join(q)) if q else ""
+            links.append(f"tuic://{ob['uuid']}:{pwd}@{srv}:{port}{qs}#{tag}")
+        elif t in ("hysteria2", "hy2") and ob.get("password"):
+            q = [f"sni={sni}"] if sni else []
+            if tls.get("insecure"):
+                q.append("insecure=1")
+            obfs = ob.get("obfs") or {}
+            if obfs.get("type"):
+                q.append(f"obfs={obfs['type']}")
+                if obfs.get("password"):
+                    q.append(f"obfs-password={obfs['password']}")
+            qs = ("?" + "&".join(q)) if q else ""
+            links.append(f"hysteria2://{urllib.parse.quote(str(ob['password']), safe='')}@{srv}:{port}{qs}#{tag}")
+        elif t == "trojan" and ob.get("password"):
+            q = [f"sni={sni}"] if sni else []
+            if tr_type:
+                q.append(f"type={tr_type}")
+            qs = ("?" + "&".join(q)) if q else ""
+            links.append(f"trojan://{urllib.parse.quote(str(ob['password']), safe='')}@{srv}:{port}{qs}#{tag}")
+        elif t in ("shadowsocks", "ss") and ob.get("method") and ob.get("password"):
+            ui = base64.b64encode(f"{ob['method']}:{ob['password']}".encode()).decode()
+            links.append(f"ss://{ui}@{srv}:{port}#{tag}")
+    return links
+
+
 def extract_links(text: str):
-    """Достаёт vless/hy2/hysteria2 ссылки из текста (plain, base64 или clash yaml)."""
+    """Достаёт vless/hy2/hysteria2 ссылки из текста (plain, base64, clash yaml или sing-box json)."""
     links = []
     for m in re.finditer(r'(?:vless|vmess|hy2|hysteria2|hysteria|ss|ssr|trojan|tuic|anytls|juicity)://[^\s<>"\'\\]+', text):
-        links.append(html.unescape(m.group(0)))
+        links.append(safe_url_unescape(m.group(0)))
     if "proxies:" in text or "proxy-groups:" in text:
         links.extend(clash_to_links(text))
+    if '"outbounds"' in text:
+        links.extend(singbox_to_links(text))
     return links
 
 def parse_vless(url):
@@ -648,7 +758,7 @@ def parse_ssr(link):
 
 def link_to_proxy(link, name):
     link = re.sub(TRAIL_SLASH_RE, lambda m: m.group(0).rstrip("/"), str(link).strip())
-    link = normalize_link(html.unescape(link))
+    link = normalize_link(safe_url_unescape(link))
     if link.startswith('vless://'):
         p = parse_vless(link)
         if not p:
