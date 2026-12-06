@@ -693,7 +693,7 @@ def build_sb_config(pairs):
     for p, n in pairs:
         if p.get("type") in SB_SKIP_TYPES or p.get("network") in SB_SKIP_NETS:
             continue
-        ob = sbv.to_singbox(p, n["name"])
+        ob = sbv.to_singbox(p, n["name"], enable_fragment=True, is_mobile=True)
         if not ob:
             continue
         # Битый flow валит sing-box на малинке: поддерживается только xtls-rprx-vision
