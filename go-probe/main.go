@@ -201,43 +201,95 @@ func urlTestWithCtx(ctx context.Context, u string, ob N.Dialer) (uint16, error) 
 }
 
 func probe204(ctx context.Context, ob N.Dialer, client *http.Client, testURLs []string, timeout time.Duration, check16k bool) (int, string, string) {
-	// Fast native urltest first on 204 URLs, or HTTP GET with body verification for 16KB
-	lastErr := "timeout"
+	// Concurrent race across 204 URLs so dead nodes fail in 1x timeout instead of N*timeout.
+	var bodyURLs, url204s []string
 	for _, u := range testURLs {
+		if strings.Contains(u, "bytes=") {
+			bodyURLs = append(bodyURLs, u)
+		} else {
+			url204s = append(url204s, u)
+		}
+	}
+
+	lastErr := "timeout"
+	if len(url204s) > 0 {
+		type raceRes struct {
+			delay int
+			label string
+			err   string
+		}
+		rctx, rcancel := context.WithTimeout(ctx, timeout)
+		ch := make(chan raceRes, len(url204s))
+		for _, u := range url204s {
+			u := u
+			go func() {
+				d, err := urlTestWithCtx(rctx, u, ob)
+				if err == nil && d > 0 {
+					lbl := "gstatic"
+					if strings.Contains(u, "cloudflare") {
+						lbl = "cp-cf"
+					}
+					ch <- raceRes{delay: int(d), label: lbl}
+					return
+				}
+				eStr := "timeout"
+				if err != nil {
+					eStr = err.Error()
+				}
+				ch <- raceRes{err: eStr}
+			}()
+		}
+		for range url204s {
+			r := <-ch
+			if r.delay > 0 {
+				rcancel()
+				return r.delay, r.label, ""
+			}
+			if r.err != "" {
+				lastErr = r.err
+			}
+		}
+		rcancel()
+	}
+
+	for _, u := range bodyURLs {
 		t0 := time.Now()
 		cctx, cancel := context.WithTimeout(ctx, timeout)
-		if strings.Contains(u, "bytes=") {
-			req, _ := http.NewRequestWithContext(cctx, http.MethodGet, u, nil)
+		req, _ := http.NewRequestWithContext(cctx, http.MethodGet, u, nil)
+		type httpOut struct {
+			code int
+			n    int64
+			err  error
+		}
+		hch := make(chan httpOut, 1)
+		go func() {
 			resp, err := client.Do(req)
-			if err == nil {
-				n, rerr := io.Copy(io.Discard, io.LimitReader(resp.Body, 32768))
-				resp.Body.Close()
-				cancel()
-				if resp.StatusCode == 200 && rerr == nil && (!check16k || n >= 15000) {
+			if err != nil {
+				hch <- httpOut{err: err}
+				return
+			}
+			n, rerr := io.Copy(io.Discard, io.LimitReader(resp.Body, 32768))
+			resp.Body.Close()
+			hch <- httpOut{code: resp.StatusCode, n: n, err: rerr}
+		}()
+		select {
+		case <-cctx.Done():
+			cancel()
+			lastErr = "timeout"
+		case res := <-hch:
+			cancel()
+			if res.err == nil {
+				if res.code == 200 && (!check16k || res.n >= 15000) {
 					return int(time.Since(t0).Milliseconds()), "body16k", ""
 				}
-				if resp.StatusCode == 200 && n < 15000 {
+				if res.code == 200 && res.n < 15000 {
 					lastErr = "http-short"
 				} else {
-					lastErr = fmt.Sprintf("http-%d", resp.StatusCode)
+					lastErr = fmt.Sprintf("http-%d", res.code)
 				}
-				continue
+			} else {
+				lastErr = res.err.Error()
 			}
-			cancel()
-			lastErr = err.Error()
-			continue
-		}
-		delay, err := urlTestWithCtx(cctx, u, ob)
-		cancel()
-		if err == nil && delay > 0 {
-			lbl := "gstatic"
-			if strings.Contains(u, "cloudflare") {
-				lbl = "cp-cf"
-			}
-			return int(delay), lbl, ""
-		}
-		if err != nil {
-			lastErr = err.Error()
 		}
 	}
 	return 0, "", shortenErr(lastErr)
@@ -251,7 +303,7 @@ func shortenErr(s string) string {
 }
 
 func fetchCFTrace(ctx context.Context, client *http.Client, timeout time.Duration) (string, string) {
-	for _, u := range []string{"https://1.1.1.1/cdn-cgi/trace", "https://speed.cloudflare.com/cdn-cgi/trace"} {
+	for _, u := range []string{"http://cp.cloudflare.com/cdn-cgi/trace", "https://1.1.1.1/cdn-cgi/trace"} {
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		req, _ := http.NewRequestWithContext(cctx, http.MethodGet, u, nil)
 		resp, err := client.Do(req)
@@ -469,9 +521,6 @@ func main() {
 		"https://www.gstatic.com/generate_204",
 		"http://cp.cloudflare.com/generate_204",
 	}
-	if *mode != "latency" && *check16k {
-		testURLs = append(testURLs, "https://speed.cloudflare.com/__down?bytes=16384")
-	}
 
 	tmo := time.Duration(*timeoutSec) * time.Second
 	var totalBytes atomic.Int64
@@ -517,13 +566,25 @@ func main() {
 				results[i].Stage = stage
 				results[i].Reason = ""
 
-				if *mode != "latency" && *needIP {
-					ip, cc := fetchCFTrace(baseCtx, client, passTmo)
-					results[i].IP = ip
-					results[i].CC = cc
-				}
-				if *mode != "latency" && *needGemini {
-					results[i].Gemini = checkGemini(baseCtx, client, passTmo+2*time.Second)
+				if *mode != "latency" && (*needIP || *needGemini) {
+					var inner sync.WaitGroup
+					if *needIP {
+						inner.Add(1)
+						go func() {
+							defer inner.Done()
+							ip, cc := fetchCFTrace(baseCtx, client, passTmo)
+							results[i].IP = ip
+							results[i].CC = cc
+						}()
+					}
+					if *needGemini {
+						inner.Add(1)
+						go func() {
+							defer inner.Done()
+							results[i].Gemini = checkGemini(baseCtx, client, passTmo+2*time.Second)
+						}()
+					}
+					inner.Wait()
 				}
 				bUsed := nodeBytes.Load()
 				results[i].BytesUsed += bUsed

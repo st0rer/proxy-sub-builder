@@ -41,16 +41,16 @@ WORK = "/run/vpntest"          # tmpfs на малинке: SD-карту не �
 OUT = os.path.join(paths.OUT, "mobile_results.json")
 CACHE = paths.CACHE
 # Оптимизированные дефолтные квоты под Yota (рассчитываются адаптивно через cdb.compute_yota_budgets)
-N_HY2 = int(os.environ.get("PI_N_HY2", "35"))
-N_VLESS = int(os.environ.get("PI_N_VLESS", "80"))
-N_SS = int(os.environ.get("PI_N_SS", "75"))
-N_ANYTLS = int(os.environ.get("PI_N_ANYTLS", "40"))
-N_TUIC = int(os.environ.get("PI_N_TUIC", "20"))
-N_TROJAN = int(os.environ.get("PI_N_TROJAN", "15"))
-N_POOL = int(os.environ.get("PI_N_POOL", "60"))   # добор из web_links
-N_SIB = int(os.environ.get("PI_N_SIB", "40"))     # адреса рабочих панелей
+N_HY2 = int(os.environ.get("PI_N_HY2", "50"))
+N_VLESS = int(os.environ.get("PI_N_VLESS", "110"))
+N_SS = int(os.environ.get("PI_N_SS", "95"))
+N_ANYTLS = int(os.environ.get("PI_N_ANYTLS", "50"))
+N_TUIC = int(os.environ.get("PI_N_TUIC", "30"))
+N_TROJAN = int(os.environ.get("PI_N_TROJAN", "25"))
+N_POOL = int(os.environ.get("PI_N_POOL", "90"))   # добор из web_links
+N_SIB = int(os.environ.get("PI_N_SIB", "60"))     # адреса рабочих панелей
 PER_ADDR = 2
-PER_NET = int(os.environ.get("PI_PER_NET", "3"))  # нод с одной /24: Yota режет диапазонами целиком
+PER_NET = int(os.environ.get("PI_PER_NET", "4"))  # нод с одной /24: Yota режет диапазонами целиком
 API_PORT = 9099
 BASE_PORT = 21000
 FAST_TCP_PRECHECK = os.environ.get("FAST_TCP_PRECHECK", "1") == "1"
@@ -674,7 +674,7 @@ def build_config(links):
 # sing-box не умеет ssr, juicity и транспорт xhttp — такие ноды в него не кладём,
 # иначе он проверит не то соединение, что в ссылке, и пометит ноду мёртвой
 SB_SKIP_TYPES = {"ssr", "juicity"}
-SB_SKIP_NETS = {"xhttp", "kcp", "mkcp"}
+SB_SKIP_NETS = {"xhttp", "splithttp", "kcp", "mkcp"}
 
 
 def build_sb_config(pairs):

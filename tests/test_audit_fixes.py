@@ -289,12 +289,12 @@ class TestAuditFixes(unittest.TestCase):
             return [{"tag": "N1", "speed_MBps": 3.5, "speed_measured": True, "bytes_used": 2500000}]
 
         with patch.object(psb, "_invoke_sb_probe", side_effect=fake_invoke), \
-             patch.object(psb, "BUDGET_MB", 3.0), \
+             patch.object(psb, "BUDGET_MB", 1.5), \
              patch.object(psb, "SPEED_TOP", 10), \
              patch.dict(os.environ, {"ALLOW_RU": "0"}, clear=False):
             rc = psb.run_native_probe(cfg_p, nodes, out_p, 300)
         self.assertEqual(rc, 0)
-        # Пасс 2 вызван только для N1 (RU N2 отфильтрован, BUDGET_MB=3.0 -> 1 узел с приоритетом gemini=ok)
+        # Пасс 2 вызван только для N1 (RU N2 отфильтрован, BUDGET_MB=1.5 -> 1 узел 1.2 МБ с приоритетом gemini=ok)
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[1][0], ["N1"])
         saved = json.load(open(out_p))
@@ -306,6 +306,29 @@ class TestAuditFixes(unittest.TestCase):
 
         with patch.object(psb, "_invoke_sb_probe", return_value=None):
             self.assertIsNone(psb.run_native_probe(cfg_p, nodes, out_p, 300))
+
+    def test_httpupgrade_supported_in_sb_verify_sbgen_and_scan_any(self):
+        url = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&type=httpupgrade&host=cdn.example.com&path=/ws#HU"
+        p = ffv.link_to_proxy(url, "HU")
+        self.assertTrue(sa._sb_supported(p))
+        self.assertFalse(sa.is_useless_candidate(url, for_singbox=True))
+        ob1 = sbv.to_singbox(p, "N0")
+        self.assertEqual(ob1["transport"], {"type": "httpupgrade", "path": "/ws", "host": "cdn.example.com"})
+        ob2 = sbgen.parse_vless(url)
+        self.assertEqual(ob2["transport"], {"type": "httpupgrade", "path": "/ws", "host": "cdn.example.com"})
+
+    def test_publish_sub_score_respects_row_gemini(self):
+        entry = {"runs_ok": 1, "runs_total": 1}
+        self.assertGreater(
+            ps.calc_node_score(entry, speed=1.5, gemini="ok"),
+            ps.calc_node_score(entry, speed=1.5, gemini="sorry"),
+        )
+
+    def test_compute_yota_budgets_360_default(self):
+        b = cdb.compute_yota_budgets(runs_dir=self.tmp)
+        self.assertEqual(sum(b.values()), 360)
+        self.assertEqual(b["anytls"], 50)
+        self.assertEqual(b["tuic"], 30)
 
 
 if __name__ == "__main__":

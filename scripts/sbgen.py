@@ -35,6 +35,25 @@ def supports_record_fragment():
 USE_RECORD_FRAGMENT = supports_record_fragment()
 
 
+def _query_transport(q):
+    t = q.get("type", "tcp")
+    if t == "grpc":
+        return {"type": "grpc", "service_name": q.get("serviceName", "")}
+    if t == "ws":
+        tr = {"type": "ws", "path": q.get("path", "/")}
+        if q.get("host"):
+            tr["headers"] = {"Host": q["host"]}
+        return tr
+    if t == "httpupgrade":
+        tr = {"type": "httpupgrade", "path": q.get("path", "/")}
+        if q.get("host"):
+            tr["host"] = q["host"]
+        return tr
+    if t == "http":
+        return {"type": "http", "path": q.get("path", "/")}
+    return None
+
+
 def parse_vless(u):
     p = up.urlparse(u)
     q = dict(up.parse_qsl(p.query))
@@ -61,16 +80,9 @@ def parse_vless(u):
         if USE_RECORD_FRAGMENT:
             tls["record_fragment"] = True
         ob["tls"] = tls
-    t = q.get("type", "tcp")
-    if t == "grpc":
-        ob["transport"] = {"type": "grpc", "service_name": q.get("serviceName", "")}
-    elif t == "ws":
-        tr = {"type": "ws", "path": q.get("path", "/")}
-        if q.get("host"):
-            tr["headers"] = {"Host": q["host"]}
+    tr = _query_transport(q)
+    if tr:
         ob["transport"] = tr
-    elif t == "http":
-        ob["transport"] = {"type": "http", "path": q.get("path", "/")}
     return ob
 
 
@@ -152,14 +164,9 @@ def parse_trojan(u):
     if USE_RECORD_FRAGMENT:
         tls["record_fragment"] = True
     ob["tls"] = tls
-    t = q.get("type", "tcp")
-    if t == "ws":
-        tr = {"type": "ws", "path": q.get("path", "/")}
-        if q.get("host"):
-            tr["headers"] = {"Host": q["host"]}
+    tr = _query_transport(q)
+    if tr:
         ob["transport"] = tr
-    elif t == "grpc":
-        ob["transport"] = {"type": "grpc", "service_name": q.get("serviceName", "")}
     return ob
 
 

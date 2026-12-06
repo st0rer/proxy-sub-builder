@@ -468,7 +468,7 @@ def _fam_proto(link: str) -> str:
     return "hy2" if p in ("hy2", "hysteria2", "hysteria") else p
 
 
-def compute_yota_budgets(runs_dir: str = None, total_budget: int = 260) -> dict:
+def compute_yota_budgets(runs_dir: str = None, total_budget: int = 360) -> dict:
     """Адаптивные квоты для Yota (Pi) по конверсии последних прогонов `runs/*/run.json`.
 
     В отличие от захардкоженного `vless=250` (7.9% живых), защищает высококонверсионные
@@ -476,7 +476,7 @@ def compute_yota_budgets(runs_dir: str = None, total_budget: int = 260) -> dict:
     малоэффективный `vless+reality` бюджетно. Любой `PI_N_*` env имеет абсолютный приоритет.
     """
     runs_dir = runs_dir or os.path.join(paths.CACHE, "runs")
-    defaults = {"anytls": 40, "tuic": 20, "ss": 75, "hy2": 35, "vless": 80, "trojan": 15}
+    defaults = {"anytls": 50, "tuic": 30, "ss": 95, "hy2": 50, "vless": 110, "trojan": 25}
     checked, alive = {k: 0 for k in defaults}, {k: 0 for k in defaults}
     files = sorted(glob.glob(os.path.join(runs_dir, "*", "run.json")))[-12:]
     for fp in files:
@@ -503,8 +503,8 @@ def compute_yota_budgets(runs_dir: str = None, total_budget: int = 260) -> dict:
             bonus = 1.35 if f in ("anytls", "tuic", "ss") else 1.0
             weights[f] = rate * bonus
         wsum = sum(weights.values()) or 1.0
-        floors = {"anytls": 30, "tuic": 15, "ss": 55, "hy2": 25, "vless": 60, "trojan": 10}
-        caps = {"anytls": 60, "tuic": 30, "ss": 100, "hy2": 45, "vless": 95, "trojan": 25}
+        floors = {"anytls": 40, "tuic": 20, "ss": 75, "hy2": 35, "vless": 85, "trojan": 15}
+        caps = {"anytls": 70, "tuic": 45, "ss": 120, "hy2": 65, "vless": 140, "trojan": 35}
         for f in defaults:
             raw = int(round(total_budget * (weights[f] / wsum)))
             budgets[f] = max(floors[f], min(caps[f], raw))

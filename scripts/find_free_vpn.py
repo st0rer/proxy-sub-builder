@@ -687,7 +687,10 @@ def link_to_proxy(link, name):
             proxy["xhttp-opts"] = xo
         elif p['type'] == 'httpupgrade':
             proxy["network"] = "httpupgrade"
-            proxy["httpupgrade-opts"] = {"path": p['path'] or '/'}
+            ho = {"path": p['path'] or '/'}
+            if p['hosthdr']:
+                ho["host"] = p['hosthdr']
+            proxy["httpupgrade-opts"] = ho
         return proxy
     elif link.startswith('tuic://'):
         ui, host, port, q, _ = _split_link(link)
