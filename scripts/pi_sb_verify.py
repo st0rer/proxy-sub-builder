@@ -12,6 +12,7 @@ nodes.json: [{"name": "N0", "port": 21000, "link": "anytls://...", "dst": ["ip",
 """
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -19,6 +20,7 @@ import sys
 import time
 
 SB = "/opt/vpntest/sing-box"
+SB_PROBE = "/opt/vpntest/sb-probe"
 # Один URL — источник ложных отсевов: замер 16.11 на 42 отвергнутых нодах дал
 # 4 живых (27% от достижимых). Причина в том, что gstatic у части выходов режется,
 # а данные при этом ходят. Поэтому три ступени и одна повторная попытка.
@@ -205,6 +207,151 @@ def check_gemini_gate(port, timeout=5):
     return code or "err"
 
 
+def _parse_speed_bytes(url):
+    m = re.search(r"bytes=(\d+)", url or "")
+    return int(m.group(1)) if m else 2500000
+
+
+def _invoke_sb_probe(nodes, mode="verify", par=16, timeout=7, tries=2,
+                     check_16k=True, ip=True, gemini=True,
+                     speed_top=0, speed_par=2, speed_bytes=2500000, speed_timeout=15):
+    cmd = [
+        SB_PROBE,
+        "-input", "-",
+        "-mode", mode,
+        "-par", str(par),
+        "-timeout", str(timeout),
+        "-tries", str(tries),
+        "-check-16k=" + ("true" if check_16k else "false"),
+        "-ip=" + ("true" if ip else "false"),
+        "-gemini=" + ("true" if gemini else "false"),
+        "-speed-top", str(speed_top),
+        "-speed-par", str(speed_par),
+        "-speed-bytes", str(speed_bytes),
+        "-speed-timeout", str(speed_timeout),
+    ]
+    r = subprocess.run(cmd, input=json.dumps({"nodes": nodes}, ensure_ascii=False),
+                       capture_output=True, text=True)
+    rows = []
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+    if r.returncode != 0 and not rows:
+        return None
+    return rows
+
+
+def run_native_probe(cfg_path, nodes, out_f, avail):
+    """Быстрая нативная проверка через /opt/vpntest/sb-probe без sing-box+curl."""
+    try:
+        cfg_data = json.load(open(cfg_path))
+    except Exception:
+        return None
+    obs_by_tag = {
+        ob["tag"]: ob
+        for ob in cfg_data.get("outbounds", [])
+        if ob.get("tag") and ob.get("type") not in ("direct", "block", "dns")
+    }
+    probe_nodes = [
+        {
+            "tag": n["name"],
+            "link": n["link"],
+            "proto": obs_by_tag[n["name"]].get("type", ""),
+            "outbound": obs_by_tag[n["name"]],
+        }
+        for n in nodes
+        if n.get("name") in obs_by_tag
+    ]
+    if not probe_nodes:
+        return None
+    probe_by_tag = {p["tag"]: p for p in probe_nodes}
+
+    skip_gemini = os.environ.get("SKIP_GEMINI_GATE") == "1"
+    skip_exit_ip = os.environ.get("SKIP_EXIT_IP") == "1"
+    need_exit_ip = os.environ.get("REQUIRE_EXIT_IP") == "1"
+    allow_ru = os.environ.get("ALLOW_RU") == "1"
+    skip_16k = os.environ.get("SKIP_16K_GATE") == "1"
+    par = int(os.environ.get("PI_PROBE_PAR", str(16 if avail > 250 else 8)))
+    tries = int(os.environ.get("PI_PROBE_TRIES", "2"))
+
+    t0 = time.time()
+    print(f"  нативная проверка sb-probe для {len(probe_nodes)} нод (par={par}, tries={tries})…", flush=True)
+    p1 = _invoke_sb_probe(
+        probe_nodes, mode="verify", par=par, timeout=DELAY_TIMEOUT, tries=tries,
+        check_16k=(not skip_16k), ip=(not skip_exit_ip), gemini=(not skip_gemini),
+        speed_top=0,
+    )
+    if p1 is None:
+        return None
+
+    by_tag = {r.get("tag", ""): r for r in p1}
+    traffic = sum(int(r.get("bytes_used") or 0) for r in p1) / 1e6
+    if traffic <= 0:
+        traffic = len(probe_nodes) * 0.02
+
+    rows = []
+    for n in nodes:
+        r = by_tag.get(n["name"], {})
+        alive = bool(r.get("alive"))
+        delay = int(r.get("delay") or 0) if alive else 0
+        rows.append({
+            **n,
+            "delay": delay,
+            "speed": None,
+            "speed_measured": False,
+            "udp": alive,
+            "stage": r.get("stage") or "",
+            "gemini": (r.get("gemini") or ("skip" if skip_gemini else "err")) if alive else "skip",
+            "ip": r.get("ip") or "",
+            "cc": str(r.get("cc") or "").upper(),
+        })
+
+    live0 = [r for r in rows if r["delay"]]
+    gem_ok = sum(1 for r in live0 if r.get("gemini") == "ok")
+    ru_cnt = sum(1 for r in live0 if r.get("cc") == "RU")
+    print(f"  sb-probe фаза 1: {len(live0)} живых за {time.time()-t0:.1f} c, "
+          f"Gemini ok: {gem_ok}, RU: {ru_cnt}", flush=True)
+
+    if not allow_ru:
+        rows = [r for r in rows if r.get("cc") != "RU"]
+    if need_exit_ip:
+        rows = [r for r in rows if not r["delay"] or r.get("ip")]
+
+    live = sorted([r for r in rows if r["delay"]],
+                  key=lambda r: (0 if r.get("gemini") == "ok" else 1, r["delay"]))
+    speed_bytes = _parse_speed_bytes(SPEED_URL)
+    per_mb = max(0.5, speed_bytes / 1e6)
+    rem_budget = max(0.0, BUDGET_MB - traffic)
+    max_speed = min(SPEED_TOP, int(rem_budget // per_mb))
+    cands = live[:max_speed]
+    if cands:
+        sp_nodes = [probe_by_tag[r["name"]] for r in cands if r["name"] in probe_by_tag]
+        p2 = _invoke_sb_probe(
+            sp_nodes, mode="verify", par=min(max(len(sp_nodes), 2), 6), timeout=DELAY_TIMEOUT,
+            tries=1, check_16k=False, ip=False, gemini=False,
+            speed_top=len(sp_nodes), speed_par=2, speed_bytes=speed_bytes, speed_timeout=15,
+        )
+        if p2 is not None:
+            sp_map = {r.get("tag", ""): r for r in p2}
+            traffic += sum(int(r.get("bytes_used") or 0) for r in p2) / 1e6
+            for r in cands:
+                sr = sp_map.get(r["name"], {})
+                r["speed"] = round(float(sr.get("speed_MBps") or 0.0), 2)
+                r["speed_measured"] = bool(sr.get("speed_measured", True))
+                print(f"  скорость {r['speed']:>5.2f} МБ/с gemini={r.get('gemini', 'skip')}  {r['link'][:44]}", flush=True)
+    elif live and BUDGET_MB - traffic < per_mb:
+        print(f"  бюджет {BUDGET_MB} МБ исчерпан — скорость дальше не меряю", flush=True)
+
+    live_final = [r for r in rows if r["delay"]]
+    json.dump(rows, open(out_f, "w"))
+    print(f"итог: {len(live_final)} из {len(nodes)} живых, трафик ≈ {traffic:.1f} МБ", flush=True)
+    return 0
+
+
 def main():
     if len(sys.argv) < 4:
         print(__doc__)
@@ -224,6 +371,55 @@ def main():
         print(f"мало памяти ({avail} МБ) — прогон отменён", file=sys.stderr)
         return 4
 
+    def tcp_ok(n):
+        if n["link"].split("://")[0] in QUIC_PROTOS:
+            return True          # у QUIC TCP-порт закрыт штатно
+        dst = n.get("dst")
+        if dst:
+            h, p = dst[0], dst[1]
+        else:
+            host = n["link"].split("://", 1)[1].split("#")[0]
+            if "@" in host:
+                host = host.split("@", 1)[1]
+            host = host.split("?")[0].split("/")[0]
+            h, _, p = host.rpartition(":")
+            if not h:
+                h, p = host, "443"
+        try:
+            port_num = int(p)
+        except Exception:
+            return False
+        # На мобильном интернете (Yota 4G через модем) часто случаются задержки
+        # радиоканала (RRC-переходы, джиттер). Таймаут 4.5 с + 1 ретрай на 3.5 с
+        # спасают до 30% ложно-отсеянных узлов.
+        for attempt, to in enumerate((4.5, 3.5)):
+            s = socket.socket()
+            s.settimeout(to)
+            try:
+                s.connect((h, port_num))
+                return True
+            except Exception:
+                pass
+            finally:
+                s.close()
+        return False
+
+    import concurrent.futures as cf
+    t0 = time.time()
+    with cf.ThreadPoolExecutor(max_workers=16) as ex:
+        flags = list(ex.map(tcp_ok, nodes))
+    nodes = [n for n, ok in zip(nodes, flags) if ok]
+    print(f"  фаза 0 (TCP): {len(nodes)} из {len(flags)} достижимы, {time.time()-t0:.1f} c", flush=True)
+    if not nodes:
+        json.dump([], open(out_f, "w"))
+        return 0
+
+    if os.environ.get("PI_USE_SB_PROBE", "1") == "1" and os.path.exists(SB_PROBE):
+        rc = run_native_probe(cfg, nodes, out_f, avail)
+        if rc is not None:
+            return rc
+        print("  sb-probe не сработал, откат на sing-box+curl", flush=True)
+
     log = open(os.path.join(workdir, "singbox.log"), "w")
     proc = subprocess.Popen([SB, "run", "-c", cfg], stdout=log, stderr=subprocess.STDOUT)
     try:
@@ -240,49 +436,6 @@ def main():
             print("sing-box не поднялся:", open(os.path.join(workdir, "singbox.log")).read()[-600:],
                   file=sys.stderr)
             return 3
-
-        def tcp_ok(n):
-            if n["link"].split("://")[0] in QUIC_PROTOS:
-                return True          # у QUIC TCP-порт закрыт штатно
-            dst = n.get("dst")
-            if dst:
-                h, p = dst[0], dst[1]
-            else:
-                host = n["link"].split("://", 1)[1].split("#")[0]
-                if "@" in host:
-                    host = host.split("@", 1)[1]
-                host = host.split("?")[0].split("/")[0]
-                h, _, p = host.rpartition(":")
-                if not h:
-                    h, p = host, "443"
-            try:
-                port_num = int(p)
-            except Exception:
-                return False
-            # На мобильном интернете (Yota 4G через модем) часто случаются задержки
-            # радиоканала (RRC-переходы, джиттер). Таймаут 4.5 с + 1 ретрай на 3.5 с
-            # спасают до 30% ложно-отсеянных узлов.
-            for attempt, to in enumerate((4.5, 3.5)):
-                s = socket.socket()
-                s.settimeout(to)
-                try:
-                    s.connect((h, port_num))
-                    return True
-                except Exception:
-                    pass
-                finally:
-                    s.close()
-            return False
-
-        import concurrent.futures as cf
-        t0 = time.time()
-        with cf.ThreadPoolExecutor(max_workers=16) as ex:
-            flags = list(ex.map(tcp_ok, nodes))
-        nodes = [n for n, ok in zip(nodes, flags) if ok]
-        print(f"  фаза 0 (TCP): {len(nodes)} из {len(flags)} достижимы, {time.time()-t0:.1f} c", flush=True)
-        if not nodes:
-            json.dump([], open(out_f, "w"))
-            return 0
         # На Raspberry Pi 3 ровно 4 ядра (Cortex-A53): больше 4 воркеров создаёт
         # перегрузку планировщика ядра и троттлинг CPU. Ограничиваем сверху 4.
         par = min(4, 4 if avail > 250 else 2)

@@ -25,6 +25,7 @@ import find_free_vpn as ffv
 import scan_any as sa
 
 SB = paths.binary("sing-box")
+SB_PROBE = paths.binary("sb-probe")
 # три ступени вместо одного URL: на замере 16.11 один gstatic давал 27% ложных отсевов
 # среди достижимых нод (часть выходов режет gstatic, но данные при этом ходят)
 TEST_URLS = (
@@ -194,6 +195,83 @@ def check_cfg(cfg, path=None):
     return r.returncode == 0, (r.stdout + r.stderr).strip()[:400]
 
 
+def build_probe_nodes(links, prefix="N", enable_fragment=True, filter_fn=None, dedupe=False):
+    """Готовит список нод {tag, link, proto, outbound} для нативного sb-probe."""
+    nodes, seen = [], set()
+    for i, link in enumerate(links):
+        tag = f"{prefix}{i}"
+        p = ffv.link_to_proxy(link, tag)
+        p = sa.sanitize_proxy(p) if p else None
+        if not p:
+            continue
+        if filter_fn and not filter_fn(p):
+            continue
+        if dedupe:
+            key = (p["type"], p["server"], p["port"], p.get("uuid") or p.get("password"))
+            if key in seen:
+                continue
+            seen.add(key)
+        ob = to_singbox(p, tag, enable_fragment=enable_fragment)
+        if not ob:
+            continue
+        flow = str(ob.get("flow") or "")
+        if flow and flow != "xtls-rprx-vision":
+            continue
+        nodes.append({"tag": tag, "link": link, "proto": ob["type"], "outbound": ob})
+    return nodes
+
+
+def run_sb_probe(
+    nodes,
+    probe_bin=None,
+    mode="verify",
+    par=32,
+    timeout=7,
+    tries=1,
+    check_16k=True,
+    ip=False,
+    gemini=False,
+    speed_top=0,
+    speed_par=6,
+    speed_bytes=1048576,
+    speed_timeout=12,
+    proc_timeout=None,
+):
+    """Запускает нативный Go-чекер sb-probe (stdin JSON -> stdout JSONL)."""
+    exe = probe_bin or SB_PROBE
+    if not nodes or not exe or not os.path.exists(exe):
+        return None
+    cmd = [
+        exe,
+        "-input", "-",
+        "-mode", str(mode),
+        "-par", str(par),
+        "-timeout", str(timeout),
+        "-tries", str(tries),
+        "-check-16k=" + ("true" if check_16k else "false"),
+        "-ip=" + ("true" if ip else "false"),
+        "-gemini=" + ("true" if gemini else "false"),
+        "-speed-top", str(speed_top),
+        "-speed-par", str(speed_par),
+        "-speed-bytes", str(speed_bytes),
+        "-speed-timeout", str(speed_timeout),
+    ]
+    payload = json.dumps({"nodes": nodes}, ensure_ascii=False)
+    r = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=proc_timeout)
+    rows = []
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    if r.returncode != 0 and not rows:
+        return None
+    return rows
+
+
 def main():
     args = sys.argv[1:]
     if not args:
@@ -203,6 +281,41 @@ def main():
     links = [l.strip() for l in open(args[0]) if l.strip().startswith(("vless://", "vmess://", "trojan://",
                                                                      "ss://", "anytls://", "tuic://",
                                                                      "hy2://", "hysteria2://"))][:limit]
+    if os.environ.get("USE_SB_PROBE", "1") == "1" and os.path.exists(SB_PROBE):
+        nodes = build_probe_nodes(links)
+        if not nodes:
+            print("нечего проверять", file=sys.stderr)
+            return 1
+        t0 = time.time()
+        tries = 1 if os.environ.get("NO_RECOVERY") == "1" else 2
+        rows = run_sb_probe(
+            nodes,
+            mode="verify",
+            par=max(PAR, 32),
+            timeout=TIMEOUT,
+            tries=tries,
+            check_16k=True,
+            ip=False,
+            speed_top=SPEED_TOP,
+        )
+        if rows is not None:
+            alive = [r for r in rows if r.get("alive")]
+            for r in rows:
+                out = {
+                    "link": r.get("link", ""),
+                    "proto": r.get("proto", ""),
+                    "alive": bool(r.get("alive")),
+                    "delay": int(r.get("delay", 0) or 0),
+                    "speed_MBps": float(r.get("speed_MBps", 0.0) or 0.0),
+                    "stage": r.get("stage", ""),
+                }
+                if not out["alive"] and r.get("reason"):
+                    out["reason"] = r["reason"]
+                print(json.dumps(out, ensure_ascii=False))
+            print(f"# sb-probe: {len(alive)} живых из {len(nodes)}, {time.time()-t0:.1f} c", file=sys.stderr)
+            return 0
+        print("sb-probe не дал ответа, откат на sing-box+curl", file=sys.stderr)
+
     cfg, meta = build(links)
     if not meta:
         print("нечего проверять", file=sys.stderr)
