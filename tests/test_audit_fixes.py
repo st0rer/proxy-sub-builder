@@ -330,6 +330,65 @@ class TestAuditFixes(unittest.TestCase):
         self.assertEqual(b["anytls"], 50)
         self.assertEqual(b["tuic"], 30)
 
+    def test_safe_url_unescape_preserves_note_and_fixes_amp(self):
+        raw = "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?security=tls&amp;type=ws&note=@FreeOnlineVPN"
+        clean = ffv.safe_url_unescape(raw)
+        self.assertNotIn("¬", clean)
+        self.assertIn("&type=ws&note=@FreeOnlineVPN", clean)
+
+    def test_singbox_to_links_extracts_anytls_and_reality(self):
+        sb_doc = json.dumps({
+            "outbounds": [
+                {"type": "anytls", "tag": "A1", "server": "1.2.3.4", "server_port": 443, "password": "secret",
+                 "tls": {"enabled": True, "server_name": "a.com", "utls": {"fingerprint": "chrome"}}},
+                {"type": "vless", "tag": "V1", "server": "5.6.7.8", "server_port": 443,
+                 "uuid": "11111111-2222-3333-4444-555555555555",
+                 "tls": {"enabled": True, "server_name": "dl.google.com",
+                         "reality": {"enabled": True, "public_key": "4guBGe6r_cFxgQJeUGvfPCYwcQ2TXURlGOs6vyqH1kY", "short_id": "1234"}}},
+                {"type": "direct", "tag": "direct"},
+            ]
+        })
+        ext = sa.extract_raw_links(sb_doc.encode())
+        self.assertTrue(any(l.startswith("anytls://secret@1.2.3.4:443") for l in ext))
+        self.assertTrue(any(l.startswith("vless://11111111-2222-3333-4444-555555555555@5.6.7.8:443") and "pbk=" in l for l in ext))
+        ext_tg = tgs.extract(sb_doc)
+        self.assertTrue(any(l.startswith("anytls://secret@1.2.3.4:443") for l in ext_tg))
+
+    def test_batch_dns_alive_filters_nxdomain_with_cache(self):
+        import socket as _sock
+        links = [
+            "vless://1@1.1.1.1:443?security=tls",
+            "vless://2@ok.example.org:443?security=tls",
+            "vless://3@dead.invalid.tld:443?security=tls",
+        ]
+        def fake_getaddr(host, *args, **kwargs):
+            if host == "ok.example.org":
+                return [(_sock.AF_INET, _sock.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+            raise _sock.gaierror("NXDOMAIN")
+        with patch.object(sa, "CACHE", self.tmp), \
+             patch("socket.getaddrinfo", side_effect=fake_getaddr):
+            kept = sa.batch_dns_alive(links)
+        self.assertEqual(kept, links[:2])
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "dns_cache.json")))
+
+    def test_asymmetric_fragment_in_sbgen_and_live_sibling_boost(self):
+        url = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&sni=example.com"
+        with patch.dict(os.environ, {"SINGBOX_TLS_FRAGMENT": "1"}, clear=False):
+            ob = sbgen.parse_vless(url)
+        self.assertTrue(ob["tls"].get("fragment"))
+        self.assertEqual(ob["tls"].get("fragment_fallback_delay"), "150ms")
+        vf = os.path.join(self.tmp, "verified.json")
+        alive_f = os.path.join(self.tmp, "alive.json")
+        json.dump([{"link": url, "delay": 100, "speed_MBps": 1.2}], open(vf, "w"))
+        json.dump({}, open(alive_f, "w"))
+        sib = "vless://11111111-2222-3333-4444-555555555555@9.9.9.9:8443?security=tls&sni=example.com"
+        other = "vless://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee@8.8.8.8:443?security=tls&sni=example.com"
+        with patch.object(sa, "VERIFIED_F", vf), \
+             patch.object(sa, "ALIVE_F", alive_f), \
+             patch("paths.OUT", self.tmp):
+            boosted = sa._live_sibling_boost([url, sib, other], set(), limit=10)
+        self.assertEqual(boosted, [sib])
+
 
 if __name__ == "__main__":
     unittest.main()

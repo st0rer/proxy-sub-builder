@@ -212,7 +212,7 @@ def is_candidate_sub(url):
 
 
 def extract(html):
-    import html as _html
+    import find_free_vpn as _ffv
     links = LINK_RE.findall(html)
     for blob in B64_RE.findall(html):
         s = re.sub(r"\s+", "", blob)
@@ -223,19 +223,27 @@ def extract(html):
             links += LINK_RE.findall(txt)
             if "proxies:" in txt or "proxy-groups:" in txt:
                 try:
-                    import find_free_vpn as _ffv
                     links += _ffv.clash_to_links(txt)
+                except Exception:
+                    pass
+            if '"outbounds"' in txt:
+                try:
+                    links += _ffv.singbox_to_links(txt)
                 except Exception:
                     pass
         except Exception:
             pass
     if "proxies:" in html or "proxy-groups:" in html:
         try:
-            import find_free_vpn as _ffv
             links += _ffv.clash_to_links(html)
         except Exception:
             pass
-    return [_html.unescape(l).rstrip(".,;)'\"<>") for l in links]
+    if '"outbounds"' in html:
+        try:
+            links += _ffv.singbox_to_links(html)
+        except Exception:
+            pass
+    return [_ffv.safe_url_unescape(l).rstrip(".,;)'\"<>") for l in links]
 
 
 def fetch_sub_links(url, timeout=12):

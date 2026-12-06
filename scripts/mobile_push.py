@@ -48,7 +48,7 @@ N_ANYTLS = int(os.environ.get("PI_N_ANYTLS", "50"))
 N_TUIC = int(os.environ.get("PI_N_TUIC", "30"))
 N_TROJAN = int(os.environ.get("PI_N_TROJAN", "25"))
 N_POOL = int(os.environ.get("PI_N_POOL", "90"))   # добор из web_links
-N_SIB = int(os.environ.get("PI_N_SIB", "60"))     # адреса рабочих панелей
+N_SIB = int(os.environ.get("PI_N_SIB", "100"))    # адреса рабочих панелей
 PER_ADDR = 2
 PER_NET = int(os.environ.get("PI_PER_NET", "4"))  # нод с одной /24: Yota режет диапазонами целиком
 API_PORT = 9099
@@ -500,22 +500,25 @@ def pick_candidates():
             if taken_pool >= N_POOL:
                 break
 
-    # «Родственники» рабочей панели: тот же uuid/пароль, другой входной адрес.
+    # «Родственники» рабочей панели: тот же сильный uuid/пароль (<48ч), другой входной адрес.
     good_keys = set()
     try:
         hist_all = json.load(open(mobile_history_path()))
         for l, v in hist_all.items():
-            if (v.get("speed") or 0) > 0:
+            if not isinstance(v, dict):
+                continue
+            if ((v.get("speed") or 0) > 0 or v.get("runs_ok", 0) > v.get("consecutive_fails", 0)) and (now_ts - float(v.get("ts") or 0) < 48 * 3600):
                 pr = ffv.link_to_proxy(l, "x")
-                if pr:
-                    good_keys.add((pr.get("type"), pr.get("uuid") or pr.get("password")))
+                cred = str(pr.get("uuid") or pr.get("password") or "") if pr else ""
+                if len(cred) >= 10:
+                    good_keys.add((pr.get("type"), cred))
     except Exception:
         pass
     for l in picked:
         pr = ffv.link_to_proxy(l, "x")
-        if pr:
-            good_keys.add((pr.get("type"), pr.get("uuid") or pr.get("password")))
-    good_keys.discard((None, None))
+        cred = str(pr.get("uuid") or pr.get("password") or "") if pr else ""
+        if len(cred) >= 10:
+            good_keys.add((pr.get("type"), cred))
     if good_keys and pool:
         sib_cands = []
         for l in pool:
@@ -524,13 +527,14 @@ def pick_candidates():
             pr = ffv.link_to_proxy(l, "x")
             if not pr:
                 continue
-            if (pr.get("type"), pr.get("uuid") or pr.get("password")) not in good_keys:
+            cred = str(pr.get("uuid") or pr.get("password") or "")
+            if len(cred) < 10 or (pr.get("type"), cred) not in good_keys:
                 continue
             a = sa._host_of(l)
-            if not a or a[0] in known_blocked_ips or per_addr.get(a, 0) >= PER_ADDR:
+            if not a or _host_blocked(a[0]) or per_addr.get(a, 0) >= PER_ADDR:
                 continue
             sib_cands.append(l)
-            if len(sib_cands) >= N_SIB * 3:
+            if len(sib_cands) >= N_SIB * 4:
                 break
         live_sib = filter_live_tcp(sib_cands)
         taken_sib = 0
@@ -567,6 +571,12 @@ def pick_candidates():
             picked.append(link)
             if len(picked) % 10 == 0 and len(picked) > N_HY2 + N_VLESS + N_SS + N_ANYTLS + N_TUIC + 30:
                 break
+
+    if FAST_TCP_PRECHECK:
+        before_dns = len(picked)
+        picked = sa.batch_dns_alive(picked)
+        if len(picked) < before_dns:
+            print(f"  DNS NXDOMAIN предфильтр: {before_dns} -> {len(picked)} кандидатов")
 
     # Разнообразие по подсетям: Yota режет диапазоны целиком, поэтому десяток
     # нод из одной /24 даёт один шанс на всех. Режем до PER_NET на подсеть.
