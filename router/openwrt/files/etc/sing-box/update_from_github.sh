@@ -254,7 +254,8 @@ if ! sing-box check -c "$FILT" >/dev/null 2>&1; then
 fi
 
 # --- 5b. закреплённая нода: дефолт proxy/gcp/video на живую ноду, а не на свой VDS ---
-# Свои узлы (my-wireguard/my-hysteria2 -> 77.105.142.188) у МТС бывают недоступны,
+# Свои узлы (my-wireguard/my-hysteria2 -> endpоint из own_nodes.json) у оператора бывают
+# недоступны (IP режется по адресу),
 # и тогда дефолт own_tags[0] после рестарта уводит весь трафик в мёртвый туннель.
 python3 - "$FILT" "$GEO" <<'PY2'
 import json, sys

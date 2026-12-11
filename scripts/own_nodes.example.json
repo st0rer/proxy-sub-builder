@@ -5,7 +5,7 @@
       "type": "wireguard",
       "tag": "my-wireguard",
       "system": false,
-      "address": ["10.66.66.11/32", "fd42:42:42::11/128"],
+      "address": ["10.66.66.2/32", "fd42:42:42::2/128"],
       "private_key": "<PRIVATE_KEY>",
       "mtu": 1324,
       "peers": [
