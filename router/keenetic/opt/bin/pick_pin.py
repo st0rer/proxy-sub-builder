@@ -70,8 +70,13 @@ def score(entry, ob=None):
     return s
 
 
-def pick(geo, cfg, min_score=4):
-    """Возвращает (tag, score) лучшей безопасной для Antigravity и обхода ноды или ('', -1)."""
+def pick(geo, cfg, min_score=4, prev=""):
+    """Возвращает (tag, score) лучшей безопасной для Antigravity и обхода ноды или ('', -1).
+
+    prev — прежняя пин-нода: если она всё ещё проходит гейт, оставляем её. Стабильность
+    важнее перестановки при равных счётах — смена пина на «равную» ноду уже ломала
+    рабочий Antigravity (13.12: пин anyt-0, а gcp уехал на anyt-1 с вердиктом CN).
+    """
     tags, scores = [], {}
     for ob in cfg.get("outbounds", []):
         if not ob.get("server"):
@@ -82,6 +87,8 @@ def pick(geo, cfg, min_score=4):
     eligible = [t for t in tags if scores.get(t, -1) >= min_score]
     if not eligible:
         return "", -1
+    if prev and prev in eligible:
+        return prev, scores[prev]
     best = sorted(eligible, key=lambda t: (-scores[t], tags.index(t)))[0]
     return best, scores[best]
 
@@ -110,7 +117,12 @@ def main():
         print(f"geo не прочитан: {e}", file=sys.stderr)
         return 1
     cfg = json.load(open(args.config, encoding="utf-8"))
-    tag, sc = pick(geo, cfg, args.min_score)
+    try:
+        with open(args.pin_file, encoding="utf-8") as f:
+            prev = f.read().strip()
+    except OSError:
+        prev = ""
+    tag, sc = pick(geo, cfg, args.min_score, prev=prev)
     if not tag:
         print("пин не выбран: ни одна нода не прошла гейт", file=sys.stderr)
         return 1

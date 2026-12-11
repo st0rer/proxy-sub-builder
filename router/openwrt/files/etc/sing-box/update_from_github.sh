@@ -335,6 +335,17 @@ done
 
 ip route replace default dev sb0 table pbr_sbtun 2>/dev/null || true
 
+# Все селекторы — на пин-ноду: живой селектор мог остаться на другой ноде (дрейф),
+# и тогда рабочий выход теряется, хотя пин-файл верный.
+PIN=$(cat /etc/sing-box/pinned_node 2>/dev/null)
+if [ "$OK" -eq 1 ] && [ -n "$PIN" ]; then
+    for SEL in proxy gcp video; do
+        curl -s -m 3 -o /dev/null -X PUT -H "Content-Type: application/json" \
+            -d "{\"name\":\"$PIN\"}" "http://127.0.0.1:9090/proxies/$SEL" 2>/dev/null || true
+    done
+    log "селекторы переведены на пин: $PIN"
+fi
+
 if [ "$OK" -eq 1 ]; then
     /etc/init.d/singbox-watchdog start >/dev/null 2>&1 || true
     log "готово: конфиг обновлён, сервис отвечает"
