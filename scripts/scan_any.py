@@ -18,6 +18,14 @@ scan_any.py — поиск РАБОЧИХ и БЫСТРЫХ бесплатных
 Зависимости: ~/bin/mihomo (берётся из навыка find-free-vpn-configs, ffv.ensure_mihomo()).
 """
 import collections, json, os, random, re, subprocess, sys, time, urllib.parse, urllib.request
+try:
+    import resource as _resource
+    _soft, _hard = _resource.getrlimit(_resource.RLIMIT_NOFILE)
+    _target_fd = min(16384, _hard) if _hard > 0 else 16384
+    if _soft < _target_fd:
+        _resource.setrlimit(_resource.RLIMIT_NOFILE, (_target_fd, _hard))
+except Exception:
+    pass
 import paths  # noqa: E402  (локальные пути проекта)
 
 HOME = os.path.expanduser("~")
@@ -1137,7 +1145,7 @@ def latency(n_vless=1400):
         non_443 = 1 if (hp and hp[1] != 443) else 0
         has_obfs = 1 if ("obfs=" in l or "salamander" in l) else 0
         return (non_443, has_obfs)
-    default_hy2_cap = "450" if only else ("90" if use_native_probe else "200")
+    default_hy2_cap = "450" if only else ("220" if use_native_probe else "200")
     max_hy2 = int(os.environ.get("SCAN_MAX_HY2", default_hy2_cap))
     hy2 = diverse_cap(sorted(sort_untested_first(hy2), key=_hy2_sort_key, reverse=True), per_addr=1, per_net=4)[:max_hy2]
     rare = diverse_cap(sort_untested_first(rare), per_addr=2, per_net=6)
@@ -1188,9 +1196,9 @@ def latency(n_vless=1400):
             kept = cdb.async_tcp_tls_prefilter(
                 tcp_links, _host_of, sni_of_fn=_sni_of,
                 check_tls=do_tls,
-                tcp_timeout=float(os.environ.get("SCAN_PRE_TCP_TIMEOUT", "1.8")),
-                tls_timeout=float(os.environ.get("SCAN_PRE_TLS_TIMEOUT", "2.6")),
-                concurrency=int(os.environ.get("SCAN_PRE_CONC", "384")),
+                tcp_timeout=float(os.environ.get("SCAN_PRE_TCP_TIMEOUT", "2.1")),
+                tls_timeout=float(os.environ.get("SCAN_PRE_TLS_TIMEOUT", "2.8")),
+                concurrency=int(os.environ.get("SCAN_PRE_CONC", "176")),
             )
             print(f"Async TCP+TLS предфильтр: {len(kept)}/{len(tcp_links)} за {time.time()-t_pre:.1f}s", flush=True)
             return kept
@@ -1213,13 +1221,13 @@ def latency(n_vless=1400):
     if only:
         cand = links
     elif runner == run_chunk_sb:
-        eff_vless = max(n_vless * 3, 5200) if use_native_probe else n_vless
-        per_tcp = max(2600 if use_native_probe else 800, int(eff_vless * 0.80))
-        sibs = _live_sibling_boost(links, recently_tested, limit=250)
+        eff_vless = max(n_vless * 4, 8000) if use_native_probe else n_vless
+        per_tcp = max(2800 if use_native_probe else 800, int(eff_vless * 0.45))
+        sibs = _live_sibling_boost(links, recently_tested, limit=300)
         if sibs:
             print(f"усиление пула: +{len(sibs)} непроверенных родственников живых панелей (<24ч)", flush=True)
         # Чередуем семейства round-robin, чтобы WS не вытеснял Reality/SS/Trojan при обрезке пула
-        buckets = [bw[:per_tcp], br[:per_tcp], t_ss[:per_tcp], t_tr[:per_tcp], bo[:per_tcp], bg[:per_tcp // 2], t_vm[:max(180, per_tcp // 4)]]
+        buckets = [bw[:per_tcp], br[:per_tcp], t_ss[:per_tcp], t_tr[:per_tcp], bo[:per_tcp], bg[:per_tcp // 2], t_vm[:max(180, per_tcp // 5)]]
         tcp_raw = list(sibs)
         sib_set = set(sibs)
         max_b = max((len(b) for b in buckets), default=0)
@@ -1227,10 +1235,11 @@ def latency(n_vless=1400):
             for b in buckets:
                 if idx_b < len(b) and b[idx_b] not in sib_set:
                     tcp_raw.append(b[idx_b])
-        tcp_raw = diverse_cap(tcp_raw, per_addr=1, per_net=3)
+        # Не рубим /24 жёстко до TCP+TLS, чтобы мёртвые конфиги не вытесняли живые из той же подсети
+        tcp_raw = diverse_cap(tcp_raw, per_addr=1, per_net=12)[:max(14000, eff_vless * 2) if use_native_probe else 3500]
         precheck_pool = list(tcp_raw)
         tls_live = _fast_precheck(tcp_raw)
-        cand = diverse_cap(hy2 + rare + tls_live, per_addr=1, per_net=3)[:max(eff_vless, 5200 if use_native_probe else 1400)]
+        cand = diverse_cap(hy2 + rare + tls_live, per_addr=1, per_net=4)[:max(eff_vless, 6000 if use_native_probe else 1400)]
     else:
         cand = hy2 + rare + bx[:per] + bg[:per] + bw[:per] + br[:per] + bo[:per] + tjs
     print(f"RAM {RAM_MB} МБ -> чанк {CHUNK}, верификация {VERIFY_BATCH} нод "
@@ -1248,13 +1257,15 @@ def latency(n_vless=1400):
         try:
             import sb_verify as sbv
             nodes = sbv.build_probe_nodes(cand, prefix="p", enable_fragment=SCAN_FRAGMENT, filter_fn=_sb_supported, dedupe=True)
-            rows = sbv.run_sb_probe(
+            scan_workers = int(os.environ.get("SCAN_WORKERS", str(min(4, os.cpu_count() or 2) if RAM_MB > 1500 else 1)))
+            rows = sbv.run_sb_probe_sharded(
                 nodes,
+                workers=scan_workers,
                 probe_bin=SB_PROBE,
                 mode="latency",
-                par=int(os.environ.get("SCAN_PROBE_PAR", "80")),
-                timeout=int(os.environ.get("SCAN_PROBE_TIMEOUT", "6")),
-                tries=int(os.environ.get("SCAN_PROBE_TRIES", "2")),
+                par=int(os.environ.get("SCAN_PROBE_PAR", "56" if scan_workers > 1 else "80")),
+                timeout=int(os.environ.get("SCAN_PROBE_TIMEOUT", "7")),
+                tries=int(os.environ.get("SCAN_PROBE_TRIES", "1")),
                 check_16k=False,
                 ip=False,
                 speed_top=0,
@@ -1382,8 +1393,8 @@ def _mem_avail_mb():
 # начинает свопиться и весь прогон идёт в таймауты — поэтому урезаем заранее.
 RAM_MB = _mem_avail_mb()
 VERIFY_IP_PAR = int(os.environ.get("VERIFY_IP_PAR", "48" if RAM_MB > 1500 else "24" if RAM_MB > 900 else "12"))
-VERIFY_SPEED_PAR = int(os.environ.get("VERIFY_SPEED_PAR", "6" if RAM_MB > 1500 else "4" if RAM_MB > 900 else "2"))
-VERIFY_BATCH = int(os.environ.get("VERIFY_BATCH", "180" if RAM_MB > 1500 else "80" if RAM_MB > 900 else "40"))
+VERIFY_SPEED_PAR = int(os.environ.get("VERIFY_SPEED_PAR", "24" if RAM_MB > 1500 else "4" if RAM_MB > 900 else "2"))
+VERIFY_BATCH = int(os.environ.get("VERIFY_BATCH", "400" if RAM_MB > 1500 else "80" if RAM_MB > 900 else "40"))
 CHUNK = 350 if RAM_MB > 1500 else 200 if RAM_MB > 900 else 120
 
 
@@ -1632,7 +1643,38 @@ def _sb_filter_valid(outbounds):
     return bisect(obs)
 
 
-def _resolve_and_filter_ips(ips, geo_cache, skip_ccs, max_per_exit):
+def _ip_net_prefix(ip):
+    parts = ip.split(".")
+    if len(parts) == 4 and all(x.isdigit() for x in parts):
+        return ".".join(parts[:3])
+    if ":" in ip:
+        return ":".join(ip.split(":")[:4])
+    return ip
+
+
+def _dead_zero_nets_from_history(hist_path):
+    """Возвращает /24 (и /64) подсети, давшие >=2 замера с speed=0.00 без быстрых живых нод."""
+    try:
+        hist = json.load(open(hist_path, encoding="utf-8"))
+    except Exception:
+        return set()
+    zero_cnt, ok_cnt = {}, {}
+    for _lk, v in hist.items():
+        if not isinstance(v, dict):
+            continue
+        ip = str(v.get("ip") or "")
+        if not ip:
+            continue
+        net = _ip_net_prefix(ip)
+        sp = float(v.get("speed") or 0.0)
+        if sp >= 0.03:
+            ok_cnt[net] = ok_cnt.get(net, 0) + 1
+        elif "speed" in v:
+            zero_cnt[net] = zero_cnt.get(net, 0) + 1
+    return {n for n, c in zero_cnt.items() if c >= 2 and ok_cnt.get(n, 0) == 0}
+
+
+def _resolve_and_filter_ips(ips, geo_cache, skip_ccs, max_per_exit, bad_nets=None):
     """Обогащает exit IP через maxmind/ipinfo и отфильтровывает RU/skip и дубли IP."""
     import concurrent.futures as cf
     missing = [ip for ip in set(ips.values()) if ip not in geo_cache]
@@ -1641,22 +1683,18 @@ def _resolve_and_filter_ips(ips, geo_cache, skip_ccs, max_per_exit):
             for ip, g in zip(missing, ex.map(lambda x: _geo(x), missing)):
                 if g.get("cc") and g["cc"] != "??":
                     geo_cache[ip] = {**g, "ts": int(time.time())}
-    max_per_net24 = int(os.environ.get("MAX_PER_EXIT_NET24", "2"))
+    max_per_net24 = int(os.environ.get("MAX_PER_EXIT_NET24", "5"))
+    bad_nets = bad_nets or set()
     live, skipped_ru, skipped_dup, cnt, net_cnt = [], 0, 0, {}, {}
     for t, ip in ips.items():
         g = _geo(ip, geo_cache)
         if g["cc"] in skip_ccs:
             skipped_ru += 1
             continue
-        parts = ip.split(".")
-        if len(parts) == 4 and all(x.isdigit() for x in parts):
-            net24 = ".".join(parts[:3])
-        elif ":" in ip:
-            net24 = ":".join(ip.split(":")[:4])
-        else:
-            net24 = ip
+        net24 = _ip_net_prefix(ip)
+        net_limit = 1 if net24 in bad_nets else max_per_net24
         if (max_per_exit > 0 and cnt.get(ip, 0) >= max_per_exit) or (
-            max_per_net24 > 0 and net_cnt.get(net24, 0) >= max_per_net24
+            net_limit > 0 and net_cnt.get(net24, 0) >= net_limit
         ):
             skipped_dup += 1
             continue
@@ -1676,13 +1714,15 @@ def _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv):
         return []
     delay_hint = {f"v{i}": d for i, (_, d) in enumerate(top)}
     node_by_tag = {n["tag"]: n for n in nodes}
-    rows = sbv.run_sb_probe(
+    verify_workers = int(os.environ.get("SCAN_WORKERS", str(min(4, os.cpu_count() or 2) if RAM_MB > 1500 else 1)))
+    rows = sbv.run_sb_probe_sharded(
         nodes,
+        workers=verify_workers,
         probe_bin=SB_PROBE,
         mode="verify",
-        par=int(os.environ.get("VERIFY_PROBE_PAR", "64")),
+        par=int(os.environ.get("VERIFY_PROBE_PAR", "48")),
         timeout=int(os.environ.get("VERIFY_PROBE_TIMEOUT", "9")),
-        tries=int(os.environ.get("VERIFY_PROBE_TRIES", "2")),
+        tries=int(os.environ.get("VERIFY_PROBE_TRIES", "1")),
         check_16k=True,
         ip=True,
         tls_check=(os.environ.get("VERIFY_TLS_CHECK", "1") == "1"),
@@ -1698,7 +1738,8 @@ def _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv):
     probe_delay = {r["tag"]: int(r.get("delay") or 0) for r in rows if r.get("alive")}
     print(f"  фаза IP (sb-probe): {len(ips)}/{len(nodes)} живы за {time.time() - t0:.1f}s "
           f"(пропущено неподдерживаемых: {len(top) - len(nodes)})", flush=True)
-    live = _resolve_and_filter_ips(ips, geo_cache, skip_ccs, max_per_exit)
+    bad_nets = _dead_zero_nets_from_history(HIST_F)
+    live = _resolve_and_filter_ips(ips, geo_cache, skip_ccs, max_per_exit, bad_nets=bad_nets)
     if not live:
         return []
     speed_nodes = [node_by_tag[t] for t, _, _ in live]
@@ -1713,8 +1754,8 @@ def _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv):
         ip=False,
         speed_top=len(speed_nodes),
         speed_par=VERIFY_SPEED_PAR,
-        speed_bytes=int(os.environ.get("VERIFY_SPEED_BYTES", "3000000")),
-        speed_timeout=int(os.environ.get("VERIFY_SPEED_TIMEOUT", "15")),
+        speed_bytes=int(os.environ.get("VERIFY_SPEED_BYTES", "2000000")),
+        speed_timeout=int(os.environ.get("VERIFY_SPEED_TIMEOUT", "12")),
     )
     sp_map = {r["tag"]: (float(r.get("speed_MBps") or 0.0), bool(r.get("speed_measured", True))) for r in (sp_rows or [])}
     out = []

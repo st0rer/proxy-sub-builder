@@ -50,7 +50,7 @@ N_TROJAN = int(os.environ.get("PI_N_TROJAN", "25"))
 N_POOL = int(os.environ.get("PI_N_POOL", "90"))   # добор из web_links
 N_SIB = int(os.environ.get("PI_N_SIB", "100"))    # адреса рабочих панелей
 PER_ADDR = 2
-PER_NET = int(os.environ.get("PI_PER_NET", "4"))  # нод с одной /24: Yota режет диапазонами целиком
+PER_NET = int(os.environ.get("PI_PER_NET", "5"))  # нод с одной /24: Yota режет диапазонами целиком
 API_PORT = 9099
 BASE_PORT = 21000
 FAST_TCP_PRECHECK = os.environ.get("FAST_TCP_PRECHECK", "1") == "1"
@@ -255,17 +255,56 @@ def pick_candidates():
     fam = lambda l: "hy2" if is_h2(l) else l.split("://")[0]
     groups = {"hy2": [], "vless": [], "ss": [], "anytls": [], "tuic": [], "trojan": []}
 
-    # Добавляем сначала verified_non_ru (с подтвержденной низкой задержкой и чистым гео)
+    # Сортируем verified_non_ru по скорости N100 и задержке, затем добавляем в группы
+    verified_non_ru.sort(
+        key=lambda v: (
+            -(float(v.get("speed_MBps") or 0.0)),
+            int(v.get("delay") or 9999),
+        )
+    )
+    seen_verif = set()
     for v in verified_non_ru:
         l = v.get("link")
-        if not l or l in known_ru:
+        if not l or l in known_ru or l in seen_verif:
             continue
         a = sa._host_of(l)
         if a and _host_blocked(a[0]):
             continue
         f = fam(l)
         if f in groups:
-            groups[f].append((l, v.get("delay", 100)))
+            groups[f].append((l, v.get("delay", 100), float(v.get("speed_MBps") or 0.0)))
+            seen_verif.add(l)
+
+    # Добираем свежие быстрые не-RU ноды из history.json N100 (< 24ч, speed >= 0.05 МБ/с)
+    hist_home_f = os.path.join(CACHE, "history.json")
+    now_home = time.time()
+    if os.path.exists(hist_home_f):
+        try:
+            hh = json.load(open(hist_home_f, encoding="utf-8"))
+            if isinstance(hh, dict):
+                hh_rows = []
+                for lk, hv in hh.items():
+                    if not isinstance(hv, dict) or lk in known_ru or lk in seen_verif:
+                        continue
+                    sp = float(hv.get("speed") or 0.0)
+                    ts = float(hv.get("ts") or 0.0)
+                    cc = str(hv.get("cc") or "").upper()
+                    if sp < 0.05 or now_home - ts > 86400 or cc in ("RU", "BY", "IR", "KP", "CN"):
+                        continue
+                    if int(hv.get("consecutive_fails") or 0) > 0:
+                        continue
+                    a = sa._host_of(lk)
+                    if a and _host_blocked(a[0]):
+                        continue
+                    hh_rows.append((lk, int(hv.get("delay") or 200), sp))
+                hh_rows.sort(key=lambda x: (-x[2], x[1]))
+                for lk, dly, sp in hh_rows:
+                    f = fam(lk)
+                    if f in groups:
+                        groups[f].append((lk, dly, sp))
+                        seen_verif.add(lk)
+        except Exception:
+            pass
 
     # Затем добавляем ноды из alive.json (если их ещё нет в groups)
     seen_in_groups = {item[0] for g in groups.values() for item in g}
@@ -277,13 +316,13 @@ def pick_candidates():
             continue
         f = fam(link)
         if f in groups:
-            groups[f].append((link, delay))
+            groups[f].append((link, delay, 0.0))
             seen_in_groups.add(link)
 
     def vless_pri(item):
-        link, delay = item
+        link, delay, sp = item
         if not is_valid_vless(link):
-            return (999, delay)
+            return (999, -sp, delay)
         lower = link.lower()
         is_reality = ("pbk=" in link or "security=reality" in link)
         is_ru_sni = any(dom in lower for dom in RU_WHITELIST_SNIS)
@@ -291,34 +330,39 @@ def pick_candidates():
         a = sa._host_of(link)
         non_std_port = (a[1] != 443) if a else False
         pri = 0
+        if sp >= 1.0: pri += 20
+        elif sp > 0.05: pri += 10
         if is_ru_sni: pri += 35
         elif is_global_sni: pri += 20
         if is_reality: pri += 25
         if non_std_port: pri += 10
-        return (-pri, delay)
+        return (-pri, -sp, delay)
 
     def hy2_pri(item):
-        link, delay = item
+        link, delay, sp = item
         # На Yota порт UDP 443 режется оператором: приоритет non-443 и obfs
         a = sa._host_of(link)
         port = a[1] if a else 443
         non_std_port = (port != 443)
         has_obfs = "obfs=" in link or "salamander" in link
         pri = 0
+        if sp >= 1.0: pri += 6
         if non_std_port: pri += 5
         if has_obfs: pri += 4
         if not non_std_port and not has_obfs: pri -= 10
-        return (-pri, delay)
+        return (-pri, -sp, delay)
 
     groups["vless"].sort(key=vless_pri)
     groups["hy2"].sort(key=hy2_pri)
+    for _fam in ("anytls", "tuic", "ss", "trojan"):
+        groups[_fam].sort(key=lambda item: (-item[2], item[1]))
 
     picked, per_addr = [], {}
     # Первыми берём протоколы с максимальной конверсией на Yota: anytls, tuic, ss, non-443 hy2, затем vless и trojan
     for f, budget in (("anytls", b_any), ("tuic", b_tuic), ("ss", b_ss),
                       ("hy2", b_hy2), ("vless", b_vless), ("trojan", b_tr)):
         taken = 0
-        for link, delay in groups[f]:
+        for link, delay, _sp in groups[f]:
             a = sa._host_of(link)
             if not a:
                 continue
@@ -358,10 +402,17 @@ def pick_candidates():
     mtested = {k: v for k, v in mtested.items() if now_ts - v < 7200}
 
     picked_set = set(picked)
+    verified_picked = len(picked)
+    verif_enough = int(os.environ.get("PI_VERIFIED_ENOUGH", "120"))
+    raw_cap = int(os.environ.get("PI_RAW_CAP", "30"))
+    skip_raw_pool = verified_picked >= verif_enough
+    limit_raw_pool = verified_picked >= 45
+    if verified_picked:
+        print(f"  от рабочих нод N100 (verified/history/alive): {verified_picked} кандидатов", flush=True)
 
     # 0) Добор Hysteria 2 из пула (только non-443 или obfs!)
     hy2_count = sum(1 for l in picked if l.startswith(("hy2://", "hysteria2://", "hysteria://")))
-    if hy2_count < b_hy2 and pool:
+    if not skip_raw_pool and hy2_count < b_hy2 and pool:
         needed = b_hy2 - hy2_count
         cands = []
         for l in pool:
@@ -434,13 +485,19 @@ def pick_candidates():
         if is_non_443: pri += 10
         return -pri
 
-    # 1) Добор SS, VLESS и Trojan через TCP-предфильтр (приоритет high-ROI SS + VLESS-WS/Whitelist)
-    _pick_proto_from_pool("ss://", b_ss, filter_fn=is_valid_ss, mult=3)
-    _pick_proto_from_pool("vless://", b_vless, filter_fn=is_valid_vless, sort_key=vless_cand_pri, mult=4)
-    _pick_proto_from_pool("trojan://", b_tr, mult=3)
+    # 1) Добор SS, VLESS и Trojan через TCP-предфильтр — если N100 уже дал большой рабочий список, не забиваем Pi сырым мусором
+    if not skip_raw_pool:
+        ss_cap = min(b_ss, max(10, raw_cap)) if limit_raw_pool else b_ss
+        vl_cap = min(b_vless, max(15, raw_cap)) if limit_raw_pool else b_vless
+        tr_cap = min(b_tr, max(6, raw_cap // 3)) if limit_raw_pool else b_tr
+        _pick_proto_from_pool("ss://", ss_cap, filter_fn=is_valid_ss, mult=3)
+        _pick_proto_from_pool("vless://", vl_cap, filter_fn=is_valid_vless, sort_key=vless_cand_pri, mult=4)
+        _pick_proto_from_pool("trojan://", tr_cap, mult=3)
 
     # 3) anytls / tuic из пула
     for fam_name, budget in (("anytls", b_any), ("tuic", b_tuic)):
+        if skip_raw_pool:
+            break
         if not budget:
             continue
         taken = sum(1 for l in picked if l.startswith(fam_name + "://"))
@@ -469,9 +526,10 @@ def pick_candidates():
             if taken >= budget:
                 break
 
-    # Свежая кровь из общего пула (web_links.txt)
+    # Свежая кровь из общего пула (web_links.txt) — пропускаем, когда достаточно рабочих нод N100
     web_f = os.path.join(CACHE, "web_links.txt")
-    if os.path.exists(web_f):
+    web_budget = 0 if skip_raw_pool else (min(N_POOL, max(12, raw_cap // 2)) if limit_raw_pool else N_POOL)
+    if web_budget > 0 and os.path.exists(web_f):
         with open(web_f) as f:
             tail = f.readlines()[-6000:]
         pool_cands = []
@@ -485,7 +543,7 @@ def pick_candidates():
             if not a or a[0] in known_blocked_ips or per_addr.get(a, 0) >= PER_ADDR:
                 continue
             pool_cands.append(l)
-            if len(pool_cands) >= N_POOL * 3:
+            if len(pool_cands) >= web_budget * 3:
                 break
         live_pool = filter_live_tcp(pool_cands)
         taken_pool = 0
@@ -497,7 +555,7 @@ def pick_candidates():
             picked.append(l)
             picked_set.add(l)
             taken_pool += 1
-            if taken_pool >= N_POOL:
+            if taken_pool >= web_budget:
                 break
 
     # «Родственники» рабочей панели: тот же сильный uuid/пароль (<48ч), другой входной адрес.

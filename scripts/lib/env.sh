@@ -76,6 +76,7 @@ export PATH="$HOME/bin:$BIN_DIR:$PATH"
 export PROXY_SUB_OUT="$VPN_OUT" PROXY_SUB_CACHE="$VPN_CACHE" PROXY_SUB_SECRETS="$VPN_SECRETS"
 export PROXY_SUB_BIN
 
+ulimit -n 16384 2>/dev/null || true
 mkdir -p "$VPN_OUT" "$VPN_CACHE" "$VPN_SECRETS"
 
 notify() {
