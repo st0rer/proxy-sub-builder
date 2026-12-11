@@ -392,6 +392,7 @@ def main():
     # Расчёт Reliability Score (байесовская надёжность + затухание истории + скорость + Gemini)
     is_mobile_src = bool(src) and ("mobile" in os.path.basename(src).lower() or "yota" in (os.environ.get("SUB_OUT") or "").lower())
     row_gemini = {r["link"]: r.get("gemini") for r in rows if isinstance(r, dict) and r.get("link")} if src else {}
+    row_tgrt = {r["link"]: bool(r.get("tg_ok") and r.get("rt_ok")) for r in rows if isinstance(r, dict) and r.get("link")} if src else {}
     hist_f = os.path.join(CACHE, "mobile_history.json" if is_mobile_src else "history.json")
     hist_data = {}
     if os.path.exists(hist_f):
@@ -410,8 +411,9 @@ def main():
     if os.environ.get("SUB_ORDER") == "tcp":
         def tcp_rank(l):
             has_sp = 0 if (speeds.get(l) or 0.0) >= 0.03 else 1
+            has_tgrt = 0 if row_tgrt.get(l) else 1
             pr_r = 0 if l.startswith("vless") else 1 if l.startswith(("anytls", "trojan")) else 2 if l.startswith("ss") else 3
-            return (has_sp, pr_r, -scores.get(l, 0.0), -(speeds.get(l) or 0))
+            return (has_sp, has_tgrt, pr_r, -scores.get(l, 0.0), -(speeds.get(l) or 0))
         links.sort(key=tcp_rank)
     else:
         def proto_priority(l):
@@ -804,7 +806,7 @@ def main():
                 ],
                 "outbounds": sb_outbounds + [
                     {"type": "urltest", "tag": "auto", "outbounds": sb_tags,
-                     "url": "https://www.gstatic.com/generate_204",
+                     "url": os.environ.get("SB_AUTO_URL", "https://api.telegram.org/"),
                      "interval": "8m" if is_mobile_src else "3m",
                      "tolerance": 120 if is_mobile_src else 80,
                      "idle_timeout": "20m" if is_mobile_src else "30m",

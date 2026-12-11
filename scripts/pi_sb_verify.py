@@ -213,7 +213,7 @@ def _parse_speed_bytes(url):
 
 
 def _invoke_sb_probe(nodes, mode="verify", par=16, timeout=7, tries=2,
-                     check_16k=True, ip=True, gemini=True,
+                     check_16k=True, ip=True, gemini=True, tls_check=False,
                      speed_top=0, speed_par=2, speed_bytes=2500000, speed_timeout=15):
     cmd = [
         SB_PROBE,
@@ -225,6 +225,7 @@ def _invoke_sb_probe(nodes, mode="verify", par=16, timeout=7, tries=2,
         "-check-16k=" + ("true" if check_16k else "false"),
         "-ip=" + ("true" if ip else "false"),
         "-gemini=" + ("true" if gemini else "false"),
+        "-tls-check=" + ("true" if tls_check else "false"),
         "-speed-top", str(speed_top),
         "-speed-par", str(speed_par),
         "-speed-bytes", str(speed_bytes),
@@ -275,6 +276,7 @@ def run_native_probe(cfg_path, nodes, out_f, avail):
     need_exit_ip = os.environ.get("REQUIRE_EXIT_IP") == "1"
     allow_ru = os.environ.get("ALLOW_RU") == "1"
     skip_16k = os.environ.get("SKIP_16K_GATE") == "1"
+    skip_tls = os.environ.get("SKIP_TLS_CHECK") == "1"
     par = int(os.environ.get("PI_PROBE_PAR", str(40 if avail > 200 else 20)))
     tries = int(os.environ.get("PI_PROBE_TRIES", "2"))
 
@@ -283,6 +285,7 @@ def run_native_probe(cfg_path, nodes, out_f, avail):
     p1 = _invoke_sb_probe(
         probe_nodes, mode="verify", par=par, timeout=DELAY_TIMEOUT, tries=tries,
         check_16k=(not skip_16k), ip=(not skip_exit_ip), gemini=(not skip_gemini),
+        tls_check=(not skip_tls),
         speed_top=0,
     )
     if p1 is None:
@@ -297,24 +300,30 @@ def run_native_probe(cfg_path, nodes, out_f, avail):
     for n in nodes:
         r = by_tag.get(n["name"], {})
         alive = bool(r.get("alive"))
-        delay = int(r.get("delay") or 0) if alive else 0
+        tls_mitm = bool(r.get("tls_mitm"))
+        delay = int(r.get("delay") or 0) if (alive and not tls_mitm) else 0
         rows.append({
             **n,
             "delay": delay,
             "speed": None,
             "speed_measured": False,
             "udp": alive,
-            "stage": r.get("stage") or "",
-            "gemini": (r.get("gemini") or ("skip" if skip_gemini else "err")) if alive else "skip",
+            "stage": "tls_mitm" if (alive and tls_mitm) else (r.get("stage") or ""),
+            "gemini": (r.get("gemini") or ("skip" if skip_gemini else "err")) if (alive and not tls_mitm) else "skip",
+            "tg_ok": bool(r.get("tg_ok")) if (alive and not tls_mitm) else False,
+            "rt_ok": bool(r.get("rt_ok")) if (alive and not tls_mitm) else False,
+            "tls_mitm": tls_mitm,
             "ip": r.get("ip") or "",
             "cc": str(r.get("cc") or "").upper(),
         })
 
     live0 = [r for r in rows if r["delay"]]
+    mitm_cnt = sum(1 for r in rows if r.get("tls_mitm"))
     gem_ok = sum(1 for r in live0 if r.get("gemini") == "ok")
+    tgrt_ok = sum(1 for r in live0 if r.get("tg_ok") and r.get("rt_ok"))
     ru_cnt = sum(1 for r in live0 if r.get("cc") == "RU")
     print(f"  sb-probe фаза 1: {len(live0)} живых за {time.time()-t0:.1f} c, "
-          f"Gemini ok: {gem_ok}, RU: {ru_cnt}", flush=True)
+          f"Gemini ok: {gem_ok}, TG+RT ok: {tgrt_ok}, TLS-MITM: {mitm_cnt}, RU: {ru_cnt}", flush=True)
 
     if not allow_ru:
         rows = [r for r in rows if r.get("cc") != "RU"]
@@ -322,7 +331,9 @@ def run_native_probe(cfg_path, nodes, out_f, avail):
         rows = [r for r in rows if not r["delay"] or r.get("ip")]
 
     live = sorted([r for r in rows if r["delay"]],
-                  key=lambda r: (0 if r.get("gemini") == "ok" else 1, r["delay"]))
+                  key=lambda r: (0 if r.get("gemini") == "ok" else 1,
+                                 0 if (r.get("tg_ok") and r.get("rt_ok")) else 1,
+                                 r["delay"]))
     speed_bytes = _parse_speed_bytes(SPEED_URL)
     per_mb = max(0.5, speed_bytes / 1e6)
     rem_budget = max(0.0, BUDGET_MB - traffic)

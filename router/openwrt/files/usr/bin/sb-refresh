@@ -121,6 +121,13 @@ for n in nodes:
             loc = line.split(':', 1)[1].strip()
 
     geo[key]['gemini'] = 'ok' if code == '200' else ('sorry' if 'sorry' in loc else (code or 'no_resp'))
+    r_tg = subprocess.run(['curl', '-s', '-I', '-m', '8', '--socks5-hostname', '127.0.0.1:1080', '-o', '/dev/null', '-w', '%{http_code}', 'https://web.telegram.org/'], capture_output=True, text=True)
+    r_tga = subprocess.run(['curl', '-s', '-I', '-m', '8', '--socks5-hostname', '127.0.0.1:1080', '-o', '/dev/null', '-w', '%{http_code}', 'https://api.telegram.org/'], capture_output=True, text=True)
+    r_rt = subprocess.run(['curl', '-s', '-I', '-m', '8', '--socks5-hostname', '127.0.0.1:1080', '-o', '/dev/null', '-w', '%{http_code}', 'https://rutracker.org/forum/index.php'], capture_output=True, text=True)
+    geo[key]['tg'] = r_tg.stdout.strip() or f'rc{r_tg.returncode}'
+    geo[key]['tg_api'] = r_tga.stdout.strip() or f'rc{r_tga.returncode}'
+    geo[key]['rt'] = r_rt.stdout.strip() or f'rc{r_rt.returncode}'
+    geo[key]['tls_ok'] = (r_tg.returncode == 0 and r_tg.stdout.strip() in ('200', '301', '302') and r_tga.returncode == 0 and r_tga.stdout.strip() in ('200', '301', '302') and r_rt.returncode == 0 and r_rt.stdout.strip() in ('200', '301', '302'))
 
 sw_fail = sum(1 for v in geo.values() if v.get('err') == 'switch_failed')
 json.dump(geo, open(geo_path, 'w'), indent=1, ensure_ascii=False)
