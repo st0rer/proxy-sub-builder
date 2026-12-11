@@ -111,5 +111,58 @@ class TestReliablePool(unittest.TestCase):
         self.assertEqual(got, ["a"])
 
 
+    def test_verdict_accepts_204_and_rejects_loadcodeassist_geoblock(self):
+        self.assertTrue(reliable_pool.verdict({
+            "tg": "302", "gemini": "204", "ag": "401", "bytes16": 16384, "google_host": "www.google.com",
+        }))
+        self.assertFalse(reliable_pool.verdict({
+            "tg": "302", "gemini": "200", "ag": "400", "bytes16": 16384, "google_host": "www.google.com",
+        }))
+
+    def test_check_live_passes_urls_to_curl(self):
+        from unittest.mock import MagicMock, patch
+        seen_cmds = []
+        def fake_run(cmd, **kwargs):
+            seen_cmds.append(cmd)
+            url = cmd[-1]
+            if "16384" in url:
+                return MagicMock(returncode=0, stdout="200:16384")
+            if "google.com/" in url:
+                return MagicMock(returncode=0, stdout="https://www.google.com/")
+            if "loadCodeAssist" in url:
+                return MagicMock(returncode=0, stdout="401")
+            if "api.telegram.org" in url:
+                return MagicMock(returncode=0, stdout="302:0")
+            if "gemini.google.com" in url:
+                return MagicMock(returncode=0, stdout="204:0")
+            return MagicMock(returncode=0, stdout="200:0")
+
+        with patch.object(reliable_pool.subprocess, "Popen") as mp,              patch.object(reliable_pool.subprocess, "run", side_effect=fake_run):
+            parsed = [("vless://1@1.1.1.1:443", {"type": "vless", "server": "1.1.1.1", "server_port": 443})]
+            res = reliable_pool.check_live(parsed, socks_port=18182, clash_port=19192, timeout=3)
+        self.assertEqual(len(res), 1)
+        info = next(iter(res.values()))
+        self.assertEqual(info["bytes16"], 16384)
+        self.assertEqual(info["ag"], "401")
+        self.assertTrue(reliable_pool.verdict(info))
+        curl_cmds = [c for c in seen_cmds if c and c[0] == "curl" and "--socks5-hostname" in c]
+        self.assertTrue(all(c[-1].startswith("https://") for c in curl_cmds))
+
+    def test_pick_pin_skips_hk_and_loadcodeassist_geoblock(self):
+        cfg = {"outbounds": [
+            {"tag": "hk_ip", "type": "vless", "server": "1.1.1.1", "server_port": 443},
+            {"tag": "ag_bad", "type": "vless", "server": "2.2.2.2", "server_port": 443},
+            {"tag": "us_ok", "type": "vless", "server": "3.3.3.3", "server_port": 443},
+        ]}
+        geo = {
+            "vless|1.1.1.1|443": {"cc": "HK", "tls_ok": True, "gemini": "ok", "google_host": "www.google.com"},
+            "vless|2.2.2.2|443": {"cc": "US", "tls_ok": True, "gemini": "ok", "ag": "400", "google_host": "www.google.com"},
+            "vless|3.3.3.3|443": {"cc": "US", "tls_ok": True, "gemini": "ok", "ag": "401", "google_host": "www.google.com"},
+        }
+        tag, sc = pick_pin.pick(geo, cfg)
+        self.assertEqual(tag, "us_ok")
+        self.assertEqual(sc, 8)
+
+
 if __name__ == "__main__":
     unittest.main()
