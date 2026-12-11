@@ -297,10 +297,20 @@ for o in cfg.get("outbounds", []):
         s += 1
     score[o["tag"]] = s
 tags_sub = [o["tag"] for o in cfg.get("outbounds", []) if o.get("server") and o.get("tag") not in ("my-hysteria2", "cf")]
+by_tag = {o["tag"]: o for o in cfg.get("outbounds", []) if o.get("server")}
+try:
+    prev_pin = open("/etc/sing-box/pinned_node").read().strip()
+except OSError:
+    prev_pin = ""
 eligible = [t for t in tags_sub if score.get(t, -1) >= 4]
+ag_eligible = [
+    t for t in eligible
+    if str((geo.get(gkey(by_tag[t])) or {}).get("ag") or "") in ("200", "401", "ok")
+]
+pool = ag_eligible or eligible
 best = ""
-if eligible:
-    best = sorted(eligible, key=lambda t: (-score[t], tags.index(t)))[0]
+if pool:
+    best = prev_pin if prev_pin in pool else sorted(pool, key=lambda t: (-score[t], tags.index(t)))[0]
 else:
     any_score = {}
     for o in cfg.get("outbounds", []):
