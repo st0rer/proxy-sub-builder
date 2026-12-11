@@ -107,16 +107,16 @@ def fetch(url, stealth=False):
                 pass
         try:
             from scrapling.fetchers import Fetcher
-            page = Fetcher.get(url, impersonate="chrome", stealthy_headers=True, timeout=25)
+            page = Fetcher.get(url, impersonate="chrome", stealthy_headers=True, timeout=12)
             return page.html_content
         except Exception:
             pass
 
     # 2. Локальный микросервис Scrapling Fastfetch (127.0.0.1:11236)
     try:
-        req_payload = json.dumps({"url": url, "f": "raw", "mode": "browser" if stealth else "static", "timeout": 20}).encode()
+        req_payload = json.dumps({"url": url, "f": "raw", "mode": "browser" if stealth else "static", "timeout": 12}).encode()
         req = urllib.request.Request("http://127.0.0.1:11236/md", data=req_payload, headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=25) as resp:
+        with urllib.request.urlopen(req, timeout=12) as resp:
             data = json.loads(resp.read().decode())
             if data.get("success") and data.get("markdown"):
                 return data["markdown"]
