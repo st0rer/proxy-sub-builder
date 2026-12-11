@@ -52,6 +52,7 @@ fi
 # 2. Фаза 1: генерация полного конфига
 export SINGBOX_SOURCE="$SRC"
 export SINGBOX_CONFIG="$FULL_CFG"
+export SINGBOX_BENCH=1
 export SINGBOX_CF_NODE="$CF_NODE_FILE"
 export SINGBOX_TUN_DEV="$TUN_DEV"
 export SINGBOX_TUN_MTU="$TUN_MTU"
