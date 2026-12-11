@@ -301,11 +301,36 @@ eligible = [t for t in tags_sub if score.get(t, -1) >= 4]
 best = ""
 if eligible:
     best = sorted(eligible, key=lambda t: (-score[t], tags.index(t)))[0]
+else:
+    any_score = {}
+    for o in cfg.get("outbounds", []):
+        t = o.get("tag")
+        if t not in tags_sub:
+            continue
+        g = geo.get(gkey(o)) or {}
+        if (g.get("cc") or "").upper() in {"RU", "BY", "IR", "KP"}:
+            continue
+        s = 0
+        if g.get("tls_ok"): s += 4
+        if (g.get("gemini") or "") == "ok": s += 2
+        if str(g.get("ag") or "") in ("200", "401"): s += 2
+        if str(g.get("rt")) in ("200", "301", "302"): s += 1
+        if s >= 4:
+            any_score[t] = s
+    if any_score:
+        best = sorted(any_score, key=lambda t: (-any_score[t], tags.index(t)))[0]
+        score[best] = any_score[best]
 if best:
     open("/etc/sing-box/pinned_node", "w").write(best + "\n")
     for sel in cfg.get("outbounds", []):
-        if sel.get("type") == "selector" and best in (sel.get("outbounds") or []):
-            sel["default"] = best
+        if sel.get("type") == "selector":
+            outs = sel.get("outbounds") or []
+            if best in outs:
+                sel["default"] = best
+            elif sel.get("tag") == "gcp" and "gcp-auto" in outs:
+                sel["default"] = "gcp-auto"
+            elif sel.get("tag") == "video" and "video-auto" in outs:
+                sel["default"] = "video-auto"
     json.dump(cfg, open(tgt, "w"), ensure_ascii=False, indent=4)
     print(f"  pinned: {best} (score {score[best]})")
 else:
