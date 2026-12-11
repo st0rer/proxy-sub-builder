@@ -57,7 +57,7 @@ curl -s -o /dev/null --max-time 6 https://api.github.com/rate_limit && gh_ok=1
   # но регулярно постятся в телеграм-каналах: берём публичные превью t.me/s/
   timeout 600 python3 "$B/discover_channels.py" --search \
     || echo "discover_channels failed (не критично)"
-  TG_MAX_SEC=140 timeout 180 python3 "$B/tg_scrape.py" 220 \
+  TG_MAX_SEC=140 timeout 220 python3 "$B/tg_scrape.py" 220 \
     || echo "tg_scrape failed (не критично)"
 
   python3 "$S/scan_any.py" collect   || echo "collect failed"
