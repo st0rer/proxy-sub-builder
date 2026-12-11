@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Тесты гейта локализации Google, выбора пин-ноды и пула надёжных нод."""
+import subprocess
+import json
+import tempfile
 import importlib.util
 import os
 import sys
@@ -163,6 +166,22 @@ class TestReliablePool(unittest.TestCase):
         self.assertEqual(tag, "us_ok")
         self.assertEqual(sc, 8)
 
+
+
+    def test_bench_mode_no_gcp_rule(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, 'nodes.txt')
+            cfg_p = os.path.join(td, 'cfg.json')
+            open(src, 'w').write(
+                'vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?type=tcp#US\n'
+            )
+            env = {**os.environ, 'SINGBOX_SOURCE': src, 'SINGBOX_CONFIG': cfg_p,
+                   'SINGBOX_NO_OWN': '1', 'SINGBOX_MODE': 'socks', 'SINGBOX_BENCH': '1'}
+            subprocess.check_call([sys.executable, os.path.join(ROOT, 'scripts', 'sbgen.py')], env=env)
+            cfg = json.load(open(cfg_p))
+            outs = [r.get('outbound') for r in cfg['route']['rules']]
+            self.assertNotIn('gcp', outs)
+            self.assertNotIn('video', outs)
 
 if __name__ == "__main__":
     unittest.main()

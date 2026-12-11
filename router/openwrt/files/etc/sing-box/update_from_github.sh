@@ -82,6 +82,7 @@ if ! SINGBOX_SOURCE="$SRC" \
      SINGBOX_CF_NODE="$CF_NODE" \
      SINGBOX_MODE=socks \
      SINGBOX_NO_OWN=1 \
+     SINGBOX_BENCH=1 \
      SINGBOX_SOCKS_PORT="$BENCH_SOCKS_PORT" \
      SINGBOX_CLASH_PORT="$BENCH_CLASH_PORT" \
      python3 "$SBGEN" >/dev/null; then
@@ -119,6 +120,10 @@ import json, subprocess, sys
 
 full_path, geo_path, clash_port, socks_port = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 cfg = json.load(open(full_path))
+# Гарантия чистого замера каждой ноды: google/video не должны уходить в gcp/video поверх proxy
+if cfg.get("route", {}).get("rules"):
+    cfg["route"] = {"final": "proxy", "auto_detect_interface": True}
+    open(full_path, "w").write(json.dumps(cfg))
 nodes = [o for o in cfg.get("outbounds", []) if o.get("server")]
 geo = {}
 for n in nodes:
@@ -135,7 +140,7 @@ for n in nodes:
     if sw != "204":
         geo[key] = {"cc": "", "err": "switch_failed"}
         continue
-    body = subprocess.run(["curl", "-s", "-m", "8", "--socks5-hostname", f"127.0.0.1:{socks_port}",
+    body = subprocess.run(["curl", "-4", "-s", "-m", "10", "--socks5-hostname", f"127.0.0.1:{socks_port}",
                            "http://ip-api.com/json/?fields=status,countryCode,isp,query"],
                           capture_output=True, text=True).stdout
     try:
@@ -145,7 +150,7 @@ for n in nodes:
     except Exception:
         geo[key] = {"cc": "", "err": "no_answer"}
         continue
-    hdr = subprocess.run(["curl", "-s", "-I", "-m", "8", "--socks5-hostname", f"127.0.0.1:{socks_port}",
+    hdr = subprocess.run(["curl", "-4", "-s", "-I", "-m", "10", "--socks5-hostname", f"127.0.0.1:{socks_port}",
                           "-D", "-", "-o", "/dev/null", "https://gemini.google.com/app"],
                          capture_output=True, text=True).stdout
     code, loc = "", ""
@@ -159,23 +164,23 @@ for n in nodes:
     # HEAD на gemini.google.com/app Google отдаёт то 200, то 204 — оба варианта «отдаёт»,
     # иначе живые ноды вылетают из пула как gemini=204 (проверено 11.12.2026)
     geo[key]["gemini"] = "ok" if code in ("200", "204") else ("sorry" if "sorry" in loc else (code or "no_resp"))
-    r_tg = subprocess.run(["curl", "-s", "-m", "8", "--socks5-hostname", f"127.0.0.1:{socks_port}", "-o", "/dev/null", "-w", "%{http_code}", "https://web.telegram.org/"], capture_output=True, text=True)
-    r_tga = subprocess.run(["curl", "-s", "-m", "8", "--socks5-hostname", f"127.0.0.1:{socks_port}", "-o", "/dev/null", "-w", "%{http_code}", "https://api.telegram.org/"], capture_output=True, text=True)
+    r_tg = subprocess.run(["curl", "-4", "-s", "-m", "10", "--socks5-hostname", f"127.0.0.1:{socks_port}", "-o", "/dev/null", "-w", "%{http_code}", "https://web.telegram.org/"], capture_output=True, text=True)
+    r_tga = subprocess.run(["curl", "-4", "-s", "-m", "10", "--socks5-hostname", f"127.0.0.1:{socks_port}", "-o", "/dev/null", "-w", "%{http_code}", "https://api.telegram.org/"], capture_output=True, text=True)
     r_rt = subprocess.run(["curl", "-s", "-m", "12", "--socks5-hostname", f"127.0.0.1:{socks_port}", "-o", "/dev/null", "-w", "%{http_code}", "https://rutracker.org/forum/index.php"], capture_output=True, text=True)
-    r_16k = subprocess.run(["curl", "-s", "-m", "8", "--socks5-hostname", f"127.0.0.1:{socks_port}", "-o", "/dev/null", "-w", "%{http_code}:%{size_download}", "https://speed.cloudflare.com/__down?bytes=16384"], capture_output=True, text=True)
+    r_16k = subprocess.run(["curl", "-4", "-s", "-m", "10", "--socks5-hostname", f"127.0.0.1:{socks_port}", "-o", "/dev/null", "-w", "%{http_code}:%{size_download}", "https://speed.cloudflare.com/__down?bytes=16384"], capture_output=True, text=True)
     c16, _, sz16 = r_16k.stdout.strip().partition(":")
     geo[key]["tg"] = r_tg.stdout.strip() or f"rc{r_tg.returncode}"
     geo[key]["tg_api"] = r_tga.stdout.strip() or f"rc{r_tga.returncode}"
     geo[key]["rt"] = r_rt.stdout.strip() or f"rc{r_rt.returncode}"
     geo[key]["b16k"] = r_16k.stdout.strip() or f"rc{r_16k.returncode}"
-    r_ag = subprocess.run(["curl", "-s", "-m", "7", "--socks5-hostname", f"127.0.0.1:{socks_port}",
+    r_ag = subprocess.run(["curl", "-4", "-s", "-m", "10", "--socks5-hostname", f"127.0.0.1:{socks_port}",
                            "-X", "POST", "-H", "Content-Type: application/json", "-d", "{}",
                            "-o", "/dev/null", "-w", "%{http_code}",
                            "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"],
                           capture_output=True, text=True)
     ag_code = r_ag.stdout.strip() or f"rc{r_ag.returncode}"
     geo[key]["ag"] = ag_code
-    r_g = subprocess.run(["curl", "-s", "-L", "-m", "10", "--socks5-hostname", f"127.0.0.1:{socks_port}",
+    r_g = subprocess.run(["curl", "-4", "-s", "-L", "-m", "10", "--socks5-hostname", f"127.0.0.1:{socks_port}",
                           "-o", "/dev/null", "-w", "%{url_effective}", "https://www.google.com/"],
                          capture_output=True, text=True)
     g_host = (r_g.stdout.strip().split("://", 1)[-1].split("/", 1)[0] or "").lower()
@@ -221,10 +226,26 @@ if ! SINGBOX_SOURCE="$SRC" \
     log "ОШИБКА: sbgen упал на фильтрации"
     exit 1
 fi
+SUB_COUNT=$(python3 -c "import json;c=json.load(open('$FILT'));print(sum(1 for o in c.get('outbounds',[]) if o.get('server') and o.get('tag') not in ('my-hysteria2','cf')))" 2>/dev/null || echo 0)
 COUNT=$(python3 -c "import json;c=json.load(open('$FILT'));print(sum(1 for o in c.get('outbounds',[]) if o.get('server')))" 2>/dev/null || echo 0)
-log "нод после фильтра: $COUNT"
-if [ "$COUNT" -lt 4 ]; then
-    log "ОШИБКА: после фильтра осталось $COUNT нод — оставляю прежний конфиг"
+log "нод после фильтра (--require-gemini): всего=$COUNT подписки=$SUB_COUNT"
+if [ "$SUB_COUNT" -lt 2 ]; then
+    FILT_STRICT="$SCRATCH/config.strict_noreq.json"
+    if SINGBOX_SOURCE="$SRC" SINGBOX_CONFIG="$FILT_STRICT" SINGBOX_CF_NODE="$CF_NODE" \
+       python3 "$SBGEN" --geo "$GEO" --exclude RU --strict >/dev/null 2>&1; then
+        SUB2=$(python3 -c "import json;c=json.load(open('$FILT_STRICT'));print(sum(1 for o in c.get('outbounds',[]) if o.get('server') and o.get('tag') not in ('my-hysteria2','cf')))" 2>/dev/null || echo 0)
+        if [ "$SUB2" -gt "$SUB_COUNT" ]; then
+            mv "$FILT_STRICT" "$FILT"
+            SUB_COUNT="$SUB2"
+            COUNT=$(python3 -c "import json;c=json.load(open('$FILT'));print(sum(1 for o in c.get('outbounds',[]) if o.get('server')))" 2>/dev/null || echo 0)
+            log "смягчён до --strict (без --require-gemini, gcp остаётся строгим): всего=$COUNT подписки=$SUB_COUNT"
+        else
+            rm -f "$FILT_STRICT"
+        fi
+    fi
+fi
+if [ "$SUB_COUNT" -lt 1 ]; then
+    log "ОШИБКА: после фильтра осталось $SUB_COUNT нод подписки — оставляю прежний конфиг"
     exit 1
 fi
 if ! sing-box check -c "$FILT" >/dev/null 2>&1; then
@@ -275,7 +296,8 @@ for o in cfg.get("outbounds", []):
     if str(g.get("rt")) in ("200", "301", "302"):
         s += 1
     score[o["tag"]] = s
-eligible = [t for t in tags if score.get(t, -1) >= 4]
+tags_sub = [o["tag"] for o in cfg.get("outbounds", []) if o.get("server") and o.get("tag") not in ("my-hysteria2", "cf")]
+eligible = [t for t in tags_sub if score.get(t, -1) >= 4]
 best = ""
 if eligible:
     best = sorted(eligible, key=lambda t: (-score[t], tags.index(t)))[0]
