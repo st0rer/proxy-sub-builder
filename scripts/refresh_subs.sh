@@ -49,11 +49,8 @@ curl -s -o /dev/null --max-time 6 https://api.github.com/rate_limit && gh_ok=1
 
   # сайты-каталоги ключей: их нет в GitHub-списках, часть отдаёт ссылки только в HTML.
   # vpnkeys.me перепроверяет ключи каждые 60 с — выход живыми там 8/12 против 1/4 у GitHub.
-  timeout 600 $PY_SCRAPLING "$B/scrape_web.py" \
-    "https://vpnkeys.me/" "https://vpnkeys.me/klyuchi/vless/" \
-    "https://vpnkeys.me/country/de/" "https://vpnkeys.me/country/nl/" \
-    "https://vpnkeys.me/country/fi/" "https://vpnkeys.me/country/se/" \
-    "https://vpnkeys.me/country/us/" "https://t.me/s/outlineOpenKey" \
+  timeout 180 $PY_SCRAPLING "$B/scrape_web.py" \
+    "https://vpnkeys.me/" "https://t.me/s/outlineOpenKey" \
     || echo "scrape failed (не критично: списки GitHub остаются)"
 
   # редкие протоколы (anytls/tuic/hysteria v1) почти не встречаются в GitHub-списках,
@@ -65,7 +62,7 @@ curl -s -o /dev/null --max-time 6 https://api.github.com/rate_limit && gh_ok=1
 
   python3 "$S/scan_any.py" collect   || echo "collect failed"
   python3 "$S/scan_any.py" latency   || echo "latency failed"
-  python3 "$S/scan_any.py" verify 360 || echo "verify failed"
+  python3 "$S/scan_any.py" verify 500 || echo "verify failed"
   python3 "$S/scan_any.py" clean     || echo "clean failed"
 
   out=$(SUB_MIN_SPEED=${SUB_MIN_SPEED:-0.03} python3 "$B/publish_sub.py" 2>&1); rc=$?

@@ -1187,7 +1187,7 @@ def latency(n_vless=1400):
                 check_tls=do_tls,
                 tcp_timeout=float(os.environ.get("SCAN_PRE_TCP_TIMEOUT", "1.8")),
                 tls_timeout=float(os.environ.get("SCAN_PRE_TLS_TIMEOUT", "2.6")),
-                concurrency=int(os.environ.get("SCAN_PRE_CONC", "384")),
+                concurrency=int(os.environ.get("SCAN_PRE_CONC", "512")),
             )
             print(f"Async TCP+TLS предфильтр: {len(kept)}/{len(tcp_links)} за {time.time()-t_pre:.1f}s", flush=True)
             return kept
@@ -1210,8 +1210,8 @@ def latency(n_vless=1400):
     if only:
         cand = links
     elif runner == run_chunk_sb:
-        eff_vless = max(n_vless * 2, 2600) if use_native_probe else n_vless
-        per_tcp = max(1200 if use_native_probe else 800, int(eff_vless * 0.65))
+        eff_vless = max(n_vless * 3, 5200) if use_native_probe else n_vless
+        per_tcp = max(2600 if use_native_probe else 800, int(eff_vless * 0.80))
         sibs = _live_sibling_boost(links, recently_tested, limit=250)
         if sibs:
             print(f"усиление пула: +{len(sibs)} непроверенных родственников живых панелей (<24ч)", flush=True)
@@ -1224,9 +1224,10 @@ def latency(n_vless=1400):
             for b in buckets:
                 if idx_b < len(b) and b[idx_b] not in sib_set:
                     tcp_raw.append(b[idx_b])
+        tcp_raw = diverse_cap(tcp_raw, per_addr=1, per_net=3)
         precheck_pool = list(tcp_raw)
         tls_live = _fast_precheck(tcp_raw)
-        cand = hy2 + rare + tls_live[:max(eff_vless, 2600 if use_native_probe else 1400)]
+        cand = diverse_cap(hy2 + rare + tls_live, per_addr=1, per_net=3)[:max(eff_vless, 5200 if use_native_probe else 1400)]
     else:
         cand = hy2 + rare + bx[:per] + bg[:per] + bw[:per] + br[:per] + bo[:per] + tjs
     print(f"RAM {RAM_MB} МБ -> чанк {CHUNK}, верификация {VERIFY_BATCH} нод "
@@ -1248,8 +1249,8 @@ def latency(n_vless=1400):
                 nodes,
                 probe_bin=SB_PROBE,
                 mode="latency",
-                par=int(os.environ.get("SCAN_PROBE_PAR", "96")),
-                timeout=int(os.environ.get("SCAN_PROBE_TIMEOUT", "5")),
+                par=int(os.environ.get("SCAN_PROBE_PAR", "128")),
+                timeout=int(os.environ.get("SCAN_PROBE_TIMEOUT", "4")),
                 tries=int(os.environ.get("SCAN_PROBE_TRIES", "2")),
                 check_16k=False,
                 ip=False,
@@ -1379,7 +1380,7 @@ def _mem_avail_mb():
 RAM_MB = _mem_avail_mb()
 VERIFY_IP_PAR = int(os.environ.get("VERIFY_IP_PAR", "48" if RAM_MB > 1500 else "24" if RAM_MB > 900 else "12"))
 VERIFY_SPEED_PAR = int(os.environ.get("VERIFY_SPEED_PAR", "6" if RAM_MB > 1500 else "4" if RAM_MB > 900 else "2"))
-VERIFY_BATCH = int(os.environ.get("VERIFY_BATCH", "120" if RAM_MB > 1500 else "60" if RAM_MB > 900 else "30"))
+VERIFY_BATCH = int(os.environ.get("VERIFY_BATCH", "180" if RAM_MB > 1500 else "80" if RAM_MB > 900 else "40"))
 CHUNK = 350 if RAM_MB > 1500 else 200 if RAM_MB > 900 else 120
 
 
@@ -1637,16 +1638,22 @@ def _resolve_and_filter_ips(ips, geo_cache, skip_ccs, max_per_exit):
             for ip, g in zip(missing, ex.map(lambda x: _geo(x), missing)):
                 if g.get("cc") and g["cc"] != "??":
                     geo_cache[ip] = {**g, "ts": int(time.time())}
-    live, skipped_ru, skipped_dup, cnt = [], 0, 0, {}
+    max_per_net24 = int(os.environ.get("MAX_PER_EXIT_NET24", "2"))
+    live, skipped_ru, skipped_dup, cnt, net_cnt = [], 0, 0, {}, {}
     for t, ip in ips.items():
         g = _geo(ip, geo_cache)
         if g["cc"] in skip_ccs:
             skipped_ru += 1
             continue
-        if max_per_exit > 0 and cnt.get(ip, 0) >= max_per_exit:
+        parts = ip.split(".")
+        net24 = ".".join(parts[:3]) if len(parts) == 4 and all(x.isdigit() for x in parts) else ip
+        if (max_per_exit > 0 and cnt.get(ip, 0) >= max_per_exit) or (
+            max_per_net24 > 0 and net_cnt.get(net24, 0) >= max_per_net24
+        ):
             skipped_dup += 1
             continue
         cnt[ip] = cnt.get(ip, 0) + 1
+        net_cnt[net24] = net_cnt.get(net24, 0) + 1
         live.append((t, ip, g))
     if skipped_ru or skipped_dup:
         print(f"  фильтр до замера скорости: -RU/skip={skipped_ru}, -дубли_IP={skipped_dup}, в замер={len(live)}", flush=True)
@@ -1665,8 +1672,8 @@ def _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv):
         nodes,
         probe_bin=SB_PROBE,
         mode="verify",
-        par=int(os.environ.get("VERIFY_PROBE_PAR", "64")),
-        timeout=int(os.environ.get("VERIFY_PROBE_TIMEOUT", "7")),
+        par=int(os.environ.get("VERIFY_PROBE_PAR", "80")),
+        timeout=int(os.environ.get("VERIFY_PROBE_TIMEOUT", "6")),
         tries=int(os.environ.get("VERIFY_PROBE_TRIES", "2")),
         check_16k=True,
         ip=True,
@@ -1841,15 +1848,25 @@ def verify(n=45):
     rest = sorted([kv for kv in alive.items() if not is_h2(kv[0])], key=lambda kv: kv[1])
     quota = n if not rest else max(n // 2, int(n * 0.5))
 
-    def pick(cands, budget, per_addr=2):
-        """Сначала по одному-два конфига с адреса, остальное — как добор."""
-        out, seen, spare = [], {}, []
+    def _net_of(link):
+        a = _host_of(link)
+        if not a:
+            return None
+        h = a[0]
+        parts = h.split(".")
+        return ".".join(parts[:3]) if len(parts) == 4 and all(x.isdigit() for x in parts) else h
+
+    def pick(cands, budget, per_addr=1, per_net=2):
+        # Балансируем /24 подсети: фермы из одной подсети не выедают слоты верификации
+        out, seen, seen_net, spare = [], {}, {}, []
         for link, d in cands:
             a = _host_of(link)
             if not a:
                 continue
-            if seen.get(a, 0) < per_addr:
+            n24 = _net_of(link)
+            if seen.get(a, 0) < per_addr and seen_net.get(n24, 0) < per_net:
                 seen[a] = seen.get(a, 0) + 1
+                seen_net[n24] = seen_net.get(n24, 0) + 1
                 out.append((link, d))
                 if len(out) >= budget:
                     return out
@@ -1858,7 +1875,10 @@ def verify(n=45):
         for link, d in spare:
             if len(out) >= budget:
                 break
-            out.append((link, d))
+            n24 = _net_of(link)
+            if seen_net.get(n24, 0) < per_net * 2:
+                seen_net[n24] = seen_net.get(n24, 0) + 1
+                out.append((link, d))
         return out
 
     top_h2 = pick(h2, quota)
@@ -1879,11 +1899,19 @@ def verify(n=45):
     def _hist_ts(v):
         return float(v.get("ts", 0)) if isinstance(v, dict) else float(v or 0)
 
-    stale = sorted(((_hist_ts(v), l) for l, v in hist.items()
-                    if now - _hist_ts(v) > STALE_H * 3600 and l not in chosen),
-                   key=lambda x: x[0])
+    # В первую очередь перепроверяем быстрые ноды; фермы с speed=0.00 больше не крутим по кругу
+    stale = sorted(
+        (
+            (-(float(v.get("speed") or 0.0) if isinstance(v, dict) else 0.0), _hist_ts(v), l)
+            for l, v in hist.items()
+            if now - _hist_ts(v) > STALE_H * 3600
+            and l not in chosen
+            and (not isinstance(v, dict) or float(v.get("speed") or 0.0) >= 0.03 or int(v.get("runs_ok") or 0) == 0)
+        ),
+        key=lambda x: (x[0], x[1]),
+    )
     budget_stale = max(6, min(80, int(n * 0.25)))
-    stale_picked = [l for _ts, l in stale[:budget_stale]]
+    stale_picked = [l for _sp, _ts, l in stale[:budget_stale]]
     for l in stale_picked:
         top.append((l, 0))
     if os.environ.get("VERIFY_SEQ", "") == "1":
@@ -1905,8 +1933,8 @@ def verify(n=45):
     for l in tested_links:
         prev = hist.get(l)
         prev_d = prev if isinstance(prev, dict) else ({"ts": prev, "runs_ok": 1, "runs_total": 1, "consecutive_fails": 0} if prev else {})
-        if l in ok_by_link:
-            v = ok_by_link[l]
+        v = ok_by_link.get(l)
+        if v and (not v.get("speed_measured", True) or float(v.get("speed_MBps") or 0.0) >= 0.03):
             hist[l] = {
                 "ts": now,
                 "cc": v.get("cc") or "??",

@@ -218,5 +218,39 @@ class TestReliablePool(unittest.TestCase):
             self.assertIn("vles-1", gcp["outbounds"])
             self.assertNotIn("vles-0", gcp["outbounds"])
 
+
+    def test_exit_net24_cap_and_gist_nonempty(self):
+        import scan_any as sa
+        import publish_pub as pp
+        from unittest.mock import patch
+        ips = {f"v{i}": f"163.123.193.{i}" for i in range(1, 7)}
+        ips["v99"] = "185.44.66.12"
+        geo = {ip: {"cc": "DE", "city": "Frankfurt", "isp": "Tempest"} for ip in ips.values()}
+        with patch.dict(os.environ, {"MAX_PER_EXIT_NET24": "2"}):
+            live = sa._resolve_and_filter_ips(ips, geo, set(), max_per_exit=2)
+        net24_counts = {}
+        for _, ip, _ in live:
+            n24 = ".".join(ip.split(".")[:3])
+            net24_counts[n24] = net24_counts.get(n24, 0) + 1
+        self.assertEqual(net24_counts.get("163.123.193"), 2)
+        self.assertEqual(net24_counts.get("185.44.66"), 1)
+
+        seen_bodies = []
+        def fake_api(method, path, body=None, raw=False, kind="repo"):
+            if method in ("PATCH", "POST") and "/gists" in path:
+                seen_bodies.append(body)
+                return {"id": "gid1"}
+            if method == "GET" and "/gists/" in path:
+                return {"files": {"nodes.txt": {"content": "vless://1@1.1.1.1:443"}}}
+            return {"login": "st0rer"}
+        with patch.object(pp, "payload", return_value={"nodes.txt": "vless://1@1.1.1.1:443", "hy2.txt": ""}), \
+             patch.object(pp, "api", side_effect=fake_api), \
+             patch.object(pp.os.path, "exists", return_value=False), \
+             patch("builtins.open", create=True), \
+             patch.object(pp.os, "chmod"):
+            pp.to_gist()
+        self.assertIn("nodes.txt", seen_bodies[0]["files"])
+        self.assertNotIn("hy2.txt", seen_bodies[0]["files"])
+
 if __name__ == "__main__":
     unittest.main()
