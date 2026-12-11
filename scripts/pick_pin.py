@@ -84,12 +84,18 @@ def pick(geo, cfg, min_score=4, prev=""):
         tag = ob.get("tag")
         tags.append(tag)
         scores[tag] = score(geo.get(node_key(ob)), ob=ob)
+    by_tag = {ob.get("tag"): ob for ob in cfg.get("outbounds", []) if ob.get("server")}
     eligible = [t for t in tags if scores.get(t, -1) >= min_score]
     if not eligible:
         return "", -1
-    if prev and prev in eligible:
+    ag_eligible = [
+        t for t in eligible
+        if str((geo.get(node_key(by_tag[t])) or {}).get("ag") or "") in ("200", "401", "ok")
+    ]
+    pool = ag_eligible or eligible
+    if prev and prev in pool:
         return prev, scores[prev]
-    best = sorted(eligible, key=lambda t: (-scores[t], tags.index(t)))[0]
+    best = sorted(pool, key=lambda t: (-scores[t], tags.index(t)))[0]
     return best, scores[best]
 
 

@@ -560,6 +560,7 @@ def main():
         # gemini=ok: страну и хостера фильтруем отдельно.
         NOT_GCP_CC = {"RU", "BY", "HK", "CN", "IR", "KP"}
         NOT_GCP_HOST = ("m247", "my-fade")
+        gcp_ag_ok, gcp_fallback = [], []
         for ob in out:
             g = geo.get(key_of(ob), {})
             if g.get("gemini") != "ok":
@@ -574,7 +575,11 @@ def main():
             if google_bad(g):
                 dropped["google"] = dropped.get("google", 0) + 1
                 continue
-            gcp_pool.append(ob["tag"])
+            if str(g.get("ag") or "") in ("200", "401", "ok"):
+                gcp_ag_ok.append(ob["tag"])
+            else:
+                gcp_fallback.append(ob["tag"])
+        gcp_pool = gcp_ag_ok or gcp_fallback
     if not gcp_pool:
         gcp_pool = [t for t in tags if t != "cf"]
 
