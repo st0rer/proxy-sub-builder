@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -51,6 +52,9 @@ type ProbeResult struct {
 	IP            string  `json:"ip,omitempty"`
 	CC            string  `json:"cc,omitempty"`
 	Gemini        string  `json:"gemini,omitempty"`
+	TgOK          bool    `json:"tg_ok,omitempty"`
+	RtOK          bool    `json:"rt_ok,omitempty"`
+	TlsMITM       bool    `json:"tls_mitm,omitempty"`
 	Stage         string  `json:"stage,omitempty"`
 	Reason        string  `json:"reason,omitempty"`
 	BytesUsed     int64   `json:"bytes_used,omitempty"`
@@ -426,6 +430,61 @@ func checkGemini(ctx context.Context, client *http.Client, timeout time.Duration
 	return fmt.Sprintf("http-%d", gresp.StatusCode)
 }
 
+func isTLSValidationErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ce x509.CertificateInvalidError
+	var ue x509.UnknownAuthorityError
+	var he x509.HostnameError
+	if errors.As(err, &ce) || errors.As(err, &ue) || errors.As(err, &he) {
+		return true
+	}
+	s := err.Error()
+	return strings.Contains(s, "x509:")
+}
+
+func probeSiteNoRedirect(ctx context.Context, tr http.RoundTripper, targetURL string, timeout time.Duration) (bool, bool) {
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	c := &http.Client{
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, _ := http.NewRequestWithContext(cctx, http.MethodGet, targetURL, nil)
+	setBrowserHeaders(req)
+	resp, err := c.Do(req)
+	if err != nil {
+		return false, isTLSValidationErr(err)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+	resp.Body.Close()
+	switch resp.StatusCode {
+	case 200, 301, 302, 303, 307, 308:
+		return true, false
+	default:
+		return false, false
+	}
+}
+
+func checkTLSSites(ctx context.Context, client *http.Client, timeout time.Duration) (bool, bool, bool) {
+	var wg sync.WaitGroup
+	var tgOK, rtOK, tgMITM, rtMITM bool
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		tgOK, tgMITM = probeSiteNoRedirect(ctx, client.Transport, "https://api.telegram.org/", timeout)
+	}()
+	go func() {
+		defer wg.Done()
+		rtOK, rtMITM = probeSiteNoRedirect(ctx, client.Transport, "https://rutracker.org/forum/index.php", timeout)
+	}()
+	wg.Wait()
+	return tgOK, rtOK, (tgMITM || rtMITM)
+}
+
 func measureSpeedOnce(ctx context.Context, client *http.Client, speedURL string, timeout time.Duration) (float64, int) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -471,6 +530,7 @@ func main() {
 	check16k := flag.Bool("check-16k", true, "verify 16KB body download")
 	needIP := flag.Bool("ip", true, "probe exit IP and CF trace CC")
 	needGemini := flag.Bool("gemini", false, "probe Gemini/Antigravity gate")
+	tlsCheck := flag.Bool("tls-check", false, "probe Telegram/RuTracker TLS integrity")
 	speedTop := flag.Int("speed-top", 25, "measure download speed for top N alive nodes (0 = skip)")
 	speedPar := flag.Int("speed-par", 6, "speed download concurrency")
 	speedBytes := flag.Int("speed-bytes", 1048576, "speed download size in bytes")
@@ -607,7 +667,7 @@ func main() {
 				results[i].Stage = stage
 				results[i].Reason = ""
 
-				if *mode != "latency" && (*needIP || *needGemini) {
+				if *mode != "latency" && (*needIP || *needGemini || *tlsCheck) {
 					var inner sync.WaitGroup
 					if *needIP {
 						inner.Add(1)
@@ -623,6 +683,16 @@ func main() {
 						go func() {
 							defer inner.Done()
 							results[i].Gemini = checkGemini(baseCtx, client, passTmo+2*time.Second)
+						}()
+					}
+					if *tlsCheck {
+						inner.Add(1)
+						go func() {
+							defer inner.Done()
+							tg, rt, mitm := checkTLSSites(baseCtx, client, passTmo+2*time.Second)
+							results[i].TgOK = tg
+							results[i].RtOK = rt
+							results[i].TlsMITM = mitm
 						}()
 					}
 					inner.Wait()

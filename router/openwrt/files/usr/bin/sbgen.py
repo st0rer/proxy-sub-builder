@@ -367,7 +367,7 @@ def main():
             geo = json.load(f)
 
     out, tags, by_key = [], [], {}
-    dropped = {"dup": 0, "geo": 0, "dead": 0, "parse": 0, "gemini": 0}
+    dropped = {"dup": 0, "geo": 0, "dead": 0, "parse": 0, "gemini": 0, "tls": 0}
     for line in load_lines(src_path):
         scheme = line.split("://", 1)[0].lower()
         try:
@@ -416,6 +416,9 @@ def main():
                 continue
             # ноды, которые Google/Gemini реально не отдают (403 = страна не поддерживается,
             # sorry = анти-бот по датацентровому IP), в пул не берём
+            if strict and g.get("tls_ok") is False:
+                dropped["tls"] = dropped.get("tls", 0) + 1
+                continue
             if req_gemini and g.get("gemini") != "ok":
                 dropped["gemini"] = dropped.get("gemini", 0) + 1
                 continue
@@ -595,7 +598,7 @@ def main():
         "endpoints": endpoints,
         "outbounds": own + out + [
             {"type": "urltest", "tag": "auto", "outbounds": auto_outbounds,
-             "url": "https://www.gstatic.com/generate_204",
+             "url": os.environ.get("SB_AUTO_URL", "https://api.telegram.org/"),
              "interval": "3m", "tolerance": 60, "idle_timeout": "30m",
              "interrupt_exist_connections": False},
             {"type": "urltest", "tag": "video-auto", "outbounds": video_candidates,
@@ -651,7 +654,7 @@ def main():
           f"google-set -> gcp ({len(GCP_DOMAINS)} доменов), "
           f"фон Google минус воркер ({len(GCP_BYPASS)}), остальное -> proxy(auto)")
     print(f"dropped: dup={dropped['dup']} geo={dropped['geo']} dead={dropped['dead']} "
-          f"gemini={dropped['gemini']} parse={dropped['parse']}")
+          f"tls={dropped.get('tls', 0)} gemini={dropped['gemini']} parse={dropped['parse']}")
 
 
 if __name__ == "__main__":
