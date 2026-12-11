@@ -292,7 +292,7 @@ def fetch_sub_links(url, timeout=8):
     return extract(text)
 
 
-def scan_channel(name, cursor, depth, fetched_subs=None):
+def scan_channel(name, cursor, depth, fetched_subs=None, deadline=None):
     """Возвращает (ссылки, новый курсор, страниц, упомянутые каналы)."""
     links, seen_ids, pages, mentions = [], [], 0, set()
     before = None
@@ -300,6 +300,8 @@ def scan_channel(name, cursor, depth, fetched_subs=None):
     if fetched_subs is None:
         fetched_subs = {}
     while pages < depth:
+        if deadline and time.time() > deadline:
+            break
         url = f"https://t.me/s/{name}" + (f"?before={before}" if before else "")
         html, _status = fetch(url)
         if first_status is None:
@@ -329,7 +331,9 @@ def scan_channel(name, cursor, depth, fetched_subs=None):
                     if su not in fetched_subs:
                         fetched_subs[su] = int(time.time())
                         to_fetch.append(su)
-        for su in to_fetch:
+        for su in to_fetch[:4]:
+            if deadline and time.time() > deadline:
+                break
             sub_links = fetch_sub_links(su)
             if sub_links:
                 links += sub_links
@@ -370,40 +374,49 @@ def main():
             return (name, [], None, 0, set())
         cursor = state.get(name)
         d = FIRST_DEPTH if cursor is None else depth
-        return (name, *scan_channel(name, cursor, d, fetched_subs))
+        return (name, *scan_channel(name, cursor, d, fetched_subs, deadline=deadline))
 
     all_links, rare, mentions_all, empty = [], [], set(), []
     t0 = time.time()
-    with cf.ThreadPoolExecutor(max_workers=THREADS) as ex:
-        for name, links, new_cursor, _pages, mentions in ex.map(work, names):
-            if new_cursor is not None:
-                state[name] = new_cursor
-            st = stats.get(name, {"runs": 0, "links": 0, "zero_runs": 0})
-            st["runs"] += 1
-            st["links"] += len(links)
-            st["last_links"] = len(links)          # урожай последнего прогона
-            st["zero_runs"] = st["zero_runs"] + 1 if not links else 0
-            if links:
-                st.pop("cooldown_until", None)
-                n_rare = sum(1 for l in links if l.startswith(RARE))
-                if n_rare:
-                    st["rare_links"] = int(st.get("rare_links", 0)) + n_rare
-            else:
-                cap = DEAD_AFTER * 2 if st.get("verified_alive", 0) > 0 else DEAD_AFTER
-                if st["zero_runs"] >= cap:
-                    st["cooldown_until"] = now + 14 * 86400
-            if "__404__" in mentions:
-                mentions.discard("__404__")
-                rejected[name] = now + 30 * 86400  # удаленный канал отсекаем на месяц
-                st["zero_runs"] = 999
-                st["cooldown_until"] = now + 30 * 86400
-            stats[name] = st
-            if links:
-                all_links += links
-                rare += [l for l in links if l.startswith(RARE)]
-            else:
-                empty.append(name)
-            mentions_all |= (mentions - {name.lower()})
+    ex = cf.ThreadPoolExecutor(max_workers=THREADS)
+    try:
+        futs = [ex.submit(work, n) for n in names]
+        try:
+            for fut in cf.as_completed(futs, timeout=max(5, int(deadline - time.time()))):
+                name, links, new_cursor, _pages, mentions = fut.result()
+                if new_cursor is not None:
+                    state[name] = new_cursor
+                st = stats.get(name, {"runs": 0, "links": 0, "zero_runs": 0})
+                st["runs"] += 1
+                st["links"] += len(links)
+                st["last_links"] = len(links)          # урожай последнего прогона
+                st["zero_runs"] = st["zero_runs"] + 1 if not links else 0
+                if links:
+                    st.pop("cooldown_until", None)
+                    n_rare = sum(1 for l in links if l.startswith(RARE))
+                    if n_rare:
+                        st["rare_links"] = int(st.get("rare_links", 0)) + n_rare
+                else:
+                    cap = DEAD_AFTER * 2 if st.get("verified_alive", 0) > 0 else DEAD_AFTER
+                    if st["zero_runs"] >= cap:
+                        st["cooldown_until"] = now + 14 * 86400
+                if "__404__" in mentions:
+                    mentions.discard("__404__")
+                    rejected[name] = now + 30 * 86400  # удаленный канал отсекаем на месяц
+                    st["zero_runs"] = 999
+                    st["cooldown_until"] = now + 30 * 86400
+                stats[name] = st
+                if links:
+                    all_links += links
+                    rare += [l for l in links if l.startswith(RARE)]
+                else:
+                    empty.append(name)
+                mentions_all |= (mentions - {name.lower()})
+
+        except cf.TimeoutError:
+            pass
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
 
     # рост охвата: каналы, упомянутые в постах, проверяем одной страницей
     known = {n.lower() for n in names}
@@ -413,18 +426,26 @@ def main():
     def probe_mention(name):
         if time.time() > deadline:
             return name, 0
-        links, _c, _p, _m = scan_channel(name, None, 1)
+        links, _c, _p, _m = scan_channel(name, None, 1, deadline=deadline)
         return name, len(links)
 
     added, added_links = 0, []
-    if fresh:
-        with cf.ThreadPoolExecutor(max_workers=THREADS) as ex:
-            for name, n in ex.map(probe_mention, fresh):
-                if n:
-                    discovered[name] = {"links": n, "seen": int(time.time())}
-                    added += 1
-                else:
-                    rejected[name] = now
+    if fresh and time.time() < deadline:
+        ex2 = cf.ThreadPoolExecutor(max_workers=THREADS)
+        try:
+            futs2 = [ex2.submit(probe_mention, fn) for fn in fresh]
+            try:
+                for fut in cf.as_completed(futs2, timeout=max(3, int(deadline - time.time()) + 15)):
+                    name, n = fut.result()
+                    if n:
+                        discovered[name] = {"links": n, "seen": int(time.time())}
+                        added += 1
+                    else:
+                        rejected[name] = now
+            except cf.TimeoutError:
+                pass
+        finally:
+            ex2.shutdown(wait=False, cancel_futures=True)
 
     prev_list = [l.strip() for l in open(OUT) if l.strip()] if os.path.exists(OUT) else []
     have = set(prev_list)
