@@ -182,7 +182,7 @@ def to_repo(repo, branch="main", readme=None):
 def to_gist():
     st = json.load(open(STATE)) if os.path.exists(STATE) else {}
     gid = st.get("gist_id", "")
-    gist_files = payload(include_countries=False)
+    gist_files = {k: v for k, v in payload(include_countries=False).items() if v and v.strip()}
     body = {"description": "Free proxy subscription (auto-refreshed daily)",
             "files": {k: {"content": v} for k, v in gist_files.items()}}
     if gid:
