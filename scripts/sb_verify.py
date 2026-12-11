@@ -315,6 +315,24 @@ def run_sb_probe(
     return rows
 
 
+def run_sb_probe_sharded(nodes, workers=1, **kwargs):
+    """Запускает sb-probe несколькими параллельными воркерами по шардам."""
+    workers = max(1, int(workers or 1))
+    if not nodes or workers <= 1 or len(nodes) < workers * 20:
+        return run_sb_probe(nodes, **kwargs)
+    import concurrent.futures as cf
+    shards = [nodes[i::workers] for i in range(workers) if nodes[i::workers]]
+    merged = []
+    with cf.ThreadPoolExecutor(max_workers=len(shards)) as ex:
+        futs = [ex.submit(run_sb_probe, sh, **kwargs) for sh in shards]
+        for fut in futs:
+            res = fut.result()
+            if res is None:
+                return None
+            merged.extend(res)
+    return merged
+
+
 def main():
     args = sys.argv[1:]
     if not args:

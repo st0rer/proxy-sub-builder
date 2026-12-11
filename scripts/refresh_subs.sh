@@ -62,7 +62,7 @@ curl -s -o /dev/null --max-time 6 https://api.github.com/rate_limit && gh_ok=1
 
   python3 "$S/scan_any.py" collect   || echo "collect failed"
   python3 "$S/scan_any.py" latency   || echo "latency failed"
-  python3 "$S/scan_any.py" verify 500 || echo "verify failed"
+  python3 "$S/scan_any.py" verify 800 || echo "verify failed"
   python3 "$S/scan_any.py" clean     || echo "clean failed"
 
   out=$(SUB_MIN_SPEED=${SUB_MIN_SPEED:-0.03} python3 "$B/publish_sub.py" 2>&1); rc=$?

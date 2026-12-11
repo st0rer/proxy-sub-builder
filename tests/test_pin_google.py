@@ -256,5 +256,64 @@ class TestReliablePool(unittest.TestCase):
         self.assertIn("nodes.txt", seen_bodies[0]["files"])
         self.assertNotIn("hy2.txt", seen_bodies[0]["files"])
 
+    def test_sharded_probe_zero_net_and_yota_verified_first(self):
+        import tempfile, json
+        from unittest.mock import patch
+        import sb_verify as sbv
+        import scan_any as sa
+        import mobile_push as mp
+
+        # 1) sb_verify.run_sb_probe_sharded splits >= 80 nodes across 4 shards and merges results
+        nodes = [{"tag": f"N{i}", "link": f"vless://1@1.1.1.{i%200+1}:443", "proto": "vless", "outbound": {}} for i in range(100)]
+        calls = []
+        def fake_probe(sub_nodes, **kwargs):
+            calls.append(len(sub_nodes))
+            return [{"tag": n["tag"], "alive": True} for n in sub_nodes]
+        with patch.object(sbv, "run_sb_probe", side_effect=fake_probe):
+            merged = sbv.run_sb_probe_sharded(nodes, workers=4, mode="latency")
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(sum(calls), 100)
+        self.assertEqual(len(merged), 100)
+
+        # 2) _dead_zero_nets_from_history isolates 0.00 MB/s farms while preserving healthy /24s
+        with tempfile.TemporaryDirectory() as tmp:
+            hf = os.path.join(tmp, "history.json")
+            hist = {
+                "ss://a@163.123.193.1:443": {"ip": "163.123.193.1", "speed": 0.0},
+                "ss://b@163.123.193.2:443": {"ip": "163.123.193.2", "speed": 0.0},
+                "vless://c@50.7.13.10:443": {"ip": "50.7.13.10", "speed": 2.4},
+            }
+            open(hf, "w", encoding="utf-8").write(json.dumps(hist))
+            bad_nets = sa._dead_zero_nets_from_history(hf)
+            self.assertIn("163.123.193", bad_nets)
+            self.assertNotIn("50.7.13", bad_nets)
+            ips = {f"z{i}": f"163.123.193.{i}" for i in range(1, 5)}
+            for i in range(1, 5):
+                ips[f"h{i}"] = f"50.7.13.{i}"
+            geo = {ip: {"cc": "DE", "city": "FRA", "isp": "Test"} for ip in ips.values()}
+            live = sa._resolve_and_filter_ips(ips, geo, set(), max_per_exit=2, bad_nets=bad_nets)
+            z_kept = sum(1 for _, ip, _ in live if ip.startswith("163.123.193."))
+            h_kept = sum(1 for _, ip, _ in live if ip.startswith("50.7.13."))
+            self.assertEqual(z_kept, 1)
+            self.assertEqual(h_kept, 4)
+
+            # 3) mobile_push skips blind raw pool when N100 provides enough verified fast nodes
+            verif = [
+                {"link": f"vless://11111111-1111-1111-1111-11111111111{i}@45.10.{i}.1:443?security=reality&pbk=abc#Fast{i}",
+                 "cc": "DE", "delay": 80 + i, "speed_MBps": 3.0 - i * 0.2}
+                for i in range(6)
+            ]
+            open(os.path.join(tmp, "verified.json"), "w", encoding="utf-8").write(json.dumps(verif))
+            open(os.path.join(tmp, "alive.json"), "w", encoding="utf-8").write("{}")
+            open(os.path.join(tmp, "all_links.json"), "w", encoding="utf-8").write(json.dumps([
+                "vless://99999999-9999-9999-9999-999999999999@199.1.1.1:443?security=reality&pbk=abc#RawUnverified"
+            ]))
+            env = {"PI_VERIFIED_ENOUGH": "5", "PI_N_VLESS": "10", "FAST_TCP_PRECHECK": "0"}
+            with patch.dict(os.environ, env), patch("mobile_push.CACHE", tmp), patch("mobile_push.FAST_TCP_PRECHECK", False):
+                cands = mp.pick_candidates()
+            self.assertTrue(any("45.10.0.1" in c for c in cands))
+            self.assertFalse(any("RawUnverified" in c for c in cands))
+
+
 if __name__ == "__main__":
     unittest.main()
