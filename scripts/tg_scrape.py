@@ -246,8 +246,13 @@ def extract(html):
     return [_ffv.safe_url_unescape(l).rstrip(".,;)'\"<>") for l in links]
 
 
-def fetch_sub_links(url, timeout=12):
+def fetch_sub_links(url, timeout=8):
+    low_u = url.lower()
+    if any(b in low_u for b in ("changelog", "chnroutes", "placeholder=", "github.com/")):
+        if "raw.githubusercontent.com" not in low_u:
+            return []
     text = ""
+    got_http_deny = False
     # 1. Scrapling с impersonate="chrome" (обход Cloudflare / WAF на workers.dev, rentry и т.д.)
     if _HAS_SCRAPLING:
         try:
@@ -255,8 +260,12 @@ def fetch_sub_links(url, timeout=12):
             page = Fetcher.get(url, impersonate="chrome", stealthy_headers=True, timeout=timeout)
             if page.status == 200:
                 text = page.body.decode("utf-8", "ignore")
+            elif page.status in (400, 401, 403, 404, 410, 451):
+                got_http_deny = True
         except Exception:
             pass
+    if got_http_deny:
+        return []
 
     # 2. Локальный микросервис Scrapling Fastfetch (:11236)
     if not text:
@@ -354,7 +363,11 @@ def main():
         return 1
     print(f"каналов к опросу: {len(names)} (найдено ранее: {len(discovered)})", file=sys.stderr)
 
+    deadline = time.time() + int(os.environ.get("TG_MAX_SEC", "200"))
+
     def work(name):
+        if time.time() > deadline:
+            return (name, [], None, 0, set())
         cursor = state.get(name)
         d = FIRST_DEPTH if cursor is None else depth
         return (name, *scan_channel(name, cursor, d, fetched_subs))
@@ -398,6 +411,8 @@ def main():
              if re.fullmatch(r"[A-Za-z0-9_]{4,32}", m)][:MENTION_PROBE]
 
     def probe_mention(name):
+        if time.time() > deadline:
+            return name, 0
         links, _c, _p, _m = scan_channel(name, None, 1)
         return name, len(links)
 
