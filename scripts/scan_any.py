@@ -1670,11 +1670,16 @@ def _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv):
         tries=int(os.environ.get("VERIFY_PROBE_TRIES", "2")),
         check_16k=True,
         ip=True,
+        tls_check=(os.environ.get("VERIFY_TLS_CHECK", "1") == "1"),
         speed_top=0,
     )
     if rows is None:
         return None
-    ips = {r["tag"]: r["ip"] for r in rows if r.get("alive") and r.get("ip")}
+    mitm_tags = {r["tag"] for r in rows if r.get("tls_mitm")}
+    if mitm_tags:
+        print(f"  отсеяно по TLS MITM/CN-mismatch: {len(mitm_tags)}", flush=True)
+    row_by_tag = {r["tag"]: r for r in rows}
+    ips = {r["tag"]: r["ip"] for r in rows if r.get("alive") and r.get("ip") and not r.get("tls_mitm")}
     probe_delay = {r["tag"]: int(r.get("delay") or 0) for r in rows if r.get("alive")}
     print(f"  фаза IP (sb-probe): {len(ips)}/{len(nodes)} живы за {time.time() - t0:.1f}s "
           f"(пропущено неподдерживаемых: {len(top) - len(nodes)})", flush=True)
@@ -1703,9 +1708,11 @@ def _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv):
         delay = probe_delay.get(t) or delay_hint.get(t, 0)
         sp_val, sp_ok = sp_map.get(t, (0.0, True))
         sp = round(sp_val, 2)
+        rr = row_by_tag.get(t, {})
         out.append({"link": link, "proto": link.split("://")[0], "ip": ip,
                     "cc": g["cc"], "city": g["city"], "isp": g["isp"],
-                    "delay": delay, "speed_MBps": sp, "speed_measured": sp_ok})
+                    "delay": delay, "speed_MBps": sp, "speed_measured": sp_ok,
+                    "tg_ok": bool(rr.get("tg_ok")), "rt_ok": bool(rr.get("rt_ok"))})
         print(f"   {g['cc']} {g['city'][:14]:<14} {delay:>5}ms {sp:>6.2f} MB/s "
               f"{ip:<15} {link[:44]}", flush=True)
     return out

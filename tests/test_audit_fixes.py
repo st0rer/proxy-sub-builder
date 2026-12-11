@@ -507,5 +507,66 @@ class TestAuditFixes(unittest.TestCase):
         self.assertTrue(by_n["N1"]["speed_measured"])
         self.assertEqual(by_n["N1"]["speed"], 0.0)
 
+    def test_sbgen_tls_ok_strict_filter_and_telegram_auto_url(self):
+        links = [
+            "vless://11111111-2222-3333-4444-555555555555@1.1.1.1:443?security=tls&sni=good.example#Good",
+            "anytls://secret@2.2.2.2:443?sni=mitm.example#BadTLS",
+        ]
+        src_f = os.path.join(self.tmp, "nodes.txt")
+        geo_f = os.path.join(self.tmp, "geo.json")
+        out_f = os.path.join(self.tmp, "cfg.json")
+        with open(src_f, "w") as f:
+            f.write("\n".join(links))
+        json.dump({
+            "vless|1.1.1.1|443": {"cc": "US", "gemini": "ok", "tls_ok": True},
+            "anytls|2.2.2.2|443": {"cc": "HK", "gemini": "ok", "tls_ok": False},
+        }, open(geo_f, "w"))
+        with patch.dict(os.environ, {"SINGBOX_SOURCE": src_f, "SINGBOX_CONFIG": out_f,
+                                     "SINGBOX_OWN_NODES": os.path.join(self.tmp, "none.json"),
+                                     "SINGBOX_CF_NODE": os.path.join(self.tmp, "none2.json")}, clear=False):
+            with patch.object(sys, "argv", ["sbgen.py", "--geo", geo_f, "--strict"]):
+                sbgen.main()
+        cfg = json.load(open(out_f))
+        srvs = [o["server"] for o in cfg["outbounds"] if o.get("server")]
+        self.assertEqual(srvs, ["1.1.1.1"])
+        auto_ut = next(o for o in cfg["outbounds"] if o.get("tag") == "auto")
+        self.assertEqual(auto_ut["url"], "https://api.telegram.org/")
+
+    def test_pi_sb_verify_drops_tls_mitm_and_prioritizes_tg_rt(self):
+        cfg_p = os.path.join(self.tmp, "sb2.json")
+        out_p = os.path.join(self.tmp, "out2.json")
+        nodes = [
+            {"name": "N0", "port": 21000, "link": "vless://1@1.1.1.1:443", "dst": ["1.1.1.1", 443]},
+            {"name": "N1", "port": 21001, "link": "vless://2@2.2.2.2:443", "dst": ["2.2.2.2", 443]},
+            {"name": "N2", "port": 21002, "link": "anytls://3@3.3.3.3:443", "dst": ["3.3.3.3", 443]},
+        ]
+        json.dump({"outbounds": [
+            {"type": "vless", "tag": "N0"},
+            {"type": "vless", "tag": "N1"},
+            {"type": "anytls", "tag": "N2"},
+            {"type": "direct", "tag": "direct"},
+        ]}, open(cfg_p, "w"))
+
+        calls = []
+        def fake_invoke(pnodes, **kwargs):
+            calls.append(([x["tag"] for x in pnodes], kwargs))
+            if kwargs.get("speed_top", 0) == 0:
+                return [
+                    {"tag": "N0", "alive": True, "delay": 100, "gemini": "ok", "tg_ok": False, "rt_ok": False, "tls_mitm": False, "ip": "5.5.5.5", "cc": "DE", "stage": "gstatic", "bytes_used": 20000},
+                    {"tag": "N1", "alive": True, "delay": 250, "gemini": "ok", "tg_ok": True, "rt_ok": True, "tls_mitm": False, "ip": "6.6.6.6", "cc": "US", "stage": "gstatic", "bytes_used": 20000},
+                    {"tag": "N2", "alive": True, "delay": 80, "gemini": "ok", "tg_ok": True, "rt_ok": False, "tls_mitm": True, "ip": "7.7.7.7", "cc": "HK", "stage": "gstatic", "bytes_used": 20000},
+                ]
+            return [{"tag": n["tag"], "speed_MBps": 2.0, "speed_measured": True, "bytes_used": 1000000} for n in pnodes]
+
+        with patch.object(psb, "_invoke_sb_probe", side_effect=fake_invoke),              patch.object(psb, "BUDGET_MB", 1.5),              patch.object(psb, "SPEED_TOP", 1),              patch.dict(os.environ, {"ALLOW_RU": "0"}, clear=False):
+            rc = psb.run_native_probe(cfg_p, nodes, out_p, 300)
+        self.assertEqual(rc, 0)
+        # N2 (tls_mitm) dropped; SPEED_TOP=1 picks N1 (tg_ok & rt_ok) ahead of faster-delay N0
+        self.assertEqual(calls[1][0], ["N1"])
+        saved = {r["name"]: r for r in json.load(open(out_p))}
+        self.assertEqual(saved["N2"]["delay"], 0)
+        self.assertEqual(saved["N2"]["stage"], "tls_mitm")
+
+
 if __name__ == "__main__":
     unittest.main()
