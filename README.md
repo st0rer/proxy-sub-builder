@@ -33,6 +33,10 @@ scripts/
   mobile_watch.sh      монитор между прогонами: живые ноды + свежесть публикации
   sbgen.py             генератор конфига sing-box из подписки (гео/Gemini-фильтр, своя CF-нода)
   sb_refresh.sh        обновление конфига на роутере: две фазы (замер → публикация)
+  reliable_pool.py     надёжные ноды из истории прогонов: пороги runs_ok, живая проверка
+                       (16 КБ + Telegram + Gemini + локализация Google), публикация reliable.txt
+  pick_pin.py          пин-нода: выбирает по замеру лучший выход и пишет его дефолтом
+                       в селекторы proxy/gcp/video (+ /etc/sing-box/pinned_node)
   cf-watchdog.sh       сторож Google-выхода: проверяет гейт (loadCodeAssist + gemini) с текущего
                        выхода и новые строки геоблока в логе Antigravity, ротирует селектор gcp
                        по живым нодам пула (cf исключён)

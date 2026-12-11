@@ -1,19 +1,13 @@
 #!/bin/sh
 # /etc/sing-box/update_from_github.sh
-# Автономное обновление нод из GitHub (st0rer/proxy-sub) и генерация конфига sing-box
-# на самом роутере Тургенева.
-#
-# ВАЖНО (грабли 20.11.2026): генерация БЕЗ замера страны выхода ставит в gcp ноды
-# с российским выходом — Google отвечает «Detected location: RU», Antigravity
-# перестаёт работать. Поэтому здесь три фазы, как в sb-refresh на N100:
-#   1) полный конфиг -> временно накатываем как стенд
-#   2) замер по каждой ноде: страна выхода + вердикт Gemini
-#   3) генерация отфильтрованного конфига (--geo --exclude RU --strict --require-gemini)
-# При любой ошибке после накатки полного конфига возвращаем предыдущий.
+# Автономное обновление нод из GitHub (st0rer/proxy-sub) и генерация конфига sing-box.
+# Замер выполняется в изолированном временном инстансе (socks 1090 / clash 9091) без tun/sb0,
+# чтобы не сливать рабочий трафик LAN через RU/битые ноды и не конфликтовать с watchdog.sh.
 set -u
 
 URL="https://raw.githubusercontent.com/st0rer/proxy-sub/main/nodes.txt"
 URL2="https://raw.githubusercontent.com/st0rer/proxy-sub/main/v2ray.txt"
+URL_REL="https://raw.githubusercontent.com/st0rer/proxy-sub/main/reliable.txt"
 SCRATCH="/tmp/singbox_update"
 TARGET="/etc/sing-box/config.json"
 PREV="$SCRATCH/config.prev.json"
@@ -23,57 +17,107 @@ GEO="$SCRATCH/sb-geo.json"
 SRC="$SCRATCH/nodes.txt"
 SBGEN="/etc/sing-box/sbgen.py"
 CF_NODE="/etc/sing-box/cf_node.json"
+BENCH_SOCKS_PORT=1090
+BENCH_CLASH_PORT=9091
+BENCH_PID=""
+export SINGBOX_OWN_NODES="/etc/sing-box/own_nodes.json"
 
 mkdir -p "$SCRATCH"
 log() { echo "[$(date -u +%F' '%T)UTC] [update] $*"; }
 
+cleanup() {
+    if [ -n "$BENCH_PID" ] && kill -0 "$BENCH_PID" 2>/dev/null; then
+        kill "$BENCH_PID" 2>/dev/null || true
+        wait "$BENCH_PID" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT INT TERM
+
 restore_prev() {
     if [ -s "$PREV" ]; then
-        cp "$PREV" "$TARGET"
+        cp "$PREV" "$TARGET" && sync
         /etc/init.d/sing-box restart >/dev/null 2>&1
         sleep 5
+        ip route replace default dev sb0 table pbr_sbtun 2>/dev/null || true
         log "восстановил предыдущий конфиг"
     fi
 }
 
-# --- 1. список нод ---
-if ! curl -sf -m 30 -o "$SRC" "$URL"; then
-    if ! curl -sf -m 30 -o "$SRC" "$URL2"; then
-        log "ОШИБКА: не скачал список нод, конфиг не трогаю"
-        exit 1
-    fi
+# --- 1. список нод (прямо, с фолбэком через socks 1080) ---
+fetch_nodes() {
+    for u in "$URL" "$URL2"; do
+        if curl -sf -m 30 -o "$SRC" "$u"; then return 0; fi
+    done
+    for u in "$URL" "$URL2"; do
+        if curl -sf -m 30 --socks5-hostname 127.0.0.1:1080 -o "$SRC" "$u"; then return 0; fi
+    done
+    return 1
+}
+
+if ! fetch_nodes; then
+    log "ОШИБКА: не скачал список нод, конфиг не трогаю"
+    exit 1
 fi
 [ -s "$SRC" ] || { log "ОШИБКА: скачанный список пуст"; exit 1; }
 log "нод в источнике: $(grep -c '://' "$SRC" 2>/dev/null || echo 0)"
 
+# Надёжные ноды из истории прогонов: файл живёт на устройстве, чтобы гейты
+# и тайминги свежего снимка не выкидывали стабильные ноды из пула.
+REL_LOCAL="/etc/sing-box/reliable_nodes.txt"
+if [ -s "$REL_LOCAL" ]; then
+    echo "" >> "$SRC"
+    cat "$REL_LOCAL" >> "$SRC"
+    log "добавлены надёжные ноды (локальный файл): $(grep -c '://' "$REL_LOCAL" 2>/dev/null || echo 0)"
+elif curl -sf -m 20 -o "$SCRATCH/reliable.txt" "$URL_REL"; then
+    echo "" >> "$SRC"
+    cat "$SCRATCH/reliable.txt" >> "$SRC"
+    log "добавлены надёжные ноды (reliable.txt): $(grep -c '://' "$SCRATCH/reliable.txt" 2>/dev/null || echo 0)"
+fi
+
 cp "$TARGET" "$PREV" 2>/dev/null || true
 
-# --- 2. полный конфиг ---
-export SINGBOX_SOURCE="$SRC"
-export SINGBOX_CONFIG="$FULL"
-export SINGBOX_CF_NODE="$CF_NODE"
-python3 "$SBGEN" >/dev/null || { log "ОШИБКА: sbgen упал на полном конфиге"; exit 1; }
+# --- 2. изолированный полный конфиг (только socks, без tun) ---
+if ! SINGBOX_SOURCE="$SRC" \
+     SINGBOX_CONFIG="$FULL" \
+     SINGBOX_CF_NODE="$CF_NODE" \
+     SINGBOX_MODE=socks \
+     SINGBOX_NO_OWN=1 \
+     SINGBOX_SOCKS_PORT="$BENCH_SOCKS_PORT" \
+     SINGBOX_CLASH_PORT="$BENCH_CLASH_PORT" \
+     python3 "$SBGEN" >/dev/null; then
+    log "ОШИБКА: sbgen упал на полном конфиге"
+    exit 1
+fi
 if ! sing-box check -c "$FULL" >/dev/null 2>&1; then
     log "ОШИБКА: полный конфиг не прошёл sing-box check — остаюсь на текущем"
     exit 1
 fi
 
-# --- 3. стенд для замера ---
-cp "$FULL" "$TARGET"
-/etc/init.d/sing-box restart >/dev/null 2>&1 || { log "ОШИБКА: сервис не поднялся"; restore_prev; exit 1; }
-sleep 12
-if ! curl -sf -m 5 http://127.0.0.1:9090/proxies >/dev/null 2>&1; then
-    log "ОШИБКА: clash_api не отвечает после рестарта"
-    restore_prev
+# --- 3. изолированный стенд для замера ---
+GOMEMLIMIT=48MiB GOGC=75 sing-box run -c "$FULL" -D /usr/share/sing-box >/dev/null 2>&1 &
+BENCH_PID=$!
+READY=0
+for _ in $(seq 1 15); do
+    if ! kill -0 "$BENCH_PID" 2>/dev/null; then
+        break
+    fi
+    if curl -sf -m 2 "http://127.0.0.1:${BENCH_CLASH_PORT}/proxies" >/dev/null 2>&1; then
+        READY=1
+        break
+    fi
+    sleep 1
+done
+if [ "$READY" -ne 1 ]; then
+    log "ОШИБКА: изолированный стенд не поднялся"
     exit 1
 fi
 
 # --- 4. замер страны выхода и вердикта Gemini по каждой ноде ---
-log "замер выхода и Gemini по нодам…"
-python3 - "$FULL" "$GEO" <<'PY'
+log "замер выхода и Gemini по нодам (изолированный стенд)…"
+python3 - "$FULL" "$GEO" "$BENCH_CLASH_PORT" "$BENCH_SOCKS_PORT" <<'PY'
 import json, subprocess, sys
 
-full_path, geo_path = sys.argv[1], sys.argv[2]
+full_path, geo_path, clash_port, socks_port = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 cfg = json.load(open(full_path))
 nodes = [o for o in cfg.get("outbounds", []) if o.get("server")]
 geo = {}
@@ -84,14 +128,14 @@ for n in nodes:
     for _ in range(3):
         sw = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", "5", "-X", "PUT",
                              "-H", "Content-Type: application/json", "-d", json.dumps({"name": tag}),
-                             "http://127.0.0.1:9090/proxies/proxy"],
+                             f"http://127.0.0.1:{clash_port}/proxies/proxy"],
                             capture_output=True, text=True).stdout.strip()
         if sw == "204":
             break
     if sw != "204":
         geo[key] = {"cc": "", "err": "switch_failed"}
         continue
-    body = subprocess.run(["curl", "-s", "-m", "8", "--socks5-hostname", "127.0.0.1:1080",
+    body = subprocess.run(["curl", "-s", "-m", "8", "--socks5-hostname", f"127.0.0.1:{socks_port}",
                            "http://ip-api.com/json/?fields=status,countryCode,isp,query"],
                           capture_output=True, text=True).stdout
     try:
@@ -101,7 +145,7 @@ for n in nodes:
     except Exception:
         geo[key] = {"cc": "", "err": "no_answer"}
         continue
-    hdr = subprocess.run(["curl", "-s", "-m", "10", "--socks5-hostname", "127.0.0.1:1080",
+    hdr = subprocess.run(["curl", "-s", "-I", "-m", "8", "--socks5-hostname", f"127.0.0.1:{socks_port}",
                           "-D", "-", "-o", "/dev/null", "https://gemini.google.com/app"],
                          capture_output=True, text=True).stdout
     code, loc = "", ""
@@ -113,6 +157,27 @@ for n in nodes:
         elif line.lower().startswith("location:"):
             loc = line.split(":", 1)[1].strip()
     geo[key]["gemini"] = "ok" if code == "200" else ("sorry" if "sorry" in loc else (code or "no_resp"))
+    r_tg = subprocess.run(["curl", "-s", "-m", "8", "--socks5-hostname", f"127.0.0.1:{socks_port}", "-o", "/dev/null", "-w", "%{http_code}", "https://web.telegram.org/"], capture_output=True, text=True)
+    r_tga = subprocess.run(["curl", "-s", "-m", "8", "--socks5-hostname", f"127.0.0.1:{socks_port}", "-o", "/dev/null", "-w", "%{http_code}", "https://api.telegram.org/"], capture_output=True, text=True)
+    r_rt = subprocess.run(["curl", "-s", "-m", "12", "--socks5-hostname", f"127.0.0.1:{socks_port}", "-o", "/dev/null", "-w", "%{http_code}", "https://rutracker.org/forum/index.php"], capture_output=True, text=True)
+    r_16k = subprocess.run(["curl", "-s", "-m", "8", "--socks5-hostname", f"127.0.0.1:{socks_port}", "-o", "/dev/null", "-w", "%{http_code}:%{size_download}", "https://speed.cloudflare.com/__down?bytes=16384"], capture_output=True, text=True)
+    c16, _, sz16 = r_16k.stdout.strip().partition(":")
+    geo[key]["tg"] = r_tg.stdout.strip() or f"rc{r_tg.returncode}"
+    geo[key]["tg_api"] = r_tga.stdout.strip() or f"rc{r_tga.returncode}"
+    geo[key]["rt"] = r_rt.stdout.strip() or f"rc{r_rt.returncode}"
+    geo[key]["b16k"] = r_16k.stdout.strip() or f"rc{r_16k.returncode}"
+    r_g = subprocess.run(["curl", "-s", "-L", "-m", "10", "--socks5-hostname", f"127.0.0.1:{socks_port}",
+                          "-o", "/dev/null", "-w", "%{url_effective}", "https://www.google.com/"],
+                         capture_output=True, text=True)
+    g_host = (r_g.stdout.strip().split("://", 1)[-1].split("/", 1)[0] or "").lower()
+    geo[key]["google_host"] = g_host
+    geo[key]["google_bad"] = any(g_host.endswith(b) for b in
+                                 ("google.com.hk", "google.cn", "google.ru", "google.co.ir", "google.co.kp"))
+    # Гейт MITM и залипаний: оба телеграм-хоста + 16KB body (отсекает Tempest 163.123.193.* и др. >1KB-обрывы)
+    tg_ok = r_tg.returncode == 0 and r_tg.stdout.strip() in ("200", "301", "302")
+    tga_ok = r_tga.returncode == 0 and r_tga.stdout.strip() in ("200", "301", "302")
+    b16k_ok = r_16k.returncode == 0 and c16 == "200" and int(float(sz16 or 0)) >= 15000
+    geo[key]["tls_ok"] = bool(tg_ok and tga_ok and b16k_ok)
 
 json.dump(geo, open(geo_path, "w"), indent=1, ensure_ascii=False)
 ccs = {}
@@ -124,48 +189,112 @@ for v in geo.values():
     gm[k] = gm.get(k, 0) + 1
 print("  страны:", dict(sorted(ccs.items(), key=lambda x: -x[1])))
 print("  gemini:", dict(sorted(gm.items(), key=lambda x: -x[1])))
+print("  tls_ok:", sum(1 for v in geo.values() if v.get("tls_ok") is True), "failed:", sum(1 for v in geo.values() if v.get("tls_ok") is False))
+print("  google_bad:", sum(1 for v in geo.values() if v.get("google_bad") is True))
 sw = sum(1 for v in geo.values() if v.get("err") == "switch_failed")
 if sw > max(2, len(nodes) // 3):
     print(f"  ABORT: не переключилось {sw} из {len(nodes)}")
     sys.exit(3)
 PY
-if [ $? -ne 0 ]; then
-    log "ОШИБКА: замер прерван — возвращаю предыдущий конфиг"
-    restore_prev
+RC=$?
+cleanup
+BENCH_PID=""
+if [ "$RC" -ne 0 ]; then
+    log "ОШИБКА: замер прерван — остаюсь на текущем конфиге"
     exit 1
 fi
 
-# --- 5. отфильтрованный конфиг: без РФ-выходов, без геоблока Gemini ---
-export SINGBOX_CONFIG="$FILT"
-if ! python3 "$SBGEN" --geo "$GEO" --exclude RU --strict --require-gemini >/dev/null; then
+# --- 5. отфильтрованный боевой конфиг ---
+if ! SINGBOX_SOURCE="$SRC" \
+     SINGBOX_CONFIG="$FILT" \
+     SINGBOX_CF_NODE="$CF_NODE" \
+     python3 "$SBGEN" --geo "$GEO" --exclude RU --strict --require-gemini >/dev/null; then
     log "ОШИБКА: sbgen упал на фильтрации"
-    restore_prev
     exit 1
 fi
 COUNT=$(python3 -c "import json;c=json.load(open('$FILT'));print(sum(1 for o in c.get('outbounds',[]) if o.get('server')))" 2>/dev/null || echo 0)
 log "нод после фильтра: $COUNT"
 if [ "$COUNT" -lt 4 ]; then
     log "ОШИБКА: после фильтра осталось $COUNT нод — оставляю прежний конфиг"
-    restore_prev
     exit 1
 fi
 if ! sing-box check -c "$FILT" >/dev/null 2>&1; then
     log "ОШИБКА: отфильтрованный конфиг не валиден"
-    restore_prev
     exit 1
 fi
 
-# --- 6. атомарная замена ---
+# --- 5b. закреплённая нода: дефолт proxy/gcp/video на живую ноду, а не на свой VDS ---
+# Свои узлы (my-wireguard/my-hysteria2 -> 77.105.142.188) у МТС бывают недоступны,
+# и тогда дефолт own_tags[0] после рестарта уводит весь трафик в мёртвый туннель.
+python3 - "$FILT" "$GEO" <<'PY2'
+import json, sys
+tgt, geo_path = sys.argv[1], sys.argv[2]
+cfg = json.load(open(tgt))
+try:
+    geo = json.load(open(geo_path))
+except Exception:
+    geo = {}
+def gkey(o):
+    return f"{o['type']}|{o['server']}|{o.get('server_port')}"
+tags = [o["tag"] for o in cfg.get("outbounds", []) if o.get("server")]
+score = {}
+for o in cfg.get("outbounds", []):
+    if not o.get("server"):
+        continue
+    g = geo.get(gkey(o)) or {}
+    s = 0
+    if g.get("tls_ok"):
+        s += 4
+    if (g.get("gemini") or "") == "ok":
+        s += 2
+    if str(g.get("rt")) in ("200", "301", "302"):
+        s += 1
+    score[o["tag"]] = s
+eligible = [t for t in tags if score.get(t, 0) >= 4]
+best = ""
+if eligible:
+    best = sorted(eligible, key=lambda t: (-score[t], tags.index(t)))[0]
+if best:
+    open("/etc/sing-box/pinned_node", "w").write(best + "\n")
+    for sel in cfg.get("outbounds", []):
+        if sel.get("type") == "selector" and best in (sel.get("outbounds") or []):
+            sel["default"] = best
+    json.dump(cfg, open(tgt, "w"), ensure_ascii=False, indent=4)
+    print(f"  pinned: {best} (score {score[best]})")
+else:
+    print("  pinned: нет ноды, прошедшей TLS-гейт — дефолты не меняю")
+PY2
+
+if [ -s "$TARGET" ] && cmp -s "$FILT" "$TARGET"; then
+    log "конфиг не изменился, рестарт не нужен"
+    rm -f "$FULL" 2>/dev/null || true
+    exit 0
+fi
+
+# --- 6. атомарная замена (с паузой watchdog) ---
+/etc/init.d/singbox-watchdog stop >/dev/null 2>&1 || true
 cp "$TARGET" "$TARGET.bak" 2>/dev/null || true
-cp "$FILT" "$TARGET"
+cp "$FILT" "$TARGET" && sync
 /etc/init.d/sing-box restart >/dev/null 2>&1
-sleep 20
-ip route replace default dev sb0 table pbr_sbtun 2>/dev/null
-if curl -sf -m 5 http://127.0.0.1:9090/proxies >/dev/null 2>&1; then
+
+OK=0
+for _ in $(seq 1 20); do
+    if curl -sf -m 2 http://127.0.0.1:9090/proxies >/dev/null 2>&1; then
+        OK=1
+        break
+    fi
+    sleep 1
+done
+
+ip route replace default dev sb0 table pbr_sbtun 2>/dev/null || true
+
+if [ "$OK" -eq 1 ]; then
+    /etc/init.d/singbox-watchdog start >/dev/null 2>&1 || true
     log "готово: конфиг обновлён, сервис отвечает"
 else
     log "ОШИБКА: сервис не отвечает после замены — откат"
     restore_prev
+    /etc/init.d/singbox-watchdog start >/dev/null 2>&1 || true
     exit 1
 fi
 rm -f "$FULL" 2>/dev/null || true

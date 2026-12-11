@@ -329,6 +329,30 @@ def load_lines(path):
     return [l.strip() for l in raw.splitlines() if l.strip()]
 
 
+GOOGLE_BAD_SUFFIX = ("google.com.hk", "google.cn", "google.ru", "google.co.ir", "google.co.kp")
+
+
+def google_bad(entry):
+    """True, если Google локализует выход ноды в CN/HK/RU/IR — Antigravity такие выходы режет
+    («Detected location: CN»), даже когда ip-api показывает US/DE."""
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("google_bad") is True:
+        return True
+    host = (entry.get("google_host") or "").strip().lower().rstrip("/")
+    return any(host.endswith(b) for b in GOOGLE_BAD_SUFFIX)
+
+
+def pick_pin(pin_path, tags):
+    """Тег из файла пин-ноды, если он есть в конфиге; иначе пустая строка."""
+    try:
+        with open(pin_path, encoding="utf-8") as f:
+            cand = f.read().strip()
+    except Exception:
+        return ""
+    return cand if cand in tags else ""
+
+
 def key_of(ob):
     port = ob.get("server_port") or (ob.get("server_ports") or [""])[0]
     return f"{ob['type']}|{ob['server']}|{port}"
@@ -367,7 +391,7 @@ def main():
             geo = json.load(f)
 
     out, tags, by_key = [], [], {}
-    dropped = {"dup": 0, "geo": 0, "dead": 0, "parse": 0, "gemini": 0, "tls": 0}
+    dropped = {"dup": 0, "geo": 0, "dead": 0, "parse": 0, "gemini": 0, "tls": 0, "google": 0}
     for line in load_lines(src_path):
         scheme = line.split("://", 1)[0].lower()
         try:
@@ -546,6 +570,9 @@ def main():
             srv = (ob.get("server") or "").lower()
             if any(h in isp or h in sni or h in srv for h in NOT_GCP_HOST):
                 continue
+            if google_bad(g):
+                dropped["google"] = dropped.get("google", 0) + 1
+                continue
             gcp_pool.append(ob["tag"])
     if not gcp_pool:
         gcp_pool = [t for t in tags if t != "cf"]
@@ -558,7 +585,11 @@ def main():
         gcp_candidates = ["direct"]
     elif "auto" not in gcp_candidates:
         gcp_candidates.append("auto")
+    pin_path = os.environ.get("SINGBOX_PIN", "/etc/sing-box/pinned_node")
+    pinned = pick_pin(pin_path, own_tags + tags)
     default_gcp = own_tags[0] if own_tags else gcp_candidates[0]
+    if pinned and pinned in gcp_candidates:
+        default_gcp = pinned
 
     # Пул для YouTube / видео-стриминга (video):
     # Приоритет: 1) замер скорости (speed_mbps), 2) близость к кэшам Google Video в Европе (EU_GEO),
@@ -607,12 +638,13 @@ def main():
              "interrupt_exist_connections": False},
             {"type": "selector", "tag": "video",
              "outbounds": own_tags + ["video-auto"] + video_candidates,
-             "default": own_tags[0] if own_tags else "video-auto"},
+             "default": pinned if pinned in (own_tags + ["video-auto"] + video_candidates)
+             else (own_tags[0] if own_tags else "video-auto")},
             {"type": "selector", "tag": "gcp",
              "outbounds": gcp_candidates,
              "default": default_gcp},
             {"type": "selector", "tag": "proxy", "outbounds": proxy_outbounds,
-             "default": own_tags[0] if own_tags else "auto"},
+             "default": pinned if pinned else (own_tags[0] if own_tags else "auto")},
             {"type": "direct", "tag": "direct"},
         ],
         "route": {
@@ -654,7 +686,8 @@ def main():
           f"google-set -> gcp ({len(GCP_DOMAINS)} доменов), "
           f"фон Google минус воркер ({len(GCP_BYPASS)}), остальное -> proxy(auto)")
     print(f"dropped: dup={dropped['dup']} geo={dropped['geo']} dead={dropped['dead']} "
-          f"tls={dropped.get('tls', 0)} gemini={dropped['gemini']} parse={dropped['parse']}")
+          f"tls={dropped.get('tls', 0)} google={dropped.get('google', 0)} "
+          f"gemini={dropped['gemini']} parse={dropped['parse']}")
 
 
 if __name__ == "__main__":
