@@ -1100,12 +1100,13 @@ def latency(n_vless=1400):
 
     # Ротация + приоритет источников: Tier 1 (проверенные/свежие TG) непроверенные первыми
     db = cdb.CollectorDB() if cdb is not None else None
-    retest_h = int(os.environ.get("SCAN_RETEST_H", "24"))
-    recently_tested = db.recent_tested("home", retest_h * 3600) if db is not None else set()
-    if os.path.exists(TESTED_F):
+    retest_h = int(os.environ.get("SCAN_RETEST_H", "5"))
+    recently_tested = db.recent_tested("home", retest_h * 3600) if (db is not None and retest_h > 0) else set()
+    if retest_h > 0 and os.path.exists(TESTED_F):
         try:
-            with open(TESTED_F, encoding="utf-8") as tf:
-                recently_tested |= set(json.load(tf))
+            if time.time() - os.path.getmtime(TESTED_F) <= retest_h * 3600:
+                with open(TESTED_F, encoding="utf-8") as tf:
+                    recently_tested |= set(json.load(tf))
         except Exception:
             pass
     tier1_set = set()
