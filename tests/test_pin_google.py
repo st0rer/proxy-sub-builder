@@ -183,5 +183,40 @@ class TestReliablePool(unittest.TestCase):
             self.assertNotIn('gcp', outs)
             self.assertNotIn('video', outs)
 
+
+    def test_sticky_pin_and_ag_priority(self):
+        cfg = {"outbounds": [
+            {"tag": "n0", "type": "vless", "server": "1.1.1.1", "server_port": 443},
+            {"tag": "n1", "type": "vless", "server": "2.2.2.2", "server_port": 443},
+            {"tag": "n2", "type": "vless", "server": "3.3.3.3", "server_port": 443},
+        ]}
+        geo = {
+            "vless|1.1.1.1|443": {"cc": "US", "tls_ok": True, "gemini": "ok", "ag": "000", "rt": "200", "google_host": "www.google.com"},
+            "vless|2.2.2.2|443": {"cc": "DE", "tls_ok": True, "gemini": "ok", "ag": "401", "rt": "200", "google_host": "www.google.com"},
+            "vless|3.3.3.3|443": {"cc": "US", "tls_ok": True, "gemini": "ok", "ag": "401", "rt": "200", "google_host": "www.google.com"},
+        }
+        self.assertEqual(pick_pin.pick(geo, cfg, prev="n2")[0], "n2")
+        self.assertEqual(pick_pin.pick(geo, cfg, prev="n0")[0], "n1")
+
+    def test_sbgen_excludes_ag_000_from_gcp_when_401_present(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "nodes.txt")
+            geo_p = os.path.join(td, "geo.json")
+            cfg_p = os.path.join(td, "cfg.json")
+            open(src, "w").write(
+                "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?type=tcp#US0\n"
+                "vless://22222222-2222-2222-2222-222222222222@5.6.7.8:443?type=tcp#DE1\n"
+            )
+            json.dump({
+                "vless|1.2.3.4|443": {"cc": "US", "tls_ok": True, "gemini": "ok", "ag": "000", "google_host": "www.google.com"},
+                "vless|5.6.7.8|443": {"cc": "DE", "tls_ok": True, "gemini": "ok", "ag": "401", "google_host": "www.google.com"},
+            }, open(geo_p, "w"))
+            env = {**os.environ, "SINGBOX_SOURCE": src, "SINGBOX_CONFIG": cfg_p, "SINGBOX_NO_OWN": "1", "SINGBOX_MODE": "socks"}
+            subprocess.check_call([sys.executable, os.path.join(ROOT, "scripts", "sbgen.py"), "--geo", geo_p, "--strict"], env=env)
+            cfg = json.load(open(cfg_p))
+            gcp = next(o for o in cfg["outbounds"] if o.get("tag") == "gcp")
+            self.assertIn("vles-1", gcp["outbounds"])
+            self.assertNotIn("vles-0", gcp["outbounds"])
+
 if __name__ == "__main__":
     unittest.main()
