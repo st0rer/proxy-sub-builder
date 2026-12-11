@@ -333,11 +333,12 @@ GOOGLE_BAD_SUFFIX = ("google.com.hk", "google.cn", "google.ru", "google.co.ir", 
 
 
 def google_bad(entry):
-    """True, если Google локализует выход ноды в CN/HK/RU/IR — Antigravity такие выходы режет
-    («Detected location: CN»), даже когда ip-api показывает US/DE."""
+    """True, если Google локализует выход ноды в CN/HK/RU/IR или loadCodeAssist дал 400/403."""
     if not isinstance(entry, dict):
         return False
     if entry.get("google_bad") is True:
+        return True
+    if str(entry.get("ag") or "") in ("400", "403", "geoblock"):
         return True
     host = (entry.get("google_host") or "").strip().lower().rstrip("/")
     return any(host.endswith(b) for b in GOOGLE_BAD_SUFFIX)
@@ -587,9 +588,13 @@ def main():
         gcp_candidates.append("auto")
     pin_path = os.environ.get("SINGBOX_PIN", "/etc/sing-box/pinned_node")
     pinned = pick_pin(pin_path, own_tags + tags)
+    gcp_safe = [t for t in gcp_candidates if t not in own_tags and t != "auto"]
     default_gcp = own_tags[0] if own_tags else gcp_candidates[0]
-    if pinned and pinned in gcp_candidates:
-        default_gcp = pinned
+    if pinned:
+        if pinned in gcp_candidates:
+            default_gcp = pinned
+        elif gcp_safe:
+            default_gcp = gcp_safe[0]
 
     # Пул для YouTube / видео-стриминга (video):
     # Приоритет: 1) замер скорости (speed_mbps), 2) близость к кэшам Google Video в Европе (EU_GEO),

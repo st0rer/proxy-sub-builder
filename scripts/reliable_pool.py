@@ -94,17 +94,19 @@ def check_live(parsed, socks_port=18181, clash_port=19191, timeout=12):
         return {}
     cfg = {
         "log": {"level": "error"},
+        "dns": {"servers": [{"tag": "local", "type": "local"}]},
         "inbounds": [{"type": "socks", "tag": "socks-in", "listen": "127.0.0.1",
                       "listen_port": socks_port}],
         "outbounds": outbounds + [{"type": "selector", "tag": "sel", "outbounds": tags,
                                    "default": tags[0]},
                                   {"type": "direct", "tag": "direct"}],
-        "route": {"final": "sel"},
+        "route": {"final": "sel", "default_domain_resolver": "local"},
         "experimental": {"clash_api": {"external_controller": f"127.0.0.1:{clash_port}"}},
     }
     fd, path = tempfile.mkstemp(suffix=".json", prefix="relpool-")
     os.close(fd)
-    json.dump(cfg, open(path, "w", encoding="utf-8"))
+    with open(path, "w", encoding="utf-8") as fp:
+        json.dump(cfg, fp)
     proc = subprocess.Popen([SB_BIN, "run", "-c", path],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     res = {}
@@ -122,15 +124,23 @@ def check_live(parsed, socks_port=18181, clash_port=19191, timeout=12):
                             f"http://127.0.0.1:{clash_port}/proxies/sel"], capture_output=True)
             time.sleep(0.2)
 
-            def probe(url, tmo=timeout):
-                return subprocess.run(["curl", "-s", "-m", str(tmo), "--socks5-hostname",
-                                       f"127.0.0.1:{socks_port}", "-o", "/dev/null",
-                                       "-w", "%{http_code}:%{size_download}"],
-                                      capture_output=True, text=True).stdout.strip()
+            def probe(url, tmo=timeout, head=False):
+                cmd = ["curl", "-s"] + (["-I"] if head else []) + [
+                    "-m", str(tmo), "--socks5-hostname", f"127.0.0.1:{socks_port}",
+                    "-o", "/dev/null", "-w", "%{http_code}:%{size_download}", url,
+                ]
+                return subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
 
             tg = probe("https://api.telegram.org/", 10)
-            gem = probe(f"https://gemini.google.com/app", timeout)
+            gem = probe("https://gemini.google.com/app", timeout, head=True)
             k16 = probe("https://speed.cloudflare.com/__down?bytes=16384", timeout)
+            ag_out = subprocess.run(
+                ["curl", "-s", "-m", str(timeout), "--socks5-hostname", f"127.0.0.1:{socks_port}",
+                 "-X", "POST", "-H", "Content-Type: application/json", "-d", "{}",
+                 "-o", "/dev/null", "-w", "%{http_code}",
+                 "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"],
+                capture_output=True, text=True,
+            ).stdout.strip()
             gh = subprocess.run(["curl", "-s", "-m", str(timeout), "-L", "--socks5-hostname",
                                  f"127.0.0.1:{socks_port}", "-o", "/dev/null",
                                  "-w", "%{url_effective}", "https://www.google.com/"],
@@ -140,9 +150,10 @@ def check_live(parsed, socks_port=18181, clash_port=19191, timeout=12):
             res[link] = {
                 "tg": tg.split(":")[0],
                 "gemini": gem.split(":")[0],
+                "ag": ag_out,
                 "bytes16": int(float(size16 or 0)),
                 "google_host": host,
-                "google_bad": any(host.endswith(b) for b in GOOGLE_BAD),
+                "google_bad": any(host.endswith(b) for b in GOOGLE_BAD) or ag_out in ("400", "403"),
             }
     finally:
         proc.terminate()
@@ -162,11 +173,13 @@ def verdict(info):
         return False
     if info.get("google_bad"):
         return False
-    if info.get("gemini") != "200":
+    if str(info.get("ag") or "") in ("400", "403"):
+        return False
+    if info.get("gemini") not in ("200", "204") and str(info.get("ag") or "") not in ("200", "401"):
         return False
     if int(info.get("bytes16") or 0) < 15000:
         return False
-    return info.get("tg") in ("200", "302")
+    return info.get("tg") in ("200", "301", "302")
 
 
 def main():
