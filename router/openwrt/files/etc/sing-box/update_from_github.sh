@@ -156,7 +156,9 @@ for n in nodes:
                 code = p[1]
         elif line.lower().startswith("location:"):
             loc = line.split(":", 1)[1].strip()
-    geo[key]["gemini"] = "ok" if code == "200" else ("sorry" if "sorry" in loc else (code or "no_resp"))
+    # HEAD на gemini.google.com/app Google отдаёт то 200, то 204 — оба варианта «отдаёт»,
+    # иначе живые ноды вылетают из пула как gemini=204 (проверено 11.12.2026)
+    geo[key]["gemini"] = "ok" if code in ("200", "204") else ("sorry" if "sorry" in loc else (code or "no_resp"))
     r_tg = subprocess.run(["curl", "-s", "-m", "8", "--socks5-hostname", f"127.0.0.1:{socks_port}", "-o", "/dev/null", "-w", "%{http_code}", "https://web.telegram.org/"], capture_output=True, text=True)
     r_tga = subprocess.run(["curl", "-s", "-m", "8", "--socks5-hostname", f"127.0.0.1:{socks_port}", "-o", "/dev/null", "-w", "%{http_code}", "https://api.telegram.org/"], capture_output=True, text=True)
     r_rt = subprocess.run(["curl", "-s", "-m", "12", "--socks5-hostname", f"127.0.0.1:{socks_port}", "-o", "/dev/null", "-w", "%{http_code}", "https://rutracker.org/forum/index.php"], capture_output=True, text=True)
