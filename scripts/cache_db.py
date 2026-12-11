@@ -364,7 +364,7 @@ class CollectorDB:
                 )
 
     def get_ucb_source_weights(self, scope: str = "home", known_sources=()) -> dict:
-        """UCB1 приоритеты по источникам + отметка 'bloater' при >=150 тестов и 0 verified."""
+        """UCB1 приоритеты по источникам без завышения 0/1-фидов и с отсечкой мегасвалок."""
         rows = self.conn().execute(
             "SELECT source, tested, alive, verified FROM source_roi WHERE scope=?", (scope,)
         ).fetchall()
@@ -373,9 +373,10 @@ class CollectorDB:
         out = {}
         for src in set(stats) | set(known_sources):
             t, a, v = stats.get(src, (0, 0, 0))
-            mean = (v + 0.5) / (t + 15.0)
-            bonus = 0.25 * math.sqrt(math.log(total_t + 2.0) / (t + 1.0))
-            bloater = (t >= 150 and v == 0 and a <= 1)
+            eff_ok = v * 2.0 + a
+            mean = (eff_ok + 0.5) / (t + 20.0)
+            bonus = 0.08 * math.sqrt(math.log(total_t + 2.0) / (t + 10.0))
+            bloater = (t >= 150 and v == 0 and a <= 1) or (t >= 500 and (v * 2.0 + a * 0.5) / t < 0.01)
             out[src] = {
                 "tested": t, "alive": a, "verified": v,
                 "score": round(0.01 if bloater else (mean + bonus), 4),

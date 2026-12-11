@@ -185,6 +185,28 @@ def pick_candidates():
     b_hy2, b_vless, b_ss = budgets["hy2"], budgets["vless"], budgets["ss"]
     b_any, b_tuic, b_tr = budgets["anytls"], budgets["tuic"], budgets["trojan"]
 
+    # Подсети /24 с 0% проходимости на последних прогонах Pi (Yota) — пропускаем, не сжигая мобильный трафик
+    yota_dead_nets = set()
+    try:
+        import glob as _glob
+        net_tot, net_ok = {}, {}
+        for _rp in sorted(_glob.glob(os.path.join(CACHE, "runs", "*", "run.json")))[-8:]:
+            try:
+                _rd = json.load(open(_rp, encoding="utf-8"))
+            except Exception:
+                continue
+            for _row in _rd.get("out") or []:
+                _a = sa._host_of(_row.get("link") or "")
+                if not _a:
+                    continue
+                _n24 = _net24(_a[0])
+                net_tot[_n24] = net_tot.get(_n24, 0) + 1
+                if _row.get("delay"):
+                    net_ok[_n24] = net_ok.get(_n24, 0) + 1
+        yota_dead_nets = {n for n, t in net_tot.items() if t >= 8 and net_ok.get(n, 0) == 0}
+    except Exception:
+        pass
+
     def _host_blocked(host):
         if not host:
             return True
@@ -195,7 +217,7 @@ def pick_candidates():
                 g = cdb.geoip_lookup(host)
                 if g.get("cc") in ("RU", "BY", "IR", "KP", "CN"):
                     return True
-        return host in known_blocked_ips
+        return host in known_blocked_ips or _net24(host) in yota_dead_nets
 
     # 1. Извлекаем проверенные ноды из verified.json и исключаем RU-выходы (для Gemini они гарантированный 403)
     verif_f = os.path.join(CACHE, "verified.json")
@@ -406,7 +428,7 @@ def pick_candidates():
     verif_enough = int(os.environ.get("PI_VERIFIED_ENOUGH", "120"))
     raw_cap = int(os.environ.get("PI_RAW_CAP", "30"))
     skip_raw_pool = verified_picked >= verif_enough
-    limit_raw_pool = verified_picked >= 45
+    limit_raw_pool = verified_picked >= 25
     if verified_picked:
         print(f"  от рабочих нод N100 (verified/history/alive): {verified_picked} кандидатов", flush=True)
 

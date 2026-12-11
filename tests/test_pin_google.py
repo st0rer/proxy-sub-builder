@@ -315,5 +315,31 @@ class TestReliablePool(unittest.TestCase):
             self.assertFalse(any("RawUnverified" in c for c in cands))
 
 
+    def test_ucb_prefers_real_winners_over_untested_or_megabloater(self):
+        import tempfile, cache_db as cdb
+        with tempfile.TemporaryDirectory() as tmp:
+            db = cdb.CollectorDB(os.path.join(tmp, "c.db"))
+            try:
+                smap = {}
+                # 1) Empty 0/1 source
+                smap["vless://1@1.1.1.1:443"] = "empty_1"
+                # 2) Huge bloater: 600 tested, 1 alive, 0 verified (<1%)
+                bloater_urls = [f"vless://1@2.2.{i//200}.{i%200+1}:443" for i in range(600)]
+                for u in bloater_urls:
+                    smap[u] = "mega_dump"
+                # 3) Proven winner: 40 tested, 10 alive, 6 verified
+                win_urls = [f"ss://YWVzLTEyOC1nY206cGFzcw==@3.3.3.{i+1}:8388" for i in range(40)]
+                for u in win_urls:
+                    smap[u] = "winner_src"
+                db.record_source_outcomes(smap, list(smap.keys()), alive_urls=[bloater_urls[0]] + win_urls[:10], verified_urls=win_urls[:6], scope="home")
+                ucb = db.get_ucb_source_weights("home", ["empty_1", "mega_dump", "winner_src"])
+                self.assertTrue(ucb["mega_dump"]["bloater"])
+                self.assertFalse(ucb["winner_src"]["bloater"])
+                self.assertGreater(ucb["winner_src"]["score"], ucb["empty_1"]["score"])
+                self.assertGreater(ucb["winner_src"]["score"], ucb["mega_dump"]["score"])
+            finally:
+                db.close()
+
+
 if __name__ == "__main__":
     unittest.main()
