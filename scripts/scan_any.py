@@ -487,8 +487,9 @@ def collect():
         src_stats = {}
     good_learned_sources = {
         k for k, v in src_stats.items()
-        if isinstance(v, dict) and v.get("verified", 0) > 0
-        and (v.get("verified", 0) / max(1, v.get("tested", 1))) >= 0.01
+        if isinstance(v, dict) and v.get("tested", 0) >= 30 and v.get("verified", 0) >= 3
+        and (v.get("verified", 0) / max(1, v.get("tested", 1))) >= 0.03
+        and not ucb_weights.get(k, {}).get("bloater")
     }
     ucb_weights = db.get_ucb_source_weights("home", [n for n, _ in all_src]) if db is not None else {}
     bloater_cap = int(os.environ.get("SCAN_BLOATER_CAP", "350"))
@@ -514,7 +515,7 @@ def collect():
             found = extract_raw_links(raw)
             is_t1 = name in TIER1_SOURCES or name in good_learned_sources
             # Ограничиваем "шумные" не-Tier1 фиды, но никогда не теряем редкие схемы (anytls/tuic/hy2)
-            if (not is_t1) and ucb_weights.get(name, {}).get("bloater") and len(found) > bloater_cap:
+            if (not is_t1) and (ucb_weights.get(name, {}).get("bloater") or len(found) > 2500) and len(found) > bloater_cap:
                 rare_keep = [x for x in found if x.startswith(("anytls://", "tuic://", "hy2://", "hysteria2://", "hysteria://"))]
                 other_list = sorted(x for x in found if x not in set(rare_keep))
                 rnd_b = random.Random(int(time.time() // 3600))
@@ -1146,7 +1147,7 @@ def latency(n_vless=1400):
         non_443 = 1 if (hp and hp[1] != 443) else 0
         has_obfs = 1 if ("obfs=" in l or "salamander" in l) else 0
         return (non_443, has_obfs)
-    default_hy2_cap = "450" if only else ("220" if use_native_probe else "200")
+    default_hy2_cap = "450" if only else ("60" if use_native_probe else "120")
     max_hy2 = int(os.environ.get("SCAN_MAX_HY2", default_hy2_cap))
     hy2 = diverse_cap(sorted(sort_untested_first(hy2), key=_hy2_sort_key, reverse=True), per_addr=1, per_net=4)[:max_hy2]
     rare = diverse_cap(sort_untested_first(rare), per_addr=2, per_net=6)
@@ -1228,7 +1229,7 @@ def latency(n_vless=1400):
         if sibs:
             print(f"усиление пула: +{len(sibs)} непроверенных родственников живых панелей (<24ч)", flush=True)
         # Чередуем семейства round-robin, чтобы WS не вытеснял Reality/SS/Trojan при обрезке пула
-        buckets = [bw[:per_tcp], br[:per_tcp], t_ss[:per_tcp], t_tr[:per_tcp], bo[:per_tcp], bg[:per_tcp // 2], t_vm[:max(180, per_tcp // 5)]]
+        buckets = [t_ss[:per_tcp], br[:per_tcp], t_tr[:per_tcp], bw[:max(1200, int(per_tcp * 0.6))], bo[:max(900, per_tcp // 2)], bg[:per_tcp // 3], t_vm[:min(300, max(120, per_tcp // 6))]]
         tcp_raw = list(sibs)
         sib_set = set(sibs)
         max_b = max((len(b) for b in buckets), default=0)
@@ -1945,7 +1946,7 @@ def verify(n=45):
     except Exception:
         hist = {}
     now = time.time()
-    STALE_H = float(os.environ.get("VERIFY_STALE_H", "12"))
+    STALE_H = float(os.environ.get("VERIFY_STALE_H", "4"))
     chosen = {l for l, _ in top}
 
     def _hist_ts(v):
@@ -1962,7 +1963,7 @@ def verify(n=45):
         ),
         key=lambda x: (x[0], x[1]),
     )
-    budget_stale = max(6, min(80, int(n * 0.25)))
+    budget_stale = max(12, min(160, int(n * 0.30)))
     stale_picked = [l for _sp, _ts, l in stale[:budget_stale]]
     for l in stale_picked:
         top.append((l, 0))
@@ -1978,7 +1979,6 @@ def verify(n=45):
                 print(f"{i:3} dead {link[:55]}", flush=True)
     else:
         out = verify_batch(top)
-    json.dump(out, open(VERIFIED_F, "w"), indent=1, ensure_ascii=False)
     ok_by_link = {v["link"]: v for v in out}
     tested_links = {l for l, _ in top}
     pruned = 0
@@ -2046,7 +2046,37 @@ def verify(n=45):
             db.close()
     except Exception:
         pass
-    print(f"verified: {len(out)} (перепроверено из старых: {len(stale_picked)}, удалено мёртвых/RU из history: {pruned})")
+    # Сохраняем в verified.json текущие + свежие (<8ч) проверенные ноды из history без сбоев
+    fresh_pool_h = float(os.environ.get("VERIFIED_POOL_MAX_AGE_H", "8"))
+    merged_verif = list(out)
+    seen_verif_links = {v["link"] for v in merged_verif}
+    for lk, hv in sorted(hist.items(), key=lambda kv: -(float(kv[1].get("speed") or 0.0) if isinstance(kv[1], dict) else 0.0)):
+        if lk in seen_verif_links or lk in tested_links or not isinstance(hv, dict):
+            continue
+        if int(hv.get("consecutive_fails") or 0) > 0:
+            continue
+        sp = float(hv.get("speed") or 0.0)
+        ts_h = float(hv.get("ts") or 0.0)
+        cc_h = str(hv.get("cc") or "").upper()
+        if sp < 0.03 or now - ts_h > fresh_pool_h * 3600 or cc_h in skip_ccs:
+            continue
+        merged_verif.append({
+            "link": lk,
+            "proto": lk.split("://")[0],
+            "ip": hv.get("ip") or "",
+            "cc": cc_h or "??",
+            "city": hv.get("city") or "",
+            "isp": hv.get("isp") or "",
+            "delay": int(hv.get("delay") or 200),
+            "speed_MBps": round(sp, 2),
+            "speed_measured": True,
+        })
+        seen_verif_links.add(lk)
+        if len(merged_verif) >= 150:
+            break
+    merged_verif.sort(key=lambda x: (-float(x.get("speed_MBps") or 0.0), int(x.get("delay") or 9999)))
+    json.dump(merged_verif, open(VERIFIED_F, "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+    print(f"verified: {len(out)} новых (всего в свежем пуле verified.json: {len(merged_verif)}, перепроверено из старых: {len(stale_picked)}, удалено мёртвых/RU из history: {pruned})")
 
 
 def report():

@@ -243,6 +243,8 @@ func probe204(ctx context.Context, ob N.Dialer, client *http.Client, testURLs []
 					lbl := "gstatic"
 					if strings.Contains(u, "cloudflare") {
 						lbl = "cp-cf"
+					} else if strings.HasPrefix(u, "http://connectivitycheck") {
+						lbl = "gstatic-http"
 					}
 					ch <- raceRes{delay: int(d), label: lbl}
 					return
@@ -612,6 +614,7 @@ func main() {
 
 	testURLs := []string{
 		"https://www.gstatic.com/generate_204",
+		"http://connectivitycheck.gstatic.com/generate_204",
 		"http://cp.cloudflare.com/generate_204",
 	}
 
@@ -646,7 +649,7 @@ func main() {
 				}
 				if *mode != "latency" && *check16k && stage != "body16k" {
 					d16, _, r16 := probe204(baseCtx, a.outbound, client, []string{"https://speed.cloudflare.com/__down?bytes=16384"}, passTmo+2*time.Second, true)
-					if d16 <= 0 && strings.HasPrefix(r16, "http-") && r16 != "http-short" {
+					if d16 <= 0 && r16 != "http-short" {
 						d16_2, _, r16_2 := probe204(baseCtx, a.outbound, client, []string{"http://cachefly.cachefly.net/1mb.test"}, passTmo+2*time.Second, true)
 						if d16_2 > 0 {
 							d16, r16 = d16_2, ""

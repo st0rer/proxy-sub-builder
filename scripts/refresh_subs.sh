@@ -50,13 +50,16 @@ curl -s -o /dev/null --max-time 6 https://api.github.com/rate_limit && gh_ok=1
   # сайты-каталоги ключей: их нет в GitHub-списках, часть отдаёт ссылки только в HTML.
   # vpnkeys.me перепроверяет ключи каждые 60 с — выход живыми там 8/12 против 1/4 у GitHub.
   timeout 180 $PY_SCRAPLING "$B/scrape_web.py" \
-    "https://vpnkeys.me/" "https://t.me/s/outlineOpenKey" \
+    "https://t.me/s/outlineOpenKey" \
     || echo "scrape failed (не критично: списки GitHub остаются)"
 
   # редкие протоколы (anytls/tuic/hysteria v1) почти не встречаются в GitHub-списках,
   # но регулярно постятся в телеграм-каналах: берём публичные превью t.me/s/
-  timeout 600 python3 "$B/discover_channels.py" --search \
-    || echo "discover_channels failed (не критично)"
+  DISC_STAMP="$VPN_CACHE/.discover_stamp"
+  if [ ! -f "$DISC_STAMP" ] || [ -n "$(find "$DISC_STAMP" -mmin +1200 2>/dev/null)" ]; then
+    timeout 600 python3 "$B/discover_channels.py" --search && touch "$DISC_STAMP" \
+      || echo "discover_channels failed (не критично)"
+  fi
   TG_MAX_SEC=140 timeout 220 python3 "$B/tg_scrape.py" 220 \
     || echo "tg_scrape failed (не критично)"
 
