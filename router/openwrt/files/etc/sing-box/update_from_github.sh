@@ -168,13 +168,20 @@ for n in nodes:
     geo[key]["tg_api"] = r_tga.stdout.strip() or f"rc{r_tga.returncode}"
     geo[key]["rt"] = r_rt.stdout.strip() or f"rc{r_rt.returncode}"
     geo[key]["b16k"] = r_16k.stdout.strip() or f"rc{r_16k.returncode}"
+    r_ag = subprocess.run(["curl", "-s", "-m", "7", "--socks5-hostname", f"127.0.0.1:{socks_port}",
+                           "-X", "POST", "-H", "Content-Type: application/json", "-d", "{}",
+                           "-o", "/dev/null", "-w", "%{http_code}",
+                           "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"],
+                          capture_output=True, text=True)
+    ag_code = r_ag.stdout.strip() or f"rc{r_ag.returncode}"
+    geo[key]["ag"] = ag_code
     r_g = subprocess.run(["curl", "-s", "-L", "-m", "10", "--socks5-hostname", f"127.0.0.1:{socks_port}",
                           "-o", "/dev/null", "-w", "%{url_effective}", "https://www.google.com/"],
                          capture_output=True, text=True)
     g_host = (r_g.stdout.strip().split("://", 1)[-1].split("/", 1)[0] or "").lower()
     geo[key]["google_host"] = g_host
-    geo[key]["google_bad"] = any(g_host.endswith(b) for b in
-                                 ("google.com.hk", "google.cn", "google.ru", "google.co.ir", "google.co.kp"))
+    geo[key]["google_bad"] = (ag_code in ("400", "403") or any(g_host.endswith(b) for b in
+                              ("google.com.hk", "google.cn", "google.ru", "google.co.ir", "google.co.kp")))
     # Гейт MITM и залипаний: оба телеграм-хоста + 16KB body (отсекает Tempest 163.123.193.* и др. >1KB-обрывы)
     tg_ok = r_tg.returncode == 0 and r_tg.stdout.strip() in ("200", "301", "302")
     tga_ok = r_tga.returncode == 0 and r_tga.stdout.strip() in ("200", "301", "302")
@@ -236,23 +243,39 @@ try:
     geo = json.load(open(geo_path))
 except Exception:
     geo = {}
+GOOGLE_BAD = ("google.com.hk", "google.cn", "google.ru", "google.co.ir", "google.co.kp")
+NOT_GCP_CC = {"RU", "BY", "HK", "CN", "IR", "KP"}
+NOT_GCP_HOST = ("m247", "my-fade")
 def gkey(o):
-    return f"{o['type']}|{o['server']}|{o.get('server_port')}"
+    port = o.get("server_port") or (o.get("server_ports") or [""])[0]
+    return f"{o['type']}|{o['server']}|{port}"
 tags = [o["tag"] for o in cfg.get("outbounds", []) if o.get("server")]
 score = {}
 for o in cfg.get("outbounds", []):
     if not o.get("server"):
         continue
     g = geo.get(gkey(o)) or {}
+    ghost = (g.get("google_host") or "").strip().lower().rstrip("/")
+    isp = (g.get("isp") or "").lower()
+    sni = ((o.get("tls") or {}).get("server_name") or "").lower()
+    srv = (o.get("server") or "").lower()
+    if (g.get("google_bad") or str(g.get("ag") or "") in ("400", "403")
+            or any(ghost.endswith(b) for b in GOOGLE_BAD)
+            or (g.get("cc") or "").upper() in NOT_GCP_CC
+            or any(h in isp or h in sni or h in srv for h in NOT_GCP_HOST)):
+        score[o["tag"]] = -1
+        continue
     s = 0
     if g.get("tls_ok"):
         s += 4
     if (g.get("gemini") or "") == "ok":
         s += 2
+    if str(g.get("ag") or "") in ("200", "401"):
+        s += 2
     if str(g.get("rt")) in ("200", "301", "302"):
         s += 1
     score[o["tag"]] = s
-eligible = [t for t in tags if score.get(t, 0) >= 4]
+eligible = [t for t in tags if score.get(t, -1) >= 4]
 best = ""
 if eligible:
     best = sorted(eligible, key=lambda t: (-score[t], tags.index(t)))[0]

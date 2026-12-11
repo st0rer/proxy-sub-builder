@@ -18,20 +18,52 @@ import sys
 
 DEFAULT_PIN = "/etc/sing-box/pinned_node"
 GOOGLE_BAD = ("google.com.hk", "google.cn", "google.ru", "google.co.ir", "google.co.kp")
+NOT_GCP_CC = {"RU", "BY", "HK", "CN", "IR", "KP"}
+NOT_GCP_HOST = ("m247", "my-fade")
 
 
 def node_key(ob):
-    return f"{ob.get('type')}|{ob.get('server')}|{ob.get('server_port')}"
+    port = ob.get("server_port") or (ob.get("server_ports") or [""])[0]
+    return f"{ob.get('type')}|{ob.get('server')}|{port}"
 
 
-def score(entry):
-    """4 — прошёл TLS-гейт, 2 — Gemini ok, 1 — RuTracker отвечает; 0 — «грязный» Google."""
+def is_gcp_safe(ob, entry):
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("google_bad") is True:
+        return False
+    ghost = (entry.get("google_host") or "").strip().lower().rstrip("/")
+    if any(ghost.endswith(b) for b in GOOGLE_BAD):
+        return False
+    if str(entry.get("ag") or "") in ("400", "403", "geoblock"):
+        return False
+    if (entry.get("cc") or "").upper() in NOT_GCP_CC:
+        return False
+    isp = (entry.get("isp") or "").lower()
+    sni = ((ob.get("tls") or {}).get("server_name") or "").lower()
+    srv = (ob.get("server") or "").lower()
+    if any(h in isp or h in sni or h in srv for h in NOT_GCP_HOST):
+        return False
+    return True
+
+
+def score(entry, ob=None):
+    """4 — прошёл TLS-гейт, 2 — Gemini ok, 2 — Antigravity loadCodeAssist ok, 1 — RuTracker; -1 — геоблок."""
     if not isinstance(entry, dict) or entry.get("google_bad") is True:
+        return -1
+    if str(entry.get("ag") or "") in ("400", "403", "geoblock"):
+        return -1
+    ghost = (entry.get("google_host") or "").strip().lower().rstrip("/")
+    if any(ghost.endswith(b) for b in GOOGLE_BAD):
+        return -1
+    if ob is not None and not is_gcp_safe(ob, entry):
         return -1
     s = 0
     if entry.get("tls_ok"):
         s += 4
     if (entry.get("gemini") or "") == "ok":
+        s += 2
+    if str(entry.get("ag") or "") in ("200", "401", "ok"):
         s += 2
     if str(entry.get("rt")) in ("200", "301", "302"):
         s += 1
@@ -39,14 +71,14 @@ def score(entry):
 
 
 def pick(geo, cfg, min_score=4):
-    """Возвращает (tag, score) лучшей ноды или ('', -1)."""
+    """Возвращает (tag, score) лучшей безопасной для Antigravity и обхода ноды или ('', -1)."""
     tags, scores = [], {}
     for ob in cfg.get("outbounds", []):
         if not ob.get("server"):
             continue
         tag = ob.get("tag")
         tags.append(tag)
-        scores[tag] = score(geo.get(node_key(ob)))
+        scores[tag] = score(geo.get(node_key(ob)), ob=ob)
     eligible = [t for t in tags if scores.get(t, -1) >= min_score]
     if not eligible:
         return "", -1

@@ -81,6 +81,7 @@ curl -s -o /dev/null --max-time 6 https://api.github.com/rate_limit && gh_ok=1
     if [ "$gh_ok" -eq 1 ]; then
       python3 "$B/publish_pub.py"        || echo "repo publish failed"
       python3 "$B/publish_pub.py" --gist || echo "gist publish failed"
+      timeout 180 python3 "$B/reliable_pool.py" --publish || echo "reliable_pool failed (не критично)"
     else
       echo "GitHub недоступен — публикую только локально, на GitHub уйдёт на следующем прогоне"
     fi
