@@ -23,7 +23,7 @@ SUB = os.environ.get("SUB_DIR") or os.path.join(paths.OUT, "sub")
 GOOD = os.environ.get("SUB_GOOD") or os.path.join(HOME, "vpn_results", "good")
 FILES = tuple(os.environ.get("SUB_FILES", "nodes.txt,v2ray.txt,clash.yaml,hy2.txt,hy2_nodes.txt,singbox.json,index.json,nodes-yota.txt").split(","))
 KEEP = 6
-MIN_NODES = int(os.environ.get("SUB_MIN_NODES", "20"))
+MIN_NODES = int(os.environ.get("SUB_MIN_NODES", "10"))
 SINGBOX = paths.binary("sing-box")
 
 

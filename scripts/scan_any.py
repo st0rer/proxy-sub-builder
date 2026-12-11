@@ -1121,10 +1121,12 @@ def latency(n_vless=1400):
         def item_key(x):
             base = x.split("#", 1)[0]
             src = link_src_map.get(base) or link_src_map.get(x) or ""
-            ucb = float(ucb_weights.get(src, {}).get("score", 0.2)) if src else 0.2
+            info_u = ucb_weights.get(src, {}) if src else {}
+            ucb = float(info_u.get("score", 0.2))
+            not_bloater = 0 if info_u.get("bloater") else 1
             is_t1 = 1 if x in tier1_set else 0
             is_new = 1 if x not in recently_tested else 0
-            return (is_new, is_t1, round(ucb, 2), rnd.random())
+            return (not_bloater, is_new, round(ucb, 2), is_t1, rnd.random())
         return sorted(lst, key=item_key, reverse=True)
 
     use_native_probe = (runner == run_chunk_sb and SCAN_USE_SB_PROBE != "0" and os.path.exists(SB_PROBE))
@@ -1188,7 +1190,7 @@ def latency(n_vless=1400):
                 check_tls=do_tls,
                 tcp_timeout=float(os.environ.get("SCAN_PRE_TCP_TIMEOUT", "1.8")),
                 tls_timeout=float(os.environ.get("SCAN_PRE_TLS_TIMEOUT", "2.6")),
-                concurrency=int(os.environ.get("SCAN_PRE_CONC", "512")),
+                concurrency=int(os.environ.get("SCAN_PRE_CONC", "384")),
             )
             print(f"Async TCP+TLS предфильтр: {len(kept)}/{len(tcp_links)} за {time.time()-t_pre:.1f}s", flush=True)
             return kept
@@ -1250,7 +1252,7 @@ def latency(n_vless=1400):
                 nodes,
                 probe_bin=SB_PROBE,
                 mode="latency",
-                par=int(os.environ.get("SCAN_PROBE_PAR", "128")),
+                par=int(os.environ.get("SCAN_PROBE_PAR", "80")),
                 timeout=int(os.environ.get("SCAN_PROBE_TIMEOUT", "6")),
                 tries=int(os.environ.get("SCAN_PROBE_TRIES", "2")),
                 check_16k=False,
@@ -1678,7 +1680,7 @@ def _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv):
         nodes,
         probe_bin=SB_PROBE,
         mode="verify",
-        par=int(os.environ.get("VERIFY_PROBE_PAR", "80")),
+        par=int(os.environ.get("VERIFY_PROBE_PAR", "64")),
         timeout=int(os.environ.get("VERIFY_PROBE_TIMEOUT", "9")),
         tries=int(os.environ.get("VERIFY_PROBE_TRIES", "2")),
         check_16k=True,
