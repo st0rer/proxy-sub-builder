@@ -485,13 +485,13 @@ def collect():
             src_stats = json.load(f)
     except Exception:
         src_stats = {}
+    ucb_weights = db.get_ucb_source_weights("home", [n for n, _ in all_src]) if db is not None else {}
     good_learned_sources = {
         k for k, v in src_stats.items()
         if isinstance(v, dict) and v.get("tested", 0) >= 30 and v.get("verified", 0) >= 3
         and (v.get("verified", 0) / max(1, v.get("tested", 1))) >= 0.03
         and not ucb_weights.get(k, {}).get("bloater")
     }
-    ucb_weights = db.get_ucb_source_weights("home", [n for n, _ in all_src]) if db is not None else {}
     bloater_cap = int(os.environ.get("SCAN_BLOATER_CAP", "350"))
     tier1_raw = set()
     link_sources = {}
