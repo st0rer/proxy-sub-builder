@@ -18,6 +18,23 @@
 gstatic недоступен, а данные при этом ходят. Замер на 42 отвергнутых нодах: 4
 живых (27 % от достижимых) при проверке одним URL.
 
+## Локализация Google (отдельный гейт для Antigravity)
+
+`ip-api` и Google расходятся: нода может числиться US/DE, а Google метит её CN/HK —
+тогда сервис отвечает `Detected location: CN` и `400 User location is not supported`.
+Дешёвый оракул (один запрос на ноду):
+
+```bash
+curl -sL --socks5-hostname 127.0.0.1:1080 -o /dev/null -w '%{url_effective}' https://www.google.com/
+# https://www.google.com/     → локализация чистая
+# https://www.google.com.hk/  → CN/HK, для Antigravity не годится
+```
+
+В замер пишутся `google_host` и `google_bad`; `sbgen.py` не берёт такие ноды в пул
+`gcp` (счётчик `google=` в итоговой строке), `pick_pin.py` не выбирает их пином.
+`ipinfo`/`ip-api` для этого гейта не годятся, а переключение селектора `proxy` на
+роутере меряет не ту ноду: `google.com` матчится правилом `→ gcp`.
+
 ## Что было сломано (замер 16.11.2026, 101 нода, мобильный оператор)
 
 | метрика | значение |

@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""pick_pin.py — выбрать «пин-ноду» и прописать её дефолтом в конфиг.
+
+Зачем: дефолт `own_tags[0]` (свой VDS) опасен — когда он недоступен у оператора,
+каждый рестарт уводит proxy/gcp/video в мёртвый туннель. Пин-нода выбирается по
+результатам замера (`geo`): живой TLS-гейт, вердикт Gemini и чистая локализация Google.
+
+Использование (на роутере, после генерации отфильтрованного конфига):
+  python3 pick_pin.py --geo /tmp/singbox_update/sb-geo.json --config /etc/sing-box/config.json
+
+Пишет тег в --pin-file (по умолчанию `/etc/sing-box/pinned_node`) и правит
+`default` у селекторов proxy/gcp/video, если тег состоит в группе.
+"""
+import argparse
+import json
+import os
+import sys
+
+DEFAULT_PIN = "/etc/sing-box/pinned_node"
+GOOGLE_BAD = ("google.com.hk", "google.cn", "google.ru", "google.co.ir", "google.co.kp")
+
+
+def node_key(ob):
+    return f"{ob.get('type')}|{ob.get('server')}|{ob.get('server_port')}"
+
+
+def score(entry):
+    """4 — прошёл TLS-гейт, 2 — Gemini ok, 1 — RuTracker отвечает; 0 — «грязный» Google."""
+    if not isinstance(entry, dict) or entry.get("google_bad") is True:
+        return -1
+    s = 0
+    if entry.get("tls_ok"):
+        s += 4
+    if (entry.get("gemini") or "") == "ok":
+        s += 2
+    if str(entry.get("rt")) in ("200", "301", "302"):
+        s += 1
+    return s
+
+
+def pick(geo, cfg, min_score=4):
+    """Возвращает (tag, score) лучшей ноды или ('', -1)."""
+    tags, scores = [], {}
+    for ob in cfg.get("outbounds", []):
+        if not ob.get("server"):
+            continue
+        tag = ob.get("tag")
+        tags.append(tag)
+        scores[tag] = score(geo.get(node_key(ob)))
+    eligible = [t for t in tags if scores.get(t, -1) >= min_score]
+    if not eligible:
+        return "", -1
+    best = sorted(eligible, key=lambda t: (-scores[t], tags.index(t)))[0]
+    return best, scores[best]
+
+
+def apply(cfg, tag):
+    """Прописывает tag дефолтом во все селекторы, где он есть в группе."""
+    changed = []
+    for ob in cfg.get("outbounds", []):
+        if ob.get("type") == "selector" and tag in (ob.get("outbounds") or []):
+            ob["default"] = tag
+            changed.append(ob.get("tag"))
+    return changed
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--geo", required=True)
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--pin-file", default=DEFAULT_PIN)
+    ap.add_argument("--min-score", type=int, default=4)
+    args = ap.parse_args()
+
+    try:
+        geo = json.load(open(args.geo, encoding="utf-8"))
+    except Exception as e:
+        print(f"geo не прочитан: {e}", file=sys.stderr)
+        return 1
+    cfg = json.load(open(args.config, encoding="utf-8"))
+    tag, sc = pick(geo, cfg, args.min_score)
+    if not tag:
+        print("пин не выбран: ни одна нода не прошла гейт", file=sys.stderr)
+        return 1
+    changed = apply(cfg, tag)
+    with open(args.config, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=4)
+    try:
+        with open(args.pin_file, "w", encoding="utf-8") as f:
+            f.write(tag + "\n")
+    except OSError as e:
+        print(f"пин-файл не записан: {e}", file=sys.stderr)
+    print(f"pinned: {tag} (score {sc}, селекторы: {','.join(changed) or 'нет'})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

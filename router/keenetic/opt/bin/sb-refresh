@@ -123,6 +123,16 @@ for n in nodes:
 
     geo[key]['gemini'] = 'ok' if code == '200' else ('sorry' if 'sorry' in loc else (code or 'no_resp'))
 
+    # Локализация Google: Antigravity режет выходы, которые Google считает CN/HK/RU/IR,
+    # даже когда ip-api показывает US/DE («Detected location: CN»).
+    gh = subprocess.run(['/opt/bin/curl', '-s', '-L', '-m', '10', '--socks5-hostname', '127.0.0.1:1080',
+                         '-o', '/dev/null', '-w', '%{url_effective}', 'https://www.google.com/'],
+                        capture_output=True, text=True).stdout.strip()
+    g_host = (gh.split('://', 1)[-1].split('/', 1)[0] or '').lower()
+    geo[key]['google_host'] = g_host
+    geo[key]['google_bad'] = any(g_host.endswith(b) for b in
+                                 ('google.com.hk', 'google.cn', 'google.ru', 'google.co.ir', 'google.co.kp'))
+
 sw_fail = sum(1 for v in geo.values() if v.get('err') == 'switch_failed')
 json.dump(geo, open(geo_path, 'w'), indent=1, ensure_ascii=False)
 if sw_fail > max(2, len(nodes) // 3):
@@ -157,6 +167,10 @@ if ! /opt/bin/sing-box check -c "$FILTERED_CFG" >/dev/null 2>&1; then
 	log "ОШИБКА: Отфильтрованный конфиг не валиден"
 	exit 1
 fi
+
+# 2b. Пин-нода: дефолт селекторов на проверенный выход, а не на свой VDS
+/opt/bin/python3 /opt/bin/pick_pin.py --geo "$GEO_FILE" --config "$FILTERED_CFG" --pin-file /opt/etc/sing-box/pinned_node || \
+	log "ПРЕДУПРЕЖДЕНИЕ: пин-нода не выбрана — дефолты остались прежними"
 
 mv "$FILTERED_CFG" "$CFG_TARGET"
 # Сбор мусора: удаляем промежуточный тяжелый конфиг полного пула
