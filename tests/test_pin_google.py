@@ -225,6 +225,9 @@ class TestReliablePool(unittest.TestCase):
         from unittest.mock import patch
         ips = {f"v{i}": f"163.123.193.{i}" for i in range(1, 7)}
         ips["v99"] = "185.44.66.12"
+        ips["v6a"] = "2a01:4f8:c010:24b7::1"
+        ips["v6b"] = "2a01:4f8:c010:24b7::2"
+        ips["v6c"] = "2a01:4f8:c010:24b7::3"
         geo = {ip: {"cc": "DE", "city": "Frankfurt", "isp": "Tempest"} for ip in ips.values()}
         with patch.dict(os.environ, {"MAX_PER_EXIT_NET24": "2"}):
             live = sa._resolve_and_filter_ips(ips, geo, set(), max_per_exit=2)
@@ -234,6 +237,7 @@ class TestReliablePool(unittest.TestCase):
             net24_counts[n24] = net24_counts.get(n24, 0) + 1
         self.assertEqual(net24_counts.get("163.123.193"), 2)
         self.assertEqual(net24_counts.get("185.44.66"), 1)
+        self.assertEqual(sum(1 for _, ip, _ in live if ip.startswith("2a01:4f8:c010:24b7")), 2)
 
         seen_bodies = []
         def fake_api(method, path, body=None, raw=False, kind="repo"):

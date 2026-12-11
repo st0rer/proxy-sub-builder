@@ -1092,7 +1092,8 @@ def latency(n_vless=1400):
 
     # Ротация + приоритет источников: Tier 1 (проверенные/свежие TG) непроверенные первыми
     db = cdb.CollectorDB() if cdb is not None else None
-    recently_tested = db.recent_tested("home", 7 * 86400) if db is not None else set()
+    retest_h = int(os.environ.get("SCAN_RETEST_H", "24"))
+    recently_tested = db.recent_tested("home", retest_h * 3600) if db is not None else set()
     if os.path.exists(TESTED_F):
         try:
             with open(TESTED_F, encoding="utf-8") as tf:
@@ -1250,7 +1251,7 @@ def latency(n_vless=1400):
                 probe_bin=SB_PROBE,
                 mode="latency",
                 par=int(os.environ.get("SCAN_PROBE_PAR", "128")),
-                timeout=int(os.environ.get("SCAN_PROBE_TIMEOUT", "4")),
+                timeout=int(os.environ.get("SCAN_PROBE_TIMEOUT", "6")),
                 tries=int(os.environ.get("SCAN_PROBE_TRIES", "2")),
                 check_16k=False,
                 ip=False,
@@ -1646,7 +1647,12 @@ def _resolve_and_filter_ips(ips, geo_cache, skip_ccs, max_per_exit):
             skipped_ru += 1
             continue
         parts = ip.split(".")
-        net24 = ".".join(parts[:3]) if len(parts) == 4 and all(x.isdigit() for x in parts) else ip
+        if len(parts) == 4 and all(x.isdigit() for x in parts):
+            net24 = ".".join(parts[:3])
+        elif ":" in ip:
+            net24 = ":".join(ip.split(":")[:4])
+        else:
+            net24 = ip
         if (max_per_exit > 0 and cnt.get(ip, 0) >= max_per_exit) or (
             max_per_net24 > 0 and net_cnt.get(net24, 0) >= max_per_net24
         ):
@@ -1673,7 +1679,7 @@ def _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv):
         probe_bin=SB_PROBE,
         mode="verify",
         par=int(os.environ.get("VERIFY_PROBE_PAR", "80")),
-        timeout=int(os.environ.get("VERIFY_PROBE_TIMEOUT", "6")),
+        timeout=int(os.environ.get("VERIFY_PROBE_TIMEOUT", "9")),
         tries=int(os.environ.get("VERIFY_PROBE_TRIES", "2")),
         check_16k=True,
         ip=True,
@@ -1854,7 +1860,9 @@ def verify(n=45):
             return None
         h = a[0]
         parts = h.split(".")
-        return ".".join(parts[:3]) if len(parts) == 4 and all(x.isdigit() for x in parts) else h
+        if len(parts) == 4 and all(x.isdigit() for x in parts):
+            return ".".join(parts[:3])
+        return ":".join(h.split(":")[:4]) if ":" in h else h
 
     def pick(cands, budget, per_addr=1, per_net=2):
         # Балансируем /24 подсети: фермы из одной подсети не выедают слоты верификации
