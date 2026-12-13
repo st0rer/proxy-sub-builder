@@ -64,6 +64,9 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="ограничить число нод (для теста)")
     ap.add_argument("--par", type=int, default=8, help="параллельных проб")
     ap.add_argument("--timeout", type=int, default=8)
+    ap.add_argument("--speed-top", type=int, default=12, help="мерить скорость у N лучших по задержке")
+    ap.add_argument("--speed-bytes", type=int, default=1000000)
+    ap.add_argument("--speed-timeout", type=int, default=10)
     ap.add_argument("--publish-dir", default=OUT_DIR)
     args = ap.parse_args()
 
@@ -104,8 +107,10 @@ def main():
                           "outbound": o} for o in nodes]}
     t0 = time.time()
     r = subprocess.run([PROBE, "-input", "-", "-mode", "verify", "-gemini", "-ip",
-                        "-tls-check", "-speed-top", "0", "-par", str(args.par),
-                        "-timeout", str(args.timeout)],
+                        "-tls-check", "-speed-top", str(args.speed_top),
+                        "-speed-bytes", str(args.speed_bytes),
+                        "-speed-timeout", str(args.speed_timeout),
+                        "-par", str(args.par), "-timeout", str(args.timeout)],
                        input=json.dumps(payload), capture_output=True, text=True, timeout=1800)
     if r.returncode != 0 and not r.stdout.strip():
         log(f"ОШИБКА: sb-probe: {(r.stderr or '')[:300]}")
@@ -138,6 +143,7 @@ def main():
             "ms204": delay,
             "ms204b": delay,
             "p8443": "200" if res.get("high_port") else "000",
+            "speed": float(res.get("speed_MBps") or 0.0),
             "google_host": "",
             "google_bad": (res.get("gemini") == "geoblock"),
         }

@@ -63,6 +63,19 @@ def _ms(entry):
         return 0
 
 
+def _speed(entry):
+    """Пропускная способность в МБ/с из замера; None = не измерялась."""
+    if not isinstance(entry, dict):
+        return None
+    val = entry.get("speed")
+    if val is None:
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def score(entry, ob=None):
     """4 — прошёл TLS-гейт, 2 — Gemini ok, 2 — Antigravity loadCodeAssist ok, 1 — RuTracker; -1 — геоблок.
 
@@ -96,6 +109,14 @@ def score(entry, ob=None):
         s += 1
     if ms > 900:
         s -= 1
+    # Пропускная способность: нода с пингом 300 мс и 2 КБ/с мертва для видео.
+    # speed приходит из замера (sb-probe speed_MBps); отсутствует — считаем неизвестной.
+    sp = _speed(entry)
+    if sp is not None:
+        if sp < 0.2:
+            return -1
+        if sp >= 0.5:
+            s += 1
     return s
 
 
@@ -126,7 +147,15 @@ def pick(geo, cfg, min_score=4, prev=""):
     def _msof(t):
         return _ms(geo.get(node_key(by_tag[t])))
 
-    best = sorted(pool, key=lambda t: (-scores[t], _msof(t), tags.index(t)))[0]
+    def _sortkey(t):
+        # Сначала «полный гейт» (>=8: tls+gemini+ag — нода годится и для обхода, и для
+        # Antigravity), внутри группы решает ПРОПУСКНАЯ СПОСОБНОСТЬ, потом балл и задержка.
+        # Пинг обманывает: vles-6 давал 391 мс и 2 КБ/с, vles-0 — 731 КБ/с при том же гейте.
+        sp = _speed(geo.get(node_key(by_tag[t])))
+        gate = 1 if scores[t] >= 8 else 0
+        return (-gate, -(sp if sp is not None else -1), -scores[t], _msof(t), tags.index(t))
+
+    best = sorted(pool, key=_sortkey)[0]
     # Прежний пин держим, только если он не хуже лучшего более чем на балл и не тормоз
     # (>1500 мс): иначе «липкость» цементирует севшую ноду, как это случилось 13.12
     # с vles-10 — 216 мс на пробе, но отказы на реальных коннектах.

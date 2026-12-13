@@ -136,6 +136,45 @@ class TestPickPinLatency(unittest.TestCase):
         self.assertEqual(pick_pin.pick(geo, self.cfg, prev="slow")[0], "slow")
 
 
+class TestPickPinSpeed(unittest.TestCase):
+    """Скорость: пинг не гарантирует трафик (vles-6: 391 мс и 2 КБ/с)."""
+
+    def setUp(self):
+        self.cfg = {"outbounds": [
+            {"tag": "ping_only", "type": "vless", "server": "1.1.1.1", "server_port": 443},
+            {"tag": "real", "type": "vless", "server": "2.2.2.2", "server_port": 443},
+        ]}
+
+    def _e(self, speed, ms=300):
+        e = {"cc": "US", "tls_ok": True, "gemini": "ok", "rt": "200", "ag": "401",
+             "google_host": "www.google.com", "ms204": ms, "ms204b": ms, "p8443": "200"}
+        if speed is not None:
+            e["speed"] = speed
+        return e
+
+    def test_slow_throughput_excluded(self):
+        geo = {"vless|1.1.1.1|443": self._e(0.002), "vless|2.2.2.2|443": self._e(0.8)}
+        self.assertEqual(pick_pin.pick(geo, self.cfg)[0], "real")
+
+    def test_faster_throughput_wins_on_equal_score(self):
+        geo = {"vless|1.1.1.1|443": self._e(0.3), "vless|2.2.2.2|443": self._e(1.2)}
+        self.assertEqual(pick_pin.pick(geo, self.cfg)[0], "real")
+
+    def test_unknown_speed_keeps_old_behaviour(self):
+        geo = {"vless|1.1.1.1|443": self._e(None), "vless|2.2.2.2|443": self._e(None)}
+        self.assertEqual(pick_pin.pick(geo, self.cfg)[0], "ping_only")
+
+    def test_good_gate_fast_node_beats_slow_one(self):
+        # оба прошли полный гейт; скорость решает, а не порядок в конфиге
+        geo = {"vless|1.1.1.1|443": self._e(0.28), "vless|2.2.2.2|443": self._e(2.4)}
+        self.assertEqual(pick_pin.pick(geo, self.cfg)[0], "real")
+
+    def test_speed_bonus_point(self):
+        # 4 tls + 2 gemini + 2 ag + 1 rt + 1 p8443 = 10; скорость >=0.5 даёт +1
+        self.assertEqual(pick_pin.score(self._e(1.5)), 11)
+        self.assertEqual(pick_pin.score(self._e(0.2)), 10)
+
+
 class TestReliablePool(unittest.TestCase):
 
     def test_verdict_rules(self):
