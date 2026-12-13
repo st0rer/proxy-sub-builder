@@ -55,6 +55,7 @@ type ProbeResult struct {
 	TgOK          bool    `json:"tg_ok,omitempty"`
 	RtOK          bool    `json:"rt_ok,omitempty"`
 	TlsMITM       bool    `json:"tls_mitm,omitempty"`
+	HighPortOK    bool    `json:"high_port,omitempty"`
 	Stage         string  `json:"stage,omitempty"`
 	Reason        string  `json:"reason,omitempty"`
 	BytesUsed     int64   `json:"bytes_used,omitempty"`
@@ -487,6 +488,25 @@ func checkTLSSites(ctx context.Context, client *http.Client, timeout time.Durati
 	return tgOK, rtOK, (tgMITM || rtMITM)
 }
 
+func checkHighPort(ctx context.Context, client *http.Client, timeout time.Duration) bool {
+	// portquiz.net слушает любой порт: 200 = нода выпускает нестандартные порты
+	// (нужно для HA-extern на 8443; ноды, режущие всё кроме 443, отсюда отсеиваются)
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, "http://portquiz.net:8443/", nil)
+	if err != nil {
+		return false
+	}
+	setBrowserHeaders(req)
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	return resp.StatusCode >= 200 && resp.StatusCode < 400
+}
+
 func measureSpeedOnce(ctx context.Context, client *http.Client, speedURL string, timeout time.Duration) (float64, int) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -696,6 +716,13 @@ func main() {
 							results[i].TgOK = tg
 							results[i].RtOK = rt
 							results[i].TlsMITM = mitm
+						}()
+						inner.Add(1)
+						go func() {
+							defer inner.Done()
+							// нестандартный порт: HA-extern живёт на 8443, ноды,
+							// режущие всё кроме 443, для него бесполезны
+							results[i].HighPortOK = checkHighPort(baseCtx, client, passTmo)
 						}()
 					}
 					inner.Wait()

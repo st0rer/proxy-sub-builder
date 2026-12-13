@@ -93,6 +93,49 @@ class TestPickPin(unittest.TestCase):
         self.assertEqual(cfg["outbounds"][1]["default"], "a")
 
 
+class TestPickPinLatency(unittest.TestCase):
+    """Задержка и высокие порты: нода с равным баллом, но медленнее — не пин."""
+
+    def setUp(self):
+        self.cfg = {"outbounds": [
+            {"tag": "slow", "type": "vless", "server": "1.1.1.1", "server_port": 443},
+            {"tag": "fast", "type": "vless", "server": "2.2.2.2", "server_port": 443},
+        ]}
+
+    def _e(self, ms1, ms2, port="200"):
+        return {"cc": "US", "tls_ok": True, "gemini": "ok", "rt": "200",
+                "ag": "401", "google_host": "www.google.com",
+                "ms204": ms1, "ms204b": ms2, "p8443": port}
+
+    def test_faster_node_wins_on_equal_score(self):
+        geo = {"vless|1.1.1.1|443": self._e(1300, 1250), "vless|2.2.2.2|443": self._e(320, 340)}
+        self.assertEqual(pick_pin.pick(geo, self.cfg)[0], "fast")
+
+    def test_old_geo_without_latency_still_works(self):
+        geo = {"vless|1.1.1.1|443": {"cc": "US", "tls_ok": True, "gemini": "ok", "rt": "200"},
+               "vless|2.2.2.2|443": {"cc": "US", "tls_ok": True, "gemini": "ok", "rt": "200"}}
+        self.assertEqual(pick_pin.pick(geo, self.cfg)[0], "slow")
+
+    def test_both_204_failed_is_excluded(self):
+        geo = {"vless|1.1.1.1|443": self._e(0, 0), "vless|2.2.2.2|443": self._e(900, 950)}
+        self.assertEqual(pick_pin.pick(geo, self.cfg)[0], "fast")
+
+    def test_high_port_check_adds_point(self):
+        geo = {"vless|1.1.1.1|443": self._e(300, 310, port="200"),
+               "vless|2.2.2.2|443": self._e(300, 310, port="000")}
+        # 4 tls + 2 gemini + 2 ag + 1 rt = 9, +1 за высокие порты у "slow"
+        self.assertEqual(pick_pin.pick(geo, self.cfg), ("slow", 10))
+        self.assertEqual(pick_pin.score(geo["vless|2.2.2.2|443"]), 9)
+
+    def test_sticky_pin_dropped_when_slower_than_1500(self):
+        geo = {"vless|1.1.1.1|443": self._e(2100, 2050), "vless|2.2.2.2|443": self._e(300, 310)}
+        self.assertEqual(pick_pin.pick(geo, self.cfg, prev="slow")[0], "fast")
+
+    def test_sticky_pin_kept_when_close(self):
+        geo = {"vless|1.1.1.1|443": self._e(700, 720), "vless|2.2.2.2|443": self._e(300, 310)}
+        self.assertEqual(pick_pin.pick(geo, self.cfg, prev="slow")[0], "slow")
+
+
 class TestReliablePool(unittest.TestCase):
 
     def test_verdict_rules(self):

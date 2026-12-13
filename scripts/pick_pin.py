@@ -47,8 +47,29 @@ def is_gcp_safe(ob, entry):
     return True
 
 
+def _ms(entry):
+    """Худшая из двух замеренных задержек; 0 = задержка не измерялась (старый geo).
+
+    Скрипт должен одинаково работать и со свежим geo (ms204/ms204b/p8443), и со
+    старым, где этих полей нет — иначе на первом же прогоне после обновления
+    все ноды выглядят «неизмеренными» и пин не выбирается.
+    """
+    if not isinstance(entry, dict):
+        return 0
+    vals = [entry.get("ms204"), entry.get("ms204b")]
+    try:
+        return max(int(v or 0) for v in vals)
+    except (TypeError, ValueError):
+        return 0
+
+
 def score(entry, ob=None):
-    """4 — прошёл TLS-гейт, 2 — Gemini ok, 2 — Antigravity loadCodeAssist ok, 1 — RuTracker; -1 — геоблок."""
+    """4 — прошёл TLS-гейт, 2 — Gemini ok, 2 — Antigravity loadCodeAssist ok, 1 — RuTracker; -1 — геоблок.
+
+    Дополнительно: +1 — нода выпускает высокие порты (p8443=200, нужно для HA-extern
+    8443), -1 — задержка выше 900 мс. Нода без успешного 204 или медленнее 2500 мс
+    отсекается: по одному коду ответа такие проходят гейт, но для браузера мертвы.
+    """
     if not isinstance(entry, dict) or entry.get("google_bad") is True:
         return -1
     if str(entry.get("ag") or "") in ("400", "403", "geoblock"):
@@ -58,6 +79,10 @@ def score(entry, ob=None):
         return -1
     if ob is not None and not is_gcp_safe(ob, entry):
         return -1
+    ms = _ms(entry)
+    if entry.get("ms204") is not None or entry.get("ms204b") is not None:
+        if ms == 0 or ms > 2500:
+            return -1
     s = 0
     if entry.get("tls_ok"):
         s += 4
@@ -67,6 +92,10 @@ def score(entry, ob=None):
         s += 2
     if str(entry.get("rt")) in ("200", "301", "302"):
         s += 1
+    if str(entry.get("p8443")) == "200":
+        s += 1
+    if ms > 900:
+        s -= 1
     return s
 
 
@@ -93,9 +122,18 @@ def pick(geo, cfg, min_score=4, prev=""):
         if str((geo.get(node_key(by_tag[t])) or {}).get("ag") or "") in ("200", "401", "ok")
     ]
     pool = ag_eligible or eligible
+
+    def _msof(t):
+        return _ms(geo.get(node_key(by_tag[t])))
+
+    best = sorted(pool, key=lambda t: (-scores[t], _msof(t), tags.index(t)))[0]
+    # Прежний пин держим, только если он не хуже лучшего более чем на балл и не тормоз
+    # (>1500 мс): иначе «липкость» цементирует севшую ноду, как это случилось 13.12
+    # с vles-10 — 216 мс на пробе, но отказы на реальных коннектах.
     if prev and prev in pool:
-        return prev, scores[prev]
-    best = sorted(pool, key=lambda t: (-scores[t], tags.index(t)))[0]
+        prev_ms = _msof(prev)
+        if scores[prev] >= scores[best] - 1 and (prev_ms == 0 or prev_ms <= 1500):
+            return prev, scores[prev]
     return best, scores[best]
 
 
