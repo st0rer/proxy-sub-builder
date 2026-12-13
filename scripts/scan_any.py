@@ -58,6 +58,7 @@ TIER1_SOURCES = {
     "barabara_merged", "barabara_clash", "barabara_freeclash", "nikita_1", "nikita_4",
     "tgparse", "web_scrape",
 }
+GOV_TRAP_SNIS = ("gosuslugi.ru", "nalog.ru")
 TRAP_SNIS = (
     "gosuslugi.ru", "nalog.ru", "sberbank.ru", "online.sberbank.ru", "vtb.ru",
     "tbank.ru", "t-bank.ru", "tinkoff.ru", "vk.com", "ok.ru", "yandex.ru", "ya.ru",
@@ -953,7 +954,12 @@ def is_useless_candidate(link, for_singbox=True):
             return True
         if for_singbox and any(x in low for x in ("type=xhttp", "type=splithttp", "type=kcp", "type=quic")):
             return True
-    if any(f"sni={b}" in low or f"host={b}" in low for b in TRAP_SNIS):
+    is_reality = ("security=reality" in low or "pbk=" in low)
+    if any(f"sni={b}" in low or f"host={b}" in low for b in GOV_TRAP_SNIS):
+        return True
+    # Для обычных (не-Reality) TLS/WS ссылок RU-домены в SNI/Host — мусор/ловушка,
+    # но для VLESS+Reality коммерческие RU-домены (vk/yandex/ozon/mts...) — рабочий обход мобильного ТСПУ!
+    if not is_reality and any(f"sni={b}" in low or f"host={b}" in low for b in TRAP_SNIS):
         return True
     if cdb is not None:
         hp = _host_of(link)
