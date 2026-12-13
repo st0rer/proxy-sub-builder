@@ -541,7 +541,6 @@ func measureSpeedOnce(ctx context.Context, client *http.Client, speedURL string,
 	defer cancel()
 	req, _ := http.NewRequestWithContext(cctx, http.MethodGet, speedURL, nil)
 	setBrowserHeaders(req)
-	t0 := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, 0
@@ -550,22 +549,28 @@ func measureSpeedOnce(ctx context.Context, client *http.Client, speedURL string,
 	if resp.StatusCode != 200 {
 		return 0, resp.StatusCode
 	}
+	// Measure body transfer time after headers arrive so cold proxy+TLS handshake
+	// (already gated separately via delay/yt_ms) does not distort throughput.
+	tBody := time.Now()
 	n, _ := io.Copy(io.Discard, resp.Body)
-	dt := time.Since(t0).Seconds()
-	if dt <= 0 || n < 4096 {
+	dt := time.Since(tBody).Seconds()
+	if n < 4096 {
 		return 0, 200
+	}
+	if dt < 0.05 {
+		dt = 0.05
 	}
 	mbps := (float64(n) / 1048576.0) / dt
 	return float64(int(mbps*100+0.5)) / 100.0, 200
 }
 
 func measureSpeed(ctx context.Context, client *http.Client, speedURL string, timeout time.Duration) float64 {
-	sp, code := measureSpeedOnce(ctx, client, speedURL, timeout)
+	sp, _ := measureSpeedOnce(ctx, client, speedURL, timeout)
 	if sp > 0 {
 		return sp
 	}
-	// Rescue proxies whose exit IP gets 403/429/503 WAF-blocked on speed.cloudflare.com
-	if code != 0 && code != 200 && strings.Contains(speedURL, "cloudflare") {
+	// Rescue proxies whose exit IP gets WAF-blocked, reset, or timed out on speed.cloudflare.com
+	if strings.Contains(speedURL, "cloudflare") {
 		sp2, _ := measureSpeedOnce(ctx, client, "http://cachefly.cachefly.net/1mb.test", timeout)
 		return sp2
 	}
@@ -574,7 +579,7 @@ func measureSpeed(ctx context.Context, client *http.Client, speedURL string, tim
 
 func main() {
 	inputPath := flag.String("input", "-", "input JSON file or - for stdin")
-	mode := flag.String("mode", "verify", "latency | verify")
+	mode := flag.String("mode", "verify", "latency | verify | speed")
 	par := flag.Int("par", 32, "probe concurrency")
 	timeoutSec := flag.Int("timeout", 7, "per-probe timeout seconds")
 	tries := flag.Int("tries", 1, "retry count on dead nodes in recovery pass")
@@ -771,24 +776,32 @@ func main() {
 		wg.Wait()
 	}
 
-	allIdx := make([]int, len(payload.Nodes))
-	for i := range payload.Nodes {
-		allIdx[i] = i
-	}
-	runPass(allIdx, tmo, testURLs)
+	if *mode == "speed" {
+		for i := range results {
+			if actives[i] != nil {
+				results[i].Alive = true
+			}
+		}
+	} else {
+		allIdx := make([]int, len(payload.Nodes))
+		for i := range payload.Nodes {
+			allIdx[i] = i
+		}
+		runPass(allIdx, tmo, testURLs)
 
-	if *tries > 1 {
-		for pass := 1; pass < *tries; pass++ {
-			var deadIdx []int
-			for i := range results {
-				if actives[i] != nil && !results[i].Alive {
-					deadIdx = append(deadIdx, i)
+		if *tries > 1 {
+			for pass := 1; pass < *tries; pass++ {
+				var deadIdx []int
+				for i := range results {
+					if actives[i] != nil && !results[i].Alive {
+						deadIdx = append(deadIdx, i)
+					}
 				}
+				if len(deadIdx) == 0 {
+					break
+				}
+				runPass(deadIdx, tmo+time.Duration(pass*4)*time.Second, testURLs)
 			}
-			if len(deadIdx) == 0 {
-				break
-			}
-			runPass(deadIdx, tmo+time.Duration(pass*4)*time.Second, testURLs)
 		}
 	}
 
@@ -799,13 +812,15 @@ func main() {
 				aliveIdx = append(aliveIdx, i)
 			}
 		}
-		sort.Slice(aliveIdx, func(a, b int) bool {
-			ra, rb := results[aliveIdx[a]], results[aliveIdx[b]]
-			if *needGemini && (ra.Gemini == "ok") != (rb.Gemini == "ok") {
-				return ra.Gemini == "ok"
-			}
-			return ra.Delay < rb.Delay
-		})
+		if *mode != "speed" {
+			sort.SliceStable(aliveIdx, func(a, b int) bool {
+				ra, rb := results[aliveIdx[a]], results[aliveIdx[b]]
+				if *needGemini && (ra.Gemini == "ok") != (rb.Gemini == "ok") {
+					return ra.Gemini == "ok"
+				}
+				return ra.Delay < rb.Delay
+			})
+		}
 		if len(aliveIdx) > *speedTop {
 			aliveIdx = aliveIdx[:*speedTop]
 		}

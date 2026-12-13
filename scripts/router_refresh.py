@@ -54,6 +54,92 @@ def node_key(o):
 LOCAL_NODES = os.path.join(HOME, "vpn_results", "sub", "nodes.txt")
 LOCAL_RELIABLE = os.path.join(HOME, "vpn_results", "sub", "reliable.txt")
 LOCAL_VERIFIED = os.path.join(HOME, ".cache", "vpn-search", "verified.json")
+LOCAL_HISTORY = os.path.join(HOME, ".cache", "vpn-search", "history.json")
+
+
+def collect_extra_candidates(
+    existing_links,
+    min_speed=0.2,
+    max_extra=60,
+    local_reliable=LOCAL_RELIABLE,
+    local_verified=LOCAL_VERIFIED,
+    local_history=LOCAL_HISTORY,
+    fetch_remote_reliable=True,
+    now=None,
+):
+    """Расширяет пул кандидатов для роутера за счёт reliable.txt, verified.json и свежего history.json."""
+    now = time.time() if now is None else float(now)
+    have = {l.strip() for l in existing_links if l and "://" in l}
+    extra = []
+
+    def add_link(link):
+        link = (link or "").strip()
+        if "://" in link and link not in have:
+            have.add(link)
+            extra.append(link)
+
+    # 1. reliable.txt (локальный или с GitHub)
+    if local_reliable and os.path.exists(local_reliable) and os.path.getsize(local_reliable) > 0:
+        for l in open(local_reliable, encoding="utf-8"):
+            add_link(l)
+    elif fetch_remote_reliable:
+        rel = sh(["curl", "-sf", "-m", "20", URL_RELIABLE])
+        if rel.returncode == 0 and rel.stdout.strip():
+            for l in rel.stdout.splitlines():
+                add_link(l)
+
+    # 2. verified.json (<24ч, не-RU, сортировка по скорости)
+    if local_verified and os.path.exists(local_verified) and now - os.path.getmtime(local_verified) < 24 * 3600:
+        try:
+            vlist = json.load(open(local_verified, encoding="utf-8"))
+            if isinstance(vlist, list):
+                cands = []
+                for v in vlist:
+                    if not isinstance(v, dict) or not v.get("link"):
+                        continue
+                    cc = str(v.get("cc") or "").upper()
+                    if cc == "RU":
+                        continue
+                    sp = float(v.get("speed_MBps") or 0.0)
+                    cands.append((sp >= min_speed, sp, -int(v.get("delay") or 9999), v["link"]))
+                cands.sort(reverse=True)
+                for _ok_sp, _sp, _neg_d, lk in cands:
+                    if len(extra) >= max_extra:
+                        break
+                    add_link(lk)
+        except Exception:
+            pass
+
+    # 3. history.json (<48ч, consecutive_fails==0, не-RU, сортировка по скорости и стабильности)
+    if local_history and os.path.exists(local_history) and len(extra) < max_extra:
+        try:
+            hist = json.load(open(local_history, encoding="utf-8"))
+            if isinstance(hist, dict):
+                hcands = []
+                for lk, info in hist.items():
+                    if not isinstance(info, dict) or "://" not in str(lk):
+                        continue
+                    cc = str(info.get("cc") or "").upper()
+                    if cc == "RU":
+                        continue
+                    cf = int(info.get("consecutive_fails") or 0)
+                    if cf > 0:
+                        continue
+                    ts = float(info.get("ts") or info.get("last_ok") or 0.0)
+                    if now - ts > 48 * 3600:
+                        continue
+                    sp = float(info.get("speed") or info.get("speed_MBps") or 0.0)
+                    runs_ok = int(info.get("runs_ok") or 0)
+                    hcands.append((sp >= min_speed, sp, runs_ok, ts, lk))
+                hcands.sort(reverse=True)
+                for _ok_sp, _sp, _rok, _ts, lk in hcands:
+                    if len(extra) >= max_extra:
+                        break
+                    add_link(lk)
+        except Exception:
+            pass
+
+    return extra[:max_extra]
 
 
 def fetch_nodes(dst):
@@ -75,11 +161,12 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="ограничить число нод (для теста)")
     ap.add_argument("--par", type=int, default=24, help="параллельных проб")
     ap.add_argument("--timeout", type=int, default=8)
-    ap.add_argument("--speed-top", type=int, default=50, help="мерить скорость у N лучших по задержке")
+    ap.add_argument("--speed-top", type=int, default=80, help="мерить скорость у N лучших по задержке")
     ap.add_argument("--speed-par", type=int, default=12, help="параллельных замеров скорости")
     ap.add_argument("--speed-bytes", type=int, default=1000000)
     ap.add_argument("--speed-timeout", type=int, default=10)
     ap.add_argument("--min-speed", type=float, default=0.2, help="МБ/с: ниже — нода выбрасывается из конфига")
+    ap.add_argument("--max-extra", type=int, default=60, help="макс. доп. кандидатов из reliable/verified/history")
     ap.add_argument("--publish-dir", default=OUT_DIR)
     args = ap.parse_args()
 
@@ -94,26 +181,11 @@ def main():
     if not fetch_nodes(src):
         log("ОШИБКА: не скачал список нод")
         return 1
-    extra_lines = []
-    if os.path.exists(LOCAL_RELIABLE) and os.path.getsize(LOCAL_RELIABLE) > 0:
-        extra_lines.extend(l.strip() for l in open(LOCAL_RELIABLE, encoding="utf-8") if "://" in l)
-    else:
-        rel = sh(["curl", "-sf", "-m", "20", URL_RELIABLE])
-        if rel.returncode == 0 and rel.stdout.strip():
-            extra_lines.extend(l.strip() for l in rel.stdout.splitlines() if "://" in l)
-    if os.path.exists(LOCAL_VERIFIED) and time.time() - os.path.getmtime(LOCAL_VERIFIED) < 12 * 3600:
-        try:
-            for v in json.load(open(LOCAL_VERIFIED, encoding="utf-8")):
-                if isinstance(v, dict) and v.get("link") and float(v.get("speed_MBps") or 0) >= args.min_speed:
-                    extra_lines.append(v["link"].strip())
-        except Exception:
-            pass
-    if extra_lines:
-        have_src = {l.strip() for l in open(src, encoding="utf-8") if "://" in l}
-        add_u = [l for l in dict.fromkeys(extra_lines) if l not in have_src]
-        if add_u:
-            with open(src, "a", encoding="utf-8") as f:
-                f.write("\n" + "\n".join(add_u) + "\n")
+    have_src = [l.strip() for l in open(src, encoding="utf-8") if "://" in l]
+    add_u = collect_extra_candidates(have_src, min_speed=args.min_speed, max_extra=args.max_extra)
+    if add_u:
+        with open(src, "a", encoding="utf-8") as f:
+            f.write("\n" + "\n".join(add_u) + "\n")
     log(f"нод в источнике: {sum(1 for l in open(src, encoding='utf-8') if '://' in l)}")
 
     env = {**os.environ, "SINGBOX_SOURCE": src, "SINGBOX_CONFIG": full,

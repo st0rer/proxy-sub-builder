@@ -63,7 +63,19 @@ fi
 
 frac=$(( total > 0 ? alive * 100 / total : 0 ))
 if [ "$alive" -lt "$MIN_ALIVE" ] && [ "$frac" -lt "$MIN_FRAC_PCT" ]; then
-  alert "Мобильная подписка: живых $alive из $total (${frac}%, порог $MIN_ALIVE). Прогон: bash ~/bin/refresh_yota.sh"
+  AUTO_HEAL=${AUTO_HEAL:-1}
+  AUTO_HEAL_COOLDOWN_MIN=${AUTO_HEAL_COOLDOWN_MIN:-45}
+  HEAL_STAMP="$VPN_CACHE/.yota_auto_heal_ts"
+  now_ts=$(date +%s)
+  last_heal=$(cat "$HEAL_STAMP" 2>/dev/null || echo 0)
+  elapsed_min=$(( (now_ts - last_heal) / 60 ))
+  if [ "$AUTO_HEAL" = "1" ] && [ "$elapsed_min" -ge "$AUTO_HEAL_COOLDOWN_MIN" ] && ! pgrep -f "refresh_yota.sh" >/dev/null 2>&1; then
+    echo "$now_ts" > "$HEAL_STAMP"
+    alert "Мобильная подписка: живых $alive из $total (${frac}%, порог $MIN_ALIVE). Автозапуск refresh_yota.sh"
+    nohup bash "$BIN_DIR/refresh_yota.sh" >> "$VPN_CACHE/yota_auto_heal.log" 2>&1 </dev/null &
+  else
+    alert "Мобильная подписка: живых $alive из $total (${frac}%, порог $MIN_ALIVE). Прогон: bash ~/bin/refresh_yota.sh"
+  fi
 fi
 [ "$pub_age" != "999" ] && [ "$(echo "$pub_age > 8" | bc -l 2>/dev/null || echo 0)" = "1" ] && \
   alert "Мобильная подписка не публиковалась ${pub_age} ч (в gist $pub_n нод). Проверь publish_pub.py"

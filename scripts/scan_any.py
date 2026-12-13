@@ -1779,7 +1779,7 @@ def _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv):
     sp_rows = sbv.run_sb_probe(
         speed_nodes,
         probe_bin=SB_PROBE,
-        mode="verify",
+        mode="speed",
         par=max(VERIFY_SPEED_PAR, 8),
         timeout=7,
         tries=1,
@@ -1790,12 +1790,12 @@ def _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv):
         speed_bytes=int(os.environ.get("VERIFY_SPEED_BYTES", "2000000")),
         speed_timeout=int(os.environ.get("VERIFY_SPEED_TIMEOUT", "12")),
     )
-    sp_map = {r["tag"]: (float(r.get("speed_MBps") or 0.0), bool(r.get("speed_measured", True))) for r in (sp_rows or [])}
+    sp_map = {r["tag"]: (float(r.get("speed_MBps") or 0.0), bool(r.get("speed_measured", False))) for r in (sp_rows or [])}
     out = []
     for t, ip, g in live:
         link = node_by_tag[t]["link"]
         delay = probe_delay.get(t) or delay_hint.get(t, 0)
-        sp_val, sp_ok = sp_map.get(t, (0.0, True))
+        sp_val, sp_ok = sp_map.get(t, (0.0, False))
         sp = round(sp_val, 2)
         rr = row_by_tag.get(t, {})
         out.append({"link": link, "proto": link.split("://")[0], "ip": ip,

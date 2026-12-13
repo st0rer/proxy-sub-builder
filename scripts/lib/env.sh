@@ -27,7 +27,15 @@ if [ -z "${PY_SCRAPLING:-}" ]; then
     PY_SCRAPLING="python3"
   fi
 fi
-: "${NOTIFY_CMD:=}"
+if [ -z "${NOTIFY_CMD+x}" ]; then
+  if [ -x "$HOME/.local/bin/hermes" ]; then
+    NOTIFY_CMD="$HOME/.local/bin/hermes send -t telegram"
+  elif command -v hermes >/dev/null 2>&1; then
+    NOTIFY_CMD="$(command -v hermes) send -t telegram"
+  else
+    NOTIFY_CMD=""
+  fi
+fi
 
 if [ -z "${PI_HOST:-}" ]; then
   if [ -f "$VPN_SECRETS/pi_host" ]; then
@@ -80,7 +88,7 @@ ulimit -n 16384 2>/dev/null || true
 mkdir -p "$VPN_OUT" "$VPN_CACHE" "$VPN_SECRETS"
 
 notify() {
-  if [ -n "$NOTIFY_CMD" ]; then
+  if [ -n "${NOTIFY_CMD:-}" ] && [ "$NOTIFY_CMD" != "none" ]; then
     $NOTIFY_CMD "$1" >/dev/null 2>&1 || true
   else
     echo "NOTIFY: $1"
