@@ -169,6 +169,17 @@ class TestPickPinSpeed(unittest.TestCase):
         geo = {"vless|1.1.1.1|443": self._e(0.28), "vless|2.2.2.2|443": self._e(2.4)}
         self.assertEqual(pick_pin.pick(geo, self.cfg)[0], "real")
 
+    def test_slow_youtube_ttfb_excluded(self):
+        # vles-0-подобная нода: полоса есть, но Google душит — TTFB 8 с
+        geo = {"vless|1.1.1.1|443": {**self._e(2.0), "yt_ms": 8000},
+               "vless|2.2.2.2|443": {**self._e(0.6), "yt_ms": 900}}
+        self.assertEqual(pick_pin.pick(geo, self.cfg)[0], "real")
+
+    def test_fast_youtube_ttfb_preferred(self):
+        geo = {"vless|1.1.1.1|443": {**self._e(2.0), "yt_ms": 3500},
+               "vless|2.2.2.2|443": {**self._e(0.6), "yt_ms": 800}}
+        self.assertEqual(pick_pin.pick(geo, self.cfg)[0], "real")
+
     def test_speed_bonus_point(self):
         # 4 tls + 2 gemini + 2 ag + 1 rt + 1 p8443 = 10; скорость >=0.5 даёт +1
         self.assertEqual(pick_pin.score(self._e(1.5)), 11)
