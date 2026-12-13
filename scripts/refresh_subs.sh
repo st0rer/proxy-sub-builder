@@ -82,6 +82,10 @@ curl -s -o /dev/null --max-time 6 https://api.github.com/rate_limit && gh_ok=1
       python3 "$B/publish_pub.py"        || echo "repo publish failed"
       python3 "$B/publish_pub.py" --gist || echo "gist publish failed"
       timeout 180 python3 "$B/reliable_pool.py" --publish || echo "reliable_pool failed (не критично)"
+      if [ "${SKIP_ROUTER_REFRESH:-0}" != "1" ] && [ -x "$B/router_refresh.py" ]; then
+        (timeout 300 python3 "$B/router_refresh.py" && [ -x "$B/router_push.sh" ] && timeout 60 "$B/router_push.sh") \
+          >> "$VPN_OUT/router/refresh.log" 2>&1 || echo "router_refresh failed (не критично)"
+      fi
     else
       echo "GitHub недоступен — публикую только локально, на GitHub уйдёт на следующем прогоне"
     fi

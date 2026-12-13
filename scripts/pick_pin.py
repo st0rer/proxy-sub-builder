@@ -160,13 +160,16 @@ def pick(geo, cfg, min_score=4, prev=""):
         # Пинг обманывает: vles-6 давал 391 мс и 2 КБ/с, vles-0 — 731 КБ/с при том же гейте.
         entry = geo.get(node_key(by_tag[t])) or {}
         sp = _speed(entry)
-        yt = entry.get("yt_ms") or 9999
+        yt_raw = entry.get("yt_ms") or 0
         try:
-            yt = int(yt)
+            yt = int(yt_raw)
         except (TypeError, ValueError):
-            yt = 9999
+            yt = 0
+        # Корзины YouTube TTFB: <=2с (отлично), <=5с (терпимо), 0/>5с (неизмерено/тормоз).
+        # Внутри одной корзины решает пропускная способность, а не случайный джиттер 100 мс.
+        yt_tier = 0 if (0 < yt <= 2000) else (1 if (0 < yt <= 5000) else 2)
         gate = 1 if scores[t] >= 8 else 0
-        return (-gate, yt, -(sp if sp is not None else -1), -scores[t], _msof(t), tags.index(t))
+        return (-gate, yt_tier, -(sp if sp is not None else -1), -scores[t], yt or 9999, _msof(t), tags.index(t))
 
     best = sorted(pool, key=_sortkey)[0]
     # Прежний пин держим, только если он не хуже лучшего более чем на балл и не тормоз

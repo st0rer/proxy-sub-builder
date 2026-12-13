@@ -398,29 +398,8 @@ func checkYouTube(ctx context.Context, client *http.Client, timeout time.Duratio
 	return ttfb
 }
 
-func checkAG(ctx context.Context, client *http.Client, timeout time.Duration) string {
-	// код loadCodeAssist отдельно от checkGemini: 401 = нода доходит до Google-авторизации,
-	// 400/403 = гео-гейт, 000 = запрос не проходит вовсе. Роутер по этому полю чистит пул gcp.
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(cctx, http.MethodPost,
-		"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
-		strings.NewReader("{}"))
-	if err != nil {
-		return "000"
-	}
-	req.Header.Set("Content-Type", "application/json")
-	setBrowserHeaders(req)
-	resp, err := client.Do(req)
-	if err != nil {
-		return "000"
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
-	return fmt.Sprintf("%d", resp.StatusCode)
-}
-
-func checkGemini(ctx context.Context, client *http.Client, timeout time.Duration) string {
+func checkGeminiAndAG(ctx context.Context, client *http.Client, timeout time.Duration) (string, string) {
+	// Единый запрос loadCodeAssist даёт сразу и ag-код (401/200/400/403/000), и базу для Gemini.
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	req, _ := http.NewRequestWithContext(cctx, http.MethodPost,
 		"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
@@ -429,11 +408,13 @@ func checkGemini(ctx context.Context, client *http.Client, timeout time.Duration
 	setBrowserHeaders(req)
 	resp, err := client.Do(req)
 	cancel()
+	ag := "000"
 	if err == nil {
+		ag = fmt.Sprintf("%d", resp.StatusCode)
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
 		resp.Body.Close()
 		if resp.StatusCode == 400 || resp.StatusCode == 403 {
-			return "geoblock"
+			return "geoblock", ag
 		}
 		if resp.StatusCode == 401 {
 			// Double-check anti-bot sorry on gemini.google.com/app
@@ -443,18 +424,18 @@ func checkGemini(ctx context.Context, client *http.Client, timeout time.Duration
 			gresp, gerr := client.Do(greq)
 			gcancel()
 			if gerr != nil {
-				return "ok"
+				return "ok", ag
 			}
 			_, _ = io.Copy(io.Discard, io.LimitReader(gresp.Body, 2048))
 			gresp.Body.Close()
 			loc := strings.ToLower(gresp.Header.Get("Location"))
 			if strings.Contains(loc, "sorry") {
-				return "sorry"
+				return "sorry", ag
 			}
 			if gresp.StatusCode == 403 {
-				return "geoblock"
+				return "geoblock", ag
 			}
-			return "ok"
+			return "ok", ag
 		}
 	}
 	// Fallback direct gemini.google.com/app
@@ -464,21 +445,21 @@ func checkGemini(ctx context.Context, client *http.Client, timeout time.Duration
 	setBrowserHeaders(greq)
 	gresp, gerr := client.Do(greq)
 	if gerr != nil {
-		return "err"
+		return "err", ag
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(gresp.Body, 2048))
 	gresp.Body.Close()
 	loc := strings.ToLower(gresp.Header.Get("Location"))
 	if strings.Contains(loc, "sorry") {
-		return "sorry"
+		return "sorry", ag
 	}
 	if gresp.StatusCode == 403 {
-		return "geoblock"
+		return "geoblock", ag
 	}
 	if gresp.StatusCode == 200 || (gresp.StatusCode == 302 && strings.Contains(loc, "accounts.google")) {
-		return "ok"
+		return "ok", ag
 	}
-	return fmt.Sprintf("http-%d", gresp.StatusCode)
+	return fmt.Sprintf("http-%d", gresp.StatusCode), ag
 }
 
 func isTLSValidationErr(err error) bool {
@@ -753,8 +734,9 @@ func main() {
 						inner.Add(1)
 						go func() {
 							defer inner.Done()
-							results[i].Gemini = checkGemini(baseCtx, client, passTmo+2*time.Second)
-							results[i].AG = checkAG(baseCtx, client, passTmo+2*time.Second)
+							gem, ag := checkGeminiAndAG(baseCtx, client, passTmo+2*time.Second)
+							results[i].Gemini = gem
+							results[i].AG = ag
 						}()
 					}
 					if *tlsCheck {
