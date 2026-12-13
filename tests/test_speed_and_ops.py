@@ -211,5 +211,53 @@ class TestYotaPrefilterAndDirtyNodes(unittest.TestCase):
             self.assertEqual(video_auto["outbounds"][0], srv_tags["10.0.0.2"])
 
 
+
+
+class TestFunnelAndSourcesUpgrades(unittest.TestCase):
+    def test_go_probe_test_urls_https_only(self):
+        src = open(os.path.join(ROOT, "go-probe", "main.go"), encoding="utf-8").read()
+        self.assertIn('"https://cp.cloudflare.com/generate_204"', src)
+        self.assertIn('"https://www.google.com/generate_204"', src)
+        self.assertNotIn('"http://connectivitycheck.gstatic.com/generate_204"', src)
+        self.assertNotIn('"http://cp.cloudflare.com/generate_204"', src)
+
+    def test_pi_sb_verify_uses_speed_mode_in_p2_and_p3(self):
+        src = open(os.path.join(ROOT, "scripts", "pi_sb_verify.py"), encoding="utf-8").read()
+        self.assertGreaterEqual(src.count('mode="speed"'), 2)
+
+    def test_sources_pruned_bloaters_and_added_fresh_feeds(self):
+        for dead in ("kort_ru_ss", "au1rxx_tuic", "coldwater_tuic", "coldwater_hy2", "nikita_3", "byewhitelists"):
+            self.assertNotIn(dead, sa.SOURCES)
+        for fresh in ("fastnodes_anytls", "fastnodes_verified", "radikal_top100", "zieng2_wl_lite", "igareck_wl_chk", "kort_trojan"):
+            self.assertIn(fresh, sa.SOURCES)
+
+    def test_merge_cumulative_alive_keeps_fresh_and_drops_retested_dead(self):
+        with tempfile.TemporaryDirectory() as td:
+            ap = os.path.join(td, "alive.json")
+            mp = os.path.join(td, "alive_meta.json")
+            now = 2_000_000_000.0
+            json.dump({
+                "vless://kept@1.1.1.1:443": 200,
+                "vless://died@2.2.2.2:443": 250,
+                "vless://stale@3.3.3.3:443": 300,
+            }, open(ap, "w", encoding="utf-8"))
+            json.dump({
+                "vless://kept@1.1.1.1:443": now - 3600,
+                "vless://died@2.2.2.2:443": now - 3600,
+                "vless://stale@3.3.3.3:443": now - 20 * 3600,
+            }, open(mp, "w", encoding="utf-8"))
+            merged = sa.merge_cumulative_alive(
+                ap,
+                {"vless://fresh@4.4.4.4:443": 150},
+                tested_urls={"vless://died@2.2.2.2:443", "vless://fresh@4.4.4.4:443"},
+                ttl_sec=14 * 3600,
+                now=now,
+            )
+            self.assertIn("vless://kept@1.1.1.1:443", merged)
+            self.assertIn("vless://fresh@4.4.4.4:443", merged)
+            self.assertNotIn("vless://died@2.2.2.2:443", merged)
+            self.assertNotIn("vless://stale@3.3.3.3:443", merged)
+
+
 if __name__ == "__main__":
     unittest.main()

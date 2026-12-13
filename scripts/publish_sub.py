@@ -491,7 +491,8 @@ def main():
             pk = (f, f"{pr.get('server')}:{pwd}")
         else:
             pk = (f, pwd)
-        if pk[1] and panel_seen.get(pk, 0) >= MAX_PER_PANEL:
+        adapt_min = int(os.environ.get("SUB_PANEL_ADAPTIVE_MIN", "0"))
+        if pk[1] and (adapt_min <= 0 or len(links) > adapt_min) and panel_seen.get(pk, 0) >= MAX_PER_PANEL:
             continue
         panel_seen[pk] = panel_seen.get(pk, 0) + 1
         cnt[f] = cnt.get(f, 0) + 1

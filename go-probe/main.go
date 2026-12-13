@@ -668,8 +668,8 @@ func main() {
 
 	testURLs := []string{
 		"https://www.gstatic.com/generate_204",
-		"http://connectivitycheck.gstatic.com/generate_204",
-		"http://cp.cloudflare.com/generate_204",
+		"https://cp.cloudflare.com/generate_204",
+		"https://www.google.com/generate_204",
 	}
 
 	tmo := time.Duration(*timeoutSec) * time.Second

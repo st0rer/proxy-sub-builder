@@ -49,11 +49,14 @@ VERIFIED_F = os.path.join(CACHE, "verified.json")
 HIST_F = os.path.join(CACHE, "history.json")   # link -> время последней успешной проверки
 
 TIER1_SOURCES = {
-    "au1rxx_v1", "au1rxx_v2", "au1rxx_v3", "au1rxx_hy2", "au1rxx_vless", "au1rxx_trojan",
-    "byewhitelists", "flat447_white", "kort_ss", "kort_vless", "kort_runsni",
-    "kort_clean_hy2", "kort_clean_hy2_2", "kort_clean_tuic", "kort_ru_hy2", "kort_ru_ss",
-    "coldwater_tuic", "coldwater_hy2", "igareck_ru", "igareck_ss",
-    "igareck_mobile", "igareck_wl", "tgparse", "web_scrape",
+    "au1rxx_v1", "au1rxx_v2", "au1rxx_v3", "au1rxx_hy2", "au1rxx_vless", "au1rxx_trojan", "au1rxx_all",
+    "flat447_white", "kort_ss", "kort_vless", "kort_runsni", "kort_trojan",
+    "kort_clean_hy2", "kort_clean_hy2_2", "kort_clean_tuic", "kort_ru_hy2",
+    "igareck_ru", "igareck_ss", "igareck_mobile", "igareck_wl", "igareck_wl_all", "igareck_wl_chk",
+    "zieng2_wl_uni", "zieng2_wl_lite", "radikal_top100", "nomorewalls",
+    "fastnodes_verified", "fastnodes_top", "fastnodes_anytls",
+    "barabara_merged", "barabara_clash", "barabara_freeclash", "nikita_1", "nikita_4",
+    "tgparse", "web_scrape",
 }
 TRAP_SNIS = (
     "gosuslugi.ru", "nalog.ru", "sberbank.ru", "online.sberbank.ru", "vtb.ru",
@@ -72,7 +75,6 @@ LINK_RE = re.compile(r'(?:vless|vmess|trojan|ssr|ss|hy2|hysteria2|hysteria|tuic|
 # Формат: name -> repo/path (raw.githubusercontent.com)
 SOURCES = {
     "radikal":      "0xRadikal/Free-v2ray-Configs/main/all/configs.txt",              # 15 мин, 11.7k строк
-    "matin_all":    "MatinGhanbari/v2ray-configs/main/subscriptions/v2ray/all_sub.txt",
     "matin_hy2":    "MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/hysteria2.txt",  # b64
     "matin_vless":  "MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt",      # b64
     "igareck_ru":   "igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",        # заточен под РФ
@@ -83,7 +85,6 @@ SOURCES = {
     "aliasghar":    "ALIILAPRO/v2rayNG-Config/main/server.txt",
     # SS-специфичные пулы: на них сейчас самый высокий выход живых нод
     # (проверка трафиком: ss 14/17 против trojan 0/78 и vmess 0/525)
-    "mhd_ss_merge": "mahdibland/ShadowsocksAggregator/master/sub/sub_merge.txt",
     "mhd_ss_etern": "mahdibland/ShadowsocksAggregator/master/Eternity.txt",
     "mhd_taheri":   "MhdiTaheri/V2rayCollector/main/sub/mix",
     "roosterkid":   "roosterkid/openproxylist/main/V2RAY_RAW.txt",
@@ -124,14 +125,12 @@ SOURCES = {
     "tahmaseb_vless":  "tahmaseb73/configs-collector-v2ray/main/data/sub/protocols/vless.txt",
     "tahmaseb_reality":"tahmaseb73/configs-collector-v2ray/main/data/sub/networks/reality.txt",
     "tahmaseb_tuic":   "tahmaseb73/configs-collector-v2ray/main/data/sub/protocols/tuic.txt",
-    "shin_all":        "therealaleph/Shin-TG-V2ray-Collector/main/collected_configs.txt",
     "mohamadfg_vless": "mohamadfg-dev/telegram-v2ray-configs-collector/main/category/vless.txt",
     # Специализированные источники под мобильный интернет РФ (Yota/МегаФон) и обход ТСПУ
     "igareck_mobile":   "igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
     "igareck_wl":       "igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
     "kort_clean_hy2":   "kort0881/vpn-vless-configs-russia/main/data/githubmirror/clean/hy2.txt",
     "kort_ru_hy2":      "kort0881/vpn-vless-configs-russia/main/data/githubmirror/ru-sni/hy2.txt",
-    "kort_ru_ss":       "kort0881/vpn-vless-configs-russia/main/data/githubmirror/ru-sni/ss.txt",
     "vlesscollector":   "vlesscollector/vlesscollector/main/vless_configs.txt",
     "mehrtat_vless":    "mehrtat/vless-collector/main/vless.txt",
     "barry_vless":      "barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt",
@@ -140,30 +139,33 @@ SOURCES = {
     # Новые проверенные источники 2026-11 (33k+ нод, 8.7k Reality, 4.7k SS, 790 Hy2)
     # nikita29a: автообновление каждые 10 мин; ByeWhiteLists: чистый Reality под РФ/ТСПУ
     "nikita_1":         "nikita29a/FreeProxyList/main/mirror/1.txt",
-    "nikita_3":         "nikita29a/FreeProxyList/main/mirror/3.txt",
-    "byewhitelists":    "ByeWhiteLists/ByeWhiteLists2/main/ByeWhiteLists2.txt",
-    "yitong":           "yitong2333/proxy-minging/main/v2ray.txt",
+    "nikita_4":         "nikita29a/FreeProxyList/main/mirror/4.txt",
     "nomorewalls":      "peasoft/NoMoreWalls/master/list.txt",
     "flat447_white":    "FLAT447/v2ray-lists/main/WHITE_FULL.txt",
     "acymz":            "acymz/AutoVPN/main/data/V2.txt",
-    "youfoundamin":     "youfoundamin/V2rayCollector/main/mixed_iran.txt",
     "cidvpn":           "CidVpn/cid-vpn-config/main/general.txt",
-    # Свежие проверенные репозитории (ноябрь 2026): Mahdi0024, tahmaseb, nyeinkokoaung, anaer, ermaozi
     "mahdi0024":        "Mahdi0024/ProxyCollector/master/sub/proxies.txt",
-    "tahmaseb_ss":      "tahmaseb73/configs-collector-v2ray/main/data/sub/protocols/shadowsocks.txt",
-    "tahmaseb_trojan":  "tahmaseb73/configs-collector-v2ray/main/data/sub/protocols/trojan.txt",
     "coldwater_ss":     "coldwater-10/V2ray-Config-Lite/main/Splitted-By-Protocol/ss.txt",
-    "coldwater_tuic":   "coldwater-10/V2ray-Config-Lite/main/Splitted-By-Protocol/tuic.txt",
-    "coldwater_hy2":    "coldwater-10/V2ray-Config-Lite/main/Splitted-By-Protocol/hysteria2.txt",
     "coldwater_vl":     "coldwater-10/V2ray-Config-Lite/main/Splitted-By-Protocol/vless.txt",
     "kort_clean_hy2_2": "kort0881/vpn-vless-configs-russia/main/data/githubmirror/clean/hysteria2.txt",
     "kort_clean_tuic":  "kort0881/vpn-vless-configs-russia/main/data/githubmirror/clean/tuic.txt",
-    "au1rxx_tuic":      "Au1rxx/free-vpn-subscriptions/main/output/protocol/tuic/v2ray-base64-0001.txt",
+    "kort_trojan":      "kort0881/vpn-vless-configs-russia/main/data/githubmirror/clean/trojan.txt",
     "nyeinkoko_all":    "nyeinkokoaung404/V2ray-Configs/main/All_Configs_Sub.txt",
     "nyeinkoko_vl":     "nyeinkokoaung404/V2ray-Configs/main/Splitted-By-Protocol/vless.txt",
-    "anaer_clash":      "https://raw.githubusercontent.com/anaer/Sub/main/clash.yaml",
     "ermaozi_v2":       "ermaozi/get_subscribe/main/subscribe/v2ray.txt",
     "ermaozi_clash":    "https://raw.githubusercontent.com/ermaozi/get_subscribe/main/subscribe/clash.yml",
+    # Свежие проверенные компактные фиды (декабрь 2026: AnyTLS, RU mobile WL, pre-verified)
+    "radikal_top100":     "0xRadikal/Free-v2ray-Configs/main/top100.txt",
+    "fastnodes_verified": "rtwo2/FastNodes/outputs/sub/verified.txt",
+    "fastnodes_top":      "rtwo2/FastNodes/outputs/sub/top.txt",
+    "fastnodes_anytls":   "rtwo2/FastNodes/outputs/sub/protocols/anytls.txt",
+    "au1rxx_all":         "Au1rxx/free-vpn-subscriptions/main/output/v2ray-base64.txt",
+    "barabara_clash":     "Barabama/FreeNodes/HEAD/nodes/clashmeta.txt",
+    "barabara_freeclash": "Barabama/FreeNodes/HEAD/nodes/freeclashnode.txt",
+    "igareck_wl_all":     "igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-all.txt",
+    "igareck_wl_chk":     "igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-checked.txt",
+    "zieng2_wl_uni":      "zieng2/wl/main/vless_universal.txt",
+    "zieng2_wl_lite":     "zieng2/wl/main/vless_lite.txt",
 }
 def daily_sources():
     """Свежие файлы каталогов-зеркал: node.<домен>/uploads/YYYY/MM/YYYYMMDD.txt.
@@ -1103,6 +1105,54 @@ def _live_sibling_boost(links, recently_tested, limit=250):
     return sibs
 
 
+def merge_cumulative_alive(alive_path, new_alive, tested_urls=None, ttl_sec=None, now=None):
+    """Накопительный alive.json (TTL 14ч): сохраняет свежие живые ноды прошлых прогонов,
+    если они НЕ были перепроверены и признаны мёртвыми в текущем прогоне."""
+    ttl_sec = int(os.environ.get("ALIVE_TTL_SEC", str(14 * 3600))) if ttl_sec is None else int(ttl_sec)
+    now = time.time() if now is None else float(now)
+    tested_urls = set(tested_urls or ())
+    meta_path = os.path.join(os.path.dirname(alive_path), "alive_meta.json")
+    prev_alive, prev_meta = {}, {}
+    if os.path.exists(alive_path):
+        try:
+            d = json.load(open(alive_path, encoding="utf-8"))
+            if isinstance(d, dict):
+                prev_alive = d
+        except Exception:
+            pass
+    if os.path.exists(meta_path):
+        try:
+            m = json.load(open(meta_path, encoding="utf-8"))
+            if isinstance(m, dict):
+                prev_meta = m
+        except Exception:
+            pass
+    elif os.path.exists(alive_path):
+        mtime = os.path.getmtime(alive_path)
+        prev_meta = {k: mtime for k in prev_alive}
+
+    merged, new_meta = {}, {}
+    for lk, dly in prev_alive.items():
+        if lk in tested_urls:
+            continue  # перепроверено в этом прогоне: если живо — войдёт из new_alive ниже
+        ts = float(prev_meta.get(lk, 0.0) or 0.0)
+        if now - ts < ttl_sec:
+            merged[lk] = dly
+            new_meta[lk] = ts
+    for lk, dly in (new_alive or {}).items():
+        merged[lk] = dly
+        new_meta[lk] = now
+    try:
+        os.makedirs(os.path.dirname(meta_path), exist_ok=True)
+        with open(meta_path, "w", encoding="utf-8") as mf:
+            json.dump(new_meta, mf)
+    except Exception:
+        pass
+    if len(merged) > len(new_alive or {}):
+        print(f"  накопительный alive.json: {len(new_alive or {})} новых + {len(merged) - len(new_alive or {})} свежих (<{ttl_sec // 3600}ч) = {len(merged)}", flush=True)
+    return merged
+
+
 def latency(n_vless=1400):
     links = [re.split(r"#", l)[0] for l in json.load(open(LINKS_F))]
     # SCAN_ONLY=hy2 — весь бюджет теста уходит на один протокол.
@@ -1158,16 +1208,29 @@ def latency(n_vless=1400):
 
     rnd = random.Random(int(time.time() // 3600))
     def sort_untested_first(lst):
-        def item_key(x):
+        """60/40 баланс разведки (новые) и эксплуатации (топ-UCB / Tier-1), чтобы повторные прогоны
+        не вытесняли лучшие источники за пределы батча мусорными хвостами."""
+        def quality_key(x):
             base = x.split("#", 1)[0]
             src = link_src_map.get(base) or link_src_map.get(x) or ""
             info_u = ucb_weights.get(src, {}) if src else {}
             ucb = float(info_u.get("score", 0.2))
             not_bloater = 0 if info_u.get("bloater") else 1
             is_t1 = 1 if x in tier1_set else 0
-            is_new = 1 if x not in recently_tested else 0
-            return (not_bloater, is_new, round(ucb, 2), is_t1, rnd.random())
-        return sorted(lst, key=item_key, reverse=True)
+            return (not_bloater, round(ucb, 2), is_t1, rnd.random())
+
+        untested = sorted([x for x in lst if x not in recently_tested], key=quality_key, reverse=True)
+        retest = sorted([x for x in lst if x in recently_tested], key=quality_key, reverse=True)
+        out_mix, iu, ir = [], 0, 0
+        # 3 новых + 2 проверенных топ-источника (60% разведка / 40% эксплуатация)
+        while iu < len(untested) or ir < len(retest):
+            for _ in range(3):
+                if iu < len(untested):
+                    out_mix.append(untested[iu]); iu += 1
+            for _ in range(2):
+                if ir < len(retest):
+                    out_mix.append(retest[ir]); ir += 1
+        return out_mix
 
     use_native_probe = (runner == run_chunk_sb and SCAN_USE_SB_PROBE != "0" and os.path.exists(SB_PROBE))
     # На домашнем канале ISP дропает ~99% QUIC/hy2 (0/80), поэтому без SCAN_ONLY=hy2
@@ -1319,6 +1382,7 @@ def latency(n_vless=1400):
                 r = {}
             alive.update(r)
             print(f"chunk {i // CH}: {len(r)} alive за {time.time() - t0:.0f}s", flush=True)
+    alive = merge_cumulative_alive(ALIVE_F, alive, tested_urls=set(cand))
     with open(ALIVE_F, "w", encoding="utf-8") as af:
         json.dump(alive, af, indent=1)
     # Ограничиваем размер TESTED_F актуальным окном, чтобы не пух до сотен тысяч строк

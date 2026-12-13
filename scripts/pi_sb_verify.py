@@ -342,7 +342,7 @@ def run_native_probe(cfg_path, nodes, out_f, avail):
     if cands:
         sp_nodes = [probe_by_tag[r["name"]] for r in cands if r["name"] in probe_by_tag]
         p2 = _invoke_sb_probe(
-            sp_nodes, mode="verify", par=min(max(len(sp_nodes), 2), 6), timeout=DELAY_TIMEOUT,
+            sp_nodes, mode="speed", par=min(max(len(sp_nodes), 2), 6), timeout=DELAY_TIMEOUT,
             tries=1, check_16k=False, ip=False, gemini=False,
             speed_top=len(sp_nodes), speed_par=2, speed_bytes=speed_bytes, speed_timeout=15,
         )
@@ -352,7 +352,7 @@ def run_native_probe(cfg_path, nodes, out_f, avail):
             for r in cands:
                 sr = sp_map.get(r["name"], {})
                 r["speed"] = round(float(sr.get("speed_MBps") or 0.0), 2)
-                r["speed_measured"] = bool(sr.get("speed_measured", True))
+                r["speed_measured"] = bool(sr.get("speed_measured", False))
                 print(f"  скорость {r['speed']:>5.2f} МБ/с gemini={r.get('gemini', 'skip')}  {r['link'][:44]}", flush=True)
     elif live and BUDGET_MB - traffic < per_mb:
         print(f"  бюджет {BUDGET_MB} МБ исчерпан — скорость дальше не меряю", flush=True)
@@ -365,7 +365,7 @@ def run_native_probe(cfg_path, nodes, out_f, avail):
     if tail_cands and tail_bytes > 0:
         t_nodes = [probe_by_tag[r["name"]] for r in tail_cands if r["name"] in probe_by_tag]
         p3 = _invoke_sb_probe(
-            t_nodes, mode="verify", par=min(max(len(t_nodes), 2), 8), timeout=DELAY_TIMEOUT,
+            t_nodes, mode="speed", par=min(max(len(t_nodes), 2), 8), timeout=DELAY_TIMEOUT,
             tries=1, check_16k=False, ip=False, gemini=False,
             speed_top=len(t_nodes), speed_par=4, speed_bytes=tail_bytes, speed_timeout=10,
         )
@@ -376,7 +376,7 @@ def run_native_probe(cfg_path, nodes, out_f, avail):
             for r in tail_cands:
                 sr = t_map.get(r["name"], {})
                 r["speed"] = round(float(sr.get("speed_MBps") or 0.0), 2)
-                r["speed_measured"] = bool(sr.get("speed_measured", True))
+                r["speed_measured"] = bool(sr.get("speed_measured", False))
                 if r["speed"] > 0:
                     t_ok += 1
                 else:

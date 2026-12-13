@@ -539,10 +539,56 @@ def pick_candidates():
             except Exception:
                 pass
 
+        # Подгружаем карту источников и Yota UCB/ROI из collector.db, чтобы лидеры Yota
+        # (nomorewalls, au1rxx_hy2, barabara, igareck, radikal, nikita_1) шли первыми, а блоатеры отсекались
+        link_src_map = {}
+        lsm_f = os.path.join(CACHE, "link_sources.json")
+        if os.path.exists(lsm_f):
+            try:
+                link_src_map = json.load(open(lsm_f, encoding="utf-8"))
+            except Exception:
+                pass
+        yota_ucb, home_ucb = {}, {}
+        if cdb is not None and link_src_map:
+            try:
+                _db = cdb.CollectorDB()
+                srcs = set(link_src_map.values())
+                yota_ucb = _db.get_ucb_source_weights("yota", srcs)
+                home_ucb = _db.get_ucb_source_weights("home", srcs)
+                _db.close()
+            except Exception:
+                pass
+
+        def _yota_src_score(link):
+            src = link_src_map.get(link.split("#", 1)[0]) or link_src_map.get(link) or ""
+            if not src:
+                return 0.25
+            yi = yota_ucb.get(src) or {}
+            hi = home_ucb.get(src) or {}
+            if yi.get("tested", 0) >= 10:
+                return float(yi.get("score", 0.25))
+            return float(hi.get("score", 0.25))
+
+        def _is_src_bloater(link):
+            src = link_src_map.get(link.split("#", 1)[0]) or link_src_map.get(link) or ""
+            if not src:
+                return False
+            yi = yota_ucb.get(src) or {}
+            hi = home_ucb.get(src) or {}
+            if yi.get("bloater"):
+                return True
+            if hi.get("bloater") and yi.get("alive", 0) == 0:
+                return True
+            return False
+
         raw_buckets = {"trojan": [], "anytls": [], "vless": [], "ss": [], "hy2": [], "tuic": []}
         seen_raw = set(picked_set)
+        skipped_bloater = 0
         for l in combined_pool:
             if l in seen_raw or l in known_ru or l in mtested:
+                continue
+            if _is_src_bloater(l):
+                skipped_bloater += 1
                 continue
             f = fam(l)
             if f not in raw_buckets:
@@ -560,12 +606,17 @@ def pick_candidates():
                     continue
             seen_raw.add(l)
             raw_buckets[f].append(l)
+        if skipped_bloater:
+            print(f"  отсеяно ссылок из блоатер-источников до предфильтра: {skipped_bloater}", flush=True)
 
-        raw_buckets["vless"].sort(key=vless_cand_pri)
-        raw_buckets["hy2"].sort(key=lambda l: -(
-            (2 if (sa._host_of(l) or (None, 443))[1] != 443 else 0)
-            + (1 if ("obfs=" in l or "salamander" in l) else 0)
+        raw_buckets["vless"].sort(key=lambda l: (-round(_yota_src_score(l), 2), vless_cand_pri(l)))
+        raw_buckets["hy2"].sort(key=lambda l: (
+            -round(_yota_src_score(l), 2),
+            -((2 if (sa._host_of(l) or (None, 443))[1] != 443 else 0)
+              + (1 if ("obfs=" in l or "salamander" in l) else 0)),
         ))
+        for _pf in ("trojan", "anytls", "ss", "tuic"):
+            raw_buckets[_pf].sort(key=lambda l: -round(_yota_src_score(l), 2))
 
         target_budgets = {
             "trojan": b_tr,
@@ -879,8 +930,11 @@ def main():
         print("не залил скрипт проверки:", r.stderr.decode()[:200])
         return 2
 
-    print(f"проверяю через Yota (малинка, sing-box, нод {sb_used})…")
-    r = ssh(f"python3 /opt/vpntest/pi_sb_verify.py {WORK}/sb.json {WORK}/sb_nodes.json "
+    pi_sp_bytes = int(os.environ.get("PI_SPEED_BYTES", "655360"))
+    pi_sp_top = int(os.environ.get("PI_SPEED_TOP", "50"))
+    print(f"проверяю через Yota (малинка, sing-box, нод {sb_used}, speed={pi_sp_bytes // 1024}KB top={pi_sp_top})…")
+    r = ssh(f"SPEED_URL='https://speed.cloudflare.com/__down?bytes={pi_sp_bytes}' SPEED_TOP={pi_sp_top} "
+            f"python3 /opt/vpntest/pi_sb_verify.py {WORK}/sb.json {WORK}/sb_nodes.json "
             f"{WORK}/out.json", timeout=int(os.environ.get("PI_TIMEOUT", "4200")))
     print((r.stdout.decode(errors="ignore") or "")[-1500:])
     if r.returncode:
