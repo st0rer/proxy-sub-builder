@@ -276,7 +276,7 @@ def main():
     def generate(require_gemini):
         argv = [sys.executable, SBGEN, "--geo", geo_p, "--exclude", "RU", "--strict"]
         if require_gemini:
-            argv.append("--require-gemini")
+            argv.extend(["--require-gemini", "--allow-sorry-proxy"])
         res = sh(argv, env=env2)
         if res.returncode != 0:
             log(f"ОШИБКА: sbgen (gemini={require_gemini}): {res.stderr.strip()[:300]}")

@@ -139,5 +139,77 @@ class TestGoProbeAndShellInvariants(unittest.TestCase):
             self.assertEqual(r.returncode, 0, f"{rel} syntax error: {r.stderr}")
 
 
+
+
+class TestYotaPrefilterAndDirtyNodes(unittest.TestCase):
+    def test_compute_yota_budgets_cuts_dead_protocols_and_boosts_leaders(self):
+        import cache_db as cdb
+        with tempfile.TemporaryDirectory() as td:
+            rdir = os.path.join(td, "20261213-1300")
+            os.makedirs(rdir, exist_ok=True)
+            rows = (
+                [{"link": f"trojan://p@1.1.1.{i}:443", "delay": 200 if i < 6 else 0} for i in range(17)]
+                + [{"link": f"anytls://p@2.2.2.{i}:443", "delay": 250 if i < 5 else 0} for i in range(20)]
+                + [{"link": f"vless://u@3.3.3.{i}:443", "delay": 300 if i < 9 else 0} for i in range(133)]
+                + [{"link": f"ss://YWVzLTEyOC1nY206cGFzcw==@4.4.4.{i}:8388", "delay": 0} for i in range(33)]
+                + [{"link": f"tuic://u:p@5.5.5.{i}:443", "delay": 0} for i in range(18)]
+                + [{"link": f"hy2://p@6.6.6.{i}:443", "delay": 400 if i == 0 else 0} for i in range(41)]
+            )
+            json.dump({"out": rows}, open(os.path.join(rdir, "run.json"), "w", encoding="utf-8"))
+            with mock.patch.dict(os.environ, {}, clear=False):
+                for ek in ("PI_N_HY2", "PI_N_VLESS", "PI_N_SS", "PI_N_ANYTLS", "PI_N_TUIC", "PI_N_TROJAN"):
+                    os.environ.pop(ek, None)
+                b = cdb.compute_yota_budgets(td)
+            self.assertEqual(b["ss"], 10)
+            self.assertEqual(b["tuic"], 5)
+            self.assertGreaterEqual(b["trojan"], 80)
+            self.assertGreaterEqual(b["anytls"], 80)
+
+    def test_prefilter_live_n100_filters_dead_and_sorts_by_delay(self):
+        import mobile_push as mp
+        links = ["vless://a@1.1.1.1:443", "vless://b@2.2.2.2:443", "vless://c@3.3.3.3:443"]
+        with mock.patch.object(mp, "N100_SB_PREFILTER", True),              mock.patch.object(mp.os.path, "exists", return_value=True),              mock.patch.object(mp.sbv, "build_probe_nodes", return_value=[{"tag": "p0"}, {"tag": "p1"}, {"tag": "p2"}]),              mock.patch.object(mp.sbv, "run_sb_probe_sharded", return_value=[
+                 {"tag": "p0", "link": links[0], "alive": True, "delay": 450},
+                 {"tag": "p1", "link": links[1], "alive": False, "delay": 0},
+                 {"tag": "p2", "link": links[2], "alive": True, "delay": 180},
+             ]):
+            res = mp.prefilter_live_n100(links)
+        self.assertEqual(res, [links[2], links[0]])
+
+    def test_sbgen_allow_sorry_proxy_keeps_gcp_strict(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "nodes.txt")
+            geo_p = os.path.join(td, "geo.json")
+            out_p = os.path.join(td, "config.json")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write("\n".join([
+                    "vless://11111111-1111-1111-1111-111111111111@10.0.0.1:443?security=tls&sni=a.com#clean",
+                    "vless://22222222-2222-2222-2222-222222222222@10.0.0.2:443?security=tls&sni=b.com#sorry_fast",
+                    "vless://33333333-3333-3333-3333-333333333333@10.0.0.3:443?security=tls&sni=c.com#dirty_no_tg",
+                ]) + "\n")
+            json.dump({
+                "vless|10.0.0.1|443": {"cc": "NL", "gemini": "ok", "ag": "401", "tg": "200", "tls_ok": True, "speed": 0.5},
+                "vless|10.0.0.2|443": {"cc": "DE", "gemini": "sorry", "ag": "401", "tg": "200", "tls_ok": True, "speed": 1.2},
+                "vless|10.0.0.3|443": {"cc": "PL", "gemini": "ok", "ag": "000", "tg": "000", "tls_ok": False, "speed": 3.4},
+            }, open(geo_p, "w", encoding="utf-8"))
+            env = {**os.environ, "SINGBOX_SOURCE": src, "SINGBOX_CONFIG": out_p, "SINGBOX_NO_OWN": "1", "SINGBOX_NO_CF": "1"}
+            r = subprocess.run(
+                [sys.executable, os.path.join(SCRIPTS, "sbgen.py"), "--geo", geo_p, "--exclude", "RU", "--strict", "--require-gemini", "--allow-sorry-proxy"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            cfg = json.load(open(out_p, encoding="utf-8"))
+            srv_tags = {o["server"]: o["tag"] for o in cfg["outbounds"] if o.get("server")}
+            self.assertIn("10.0.0.1", srv_tags)
+            self.assertIn("10.0.0.2", srv_tags)
+            self.assertNotIn("10.0.0.3", srv_tags)
+            gcp_sel = next(o for o in cfg["outbounds"] if o.get("tag") == "gcp")
+            self.assertIn(srv_tags["10.0.0.1"], gcp_sel["outbounds"])
+            self.assertNotIn(srv_tags["10.0.0.2"], gcp_sel["outbounds"])
+            # video-auto must put faster 1.2 MB/s node first (verifying speed key fix!)
+            video_auto = next(o for o in cfg["outbounds"] if o.get("tag") == "video-auto")
+            self.assertEqual(video_auto["outbounds"][0], srv_tags["10.0.0.2"])
+
+
 if __name__ == "__main__":
     unittest.main()
