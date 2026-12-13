@@ -162,7 +162,8 @@ def main():
         try:
             c = json.load(open(path, encoding="utf-8"))
             return sum(1 for o in c.get("outbounds", [])
-                       if o.get("server") and o.get("tag") not in ("my-hysteria2", "cf"))
+                       if o.get("server")
+                       and o.get("tag") not in ("my-wireguard", "my-hysteria2", "cf"))
         except Exception:
             return 0
 
@@ -200,8 +201,10 @@ def main():
         dropped = []
         try:
             pub = json.load(open(filt, encoding="utf-8"))
+            OWN_TAGS = ("my-wireguard", "my-hysteria2", "cf")
             slow = {ob["tag"] for ob in pub.get("outbounds", [])
                     if ob.get("server")
+                    and ob.get("tag") not in OWN_TAGS
                     and float(geo.get(node_key(ob), {}).get("speed") or 0) < min_speed}
             if not slow:
                 return dropped
