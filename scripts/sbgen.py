@@ -543,13 +543,17 @@ def main():
     tun_mtu = int(os.environ.get("SINGBOX_TUN_MTU", "1200"))
     mode = os.environ.get("SINGBOX_MODE", "tun").lower()
 
+    socks_port = int(os.environ.get("SINGBOX_SOCKS_PORT", "1080"))
+    clash_port = int(os.environ.get("SINGBOX_CLASH_PORT", "9090"))
+    is_bench = os.environ.get("SINGBOX_BENCH") == "1"
     inbounds = [
-        {"type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": 1080},
+        {"type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": socks_port},
     ]
-    # отдельные socks-входы для проверки каждого своего узла по отдельности
-    for i, tag in enumerate(own_tags[:2]):
-        inbounds.append({"type": "socks", "tag": f"socks-own{i+1}",
-                         "listen": "127.0.0.1", "listen_port": 1081 + i})
+    # отдельные socks-входы для проверки каждого своего узла по отдельности (в bench-режиме не биндим 1081/1082)
+    if not is_bench:
+        for i, tag in enumerate(own_tags[:2]):
+            inbounds.append({"type": "socks", "tag": f"socks-own{i+1}",
+                             "listen": "127.0.0.1", "listen_port": 1081 + i})
     if mode in ("tun", "mixed"):
         inbounds.append({
             "type": "tun", "tag": "tun-in", "interface_name": tun_dev,
@@ -700,7 +704,7 @@ def main():
         # unified_delay знает только sing-box >= 1.14; на 1.13.x роутерный check падает
         # с "experimental.unified_delay: unknown field". Включается ENV на новых сборках.
         "experimental": {
-            "clash_api": {"external_controller": "127.0.0.1:9090"},
+            "clash_api": {"external_controller": f"127.0.0.1:{clash_port}"},
             **({"unified_delay": {"enabled": True}}
                if os.environ.get("SINGBOX_UNIFIED_DELAY") == "1" else {}),
         },
