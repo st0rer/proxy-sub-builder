@@ -775,7 +775,7 @@ def pick_candidates():
             if not a or a[0] in known_blocked_ips or per_addr.get(a, 0) >= PER_ADDR:
                 continue
             hist_cands.append(link)
-        live_hist = prefilter_live_n100(filter_live_tcp(hist_cands[:400]))
+        live_hist = filter_live_tcp(hist_cands[:260])
         for link in live_hist:
             a = sa._host_of(link)
             if not a or per_addr.get(a, 0) >= PER_ADDR:
