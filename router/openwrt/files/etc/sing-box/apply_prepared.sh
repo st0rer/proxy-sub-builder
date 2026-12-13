@@ -11,10 +11,14 @@ set -u
 PREP="/etc/sing-box/prepared"
 PCFG="$PREP/config.json"
 PPIN="$PREP/pinned_node"
+PAT_FILE="$PREP/prepared_at"
 TARGET="/etc/sing-box/config.json"
 PIN_FILE="/etc/sing-box/pinned_node"
+APPLIED_FILE="/etc/sing-box/applied_at"
 CLASH="http://127.0.0.1:9090"
 MAX_AGE_MIN=1560   # 26 часов: если N100 не отдал свежий конфиг, меряем сами
+FORCE=0
+[ "${1:-}" = "--force" ] && FORCE=1
 
 log() { echo "[$(date -u +%F' '%T)UTC] [apply_prepared] $*"; }
 
@@ -39,7 +43,21 @@ to_urltest() {
     echo "auto" > "$PIN_FILE"
 }
 
-log "применяю конфиг с N100 ($(wc -c < "$PCFG") байт)"
+P_AT=$(cat "$PAT_FILE" 2>/dev/null || true)
+A_AT=$(cat "$APPLIED_FILE" 2>/dev/null || true)
+if [ "$FORCE" -ne 1 ] && [ -n "$P_AT" ] && [ "$P_AT" = "$A_AT" ]; then
+    if curl -sf -m 2 "$CLASH/proxies" >/dev/null 2>&1; then
+        _dp=$(pin_delay proxy)
+        _dg=$(pin_delay gcp)
+        if [ -n "$_dp" ] && [ "$_dp" -gt 0 ] && [ "$_dp" -le 2500 ] &&            [ -n "$_dg" ] && [ "$_dg" -gt 0 ] && [ "$_dg" -le 2500 ]; then
+            log "конфиг $P_AT уже применён и селекторы здоровы (proxy=${_dp}ms gcp=${_dg}ms) — пропуск перезапуска"
+            exit 0
+        fi
+        log "конфиг $P_AT уже был применён, но селекторы деградировали (proxy=${_dp:-0} gcp=${_dg:-0}) — переприменяю"
+    fi
+fi
+
+log "применяю конфиг с N100 ($(wc -c < "$PCFG") байт, prepared_at=${P_AT:-unknown})"
 /etc/init.d/singbox-watchdog stop >/dev/null 2>&1 || true
 cp "$TARGET" "$TARGET.bak-apply" 2>/dev/null || true
 cp "$PCFG" "$TARGET" && sync
@@ -85,7 +103,21 @@ if [ -n "$OWN" ]; then
           -H "Content-Type: application/json" -d '{}' -o /dev/null -w "%{http_code}" \
           https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist 2>/dev/null)
     case "$_ag" in
-        400|403|000|"") put_sel gcp gcp-auto; log "свой узел ag=$_ag -> gcp остаётся на free-пуле" ;;
+        400|403|000|"")
+            if [ -n "$PIN" ] && [ "$PIN" != "auto" ] && [ "$PIN" != "$OWN" ]; then
+                _dp=$(pin_delay "$PIN")
+                if [ -n "$_dp" ] && [ "$_dp" -gt 0 ] && [ "$_dp" -le 2500 ]; then
+                    put_sel gcp "$PIN"
+                    log "свой узел ag=$_ag -> gcp переведён на проверенный пин $PIN (${_dp}ms)"
+                else
+                    put_sel gcp gcp-auto
+                    log "свой узел ag=$_ag, пин $PIN недоступен -> gcp остаётся на gcp-auto"
+                fi
+            else
+                put_sel gcp gcp-auto
+                log "свой узел ag=$_ag -> gcp остаётся на free-пуле"
+            fi
+            ;;
         *) put_sel gcp "$OWN"; log "свой узел ag=$_ag -> gcp на $OWN" ;;
     esac
     echo "$OWN" > "$PIN_FILE"
@@ -110,6 +142,8 @@ else
     fi
 fi
 
+[ -n "$P_AT" ] && printf '%s
+' "$P_AT" > "$APPLIED_FILE"
 /etc/init.d/singbox-watchdog start >/dev/null 2>&1 || true
 log "готово: конфиг с N100 применён"
 exit 0
