@@ -536,17 +536,20 @@ func checkHighPort(ctx context.Context, client *http.Client, timeout time.Durati
 	return resp.StatusCode >= 200 && resp.StatusCode < 400
 }
 
-func measureSpeedOnce(ctx context.Context, client *http.Client, speedURL string, timeout time.Duration) (float64, int) {
+func measureSpeedOnce(ctx context.Context, client *http.Client, speedURL string, timeout time.Duration, rangeHdr string) (float64, int) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(cctx, http.MethodGet, speedURL, nil)
 	setBrowserHeaders(req)
+	if rangeHdr != "" {
+		req.Header.Set("Range", rangeHdr)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, 0
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != 200 && resp.StatusCode != 206 {
 		return 0, resp.StatusCode
 	}
 	// Measure body transfer time after headers arrive so cold proxy+TLS handshake
@@ -555,24 +558,28 @@ func measureSpeedOnce(ctx context.Context, client *http.Client, speedURL string,
 	n, _ := io.Copy(io.Discard, resp.Body)
 	dt := time.Since(tBody).Seconds()
 	if n < 4096 {
-		return 0, 200
+		return 0, resp.StatusCode
 	}
 	if dt < 0.05 {
 		dt = 0.05
 	}
 	mbps := (float64(n) / 1048576.0) / dt
-	return float64(int(mbps*100+0.5)) / 100.0, 200
+	return float64(int(mbps*100+0.5)) / 100.0, resp.StatusCode
 }
 
 func measureSpeed(ctx context.Context, client *http.Client, speedURL string, timeout time.Duration) float64 {
-	sp, _ := measureSpeedOnce(ctx, client, speedURL, timeout)
+	sp, _ := measureSpeedOnce(ctx, client, speedURL, timeout, "")
 	if sp > 0 {
 		return sp
 	}
 	// Rescue proxies whose exit IP gets WAF-blocked, reset, or timed out on speed.cloudflare.com
 	if strings.Contains(speedURL, "cloudflare") {
-		sp2, _ := measureSpeedOnce(ctx, client, "http://cachefly.cachefly.net/1mb.test", timeout)
-		return sp2
+		if sp2, _ := measureSpeedOnce(ctx, client, "https://cachefly.cachefly.net/1mb.test", timeout, "bytes=0-524287"); sp2 > 0 {
+			return sp2
+		}
+		if sp3, _ := measureSpeedOnce(ctx, client, "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb", timeout, "bytes=0-524287"); sp3 > 0 {
+			return sp3
+		}
 	}
 	return 0
 }
