@@ -157,58 +157,89 @@ def main():
     env2 = {**os.environ, "SINGBOX_SOURCE": src, "SINGBOX_CONFIG": filt}
     if os.path.exists(OWN_NODES):
         env2["SINGBOX_OWN_NODES"] = OWN_NODES
-    r = sh([sys.executable, SBGEN, "--geo", geo_p, "--exclude", "RU",
-            "--strict", "--require-gemini"], env=env2)
-    if r.returncode != 0:
-        log(f"ОШИБКА: sbgen (фильтр): {r.stderr.strip()[:300]}")
-        return 1
 
-    # --- DNS: только системный резолвер роутера (dnsmasq + https-dns-proxy) ---
-    # dns-proxy (udp 1.1.1.1 через proxy) добавлял 3-8 с к каждому новому соединению:
-    # youtube.com отдавал TTFB 8-13 с вместо 3. Проверено 13.12 на живой ноде.
-    try:
-        pub = json.load(open(filt, encoding="utf-8"))
-        dns = pub.get("dns") or {}
-        if dns.get("servers"):
-            for srv in dns["servers"]:
-                if srv.get("tag") != "dns-direct":
-                    continue
+    def count_sub(path):
+        try:
+            c = json.load(open(path, encoding="utf-8"))
+            return sum(1 for o in c.get("outbounds", [])
+                       if o.get("server") and o.get("tag") not in ("my-hysteria2", "cf"))
+        except Exception:
+            return 0
+
+    def generate(require_gemini):
+        argv = [sys.executable, SBGEN, "--geo", geo_p, "--exclude", "RU", "--strict"]
+        if require_gemini:
+            argv.append("--require-gemini")
+        res = sh(argv, env=env2)
+        if res.returncode != 0:
+            log(f"ОШИБКА: sbgen (gemini={require_gemini}): {res.stderr.strip()[:300]}")
+            return False
+        return True
+
+    def fix_dns():
+        """DNS только через системный резолвер роутера (dnsmasq + https-dns-proxy)."""
+        try:
+            pub = json.load(open(filt, encoding="utf-8"))
+            dns = pub.get("dns") or {}
+            if not dns.get("servers"):
+                return
+            # dns-proxy (udp 1.1.1.1 detour proxy) добавлял 3-8 с к новому соединению:
+            # youtube TTFB был 13 с, стал ~3.5 (замер 13.12 на живой ноде)
             dns["final"] = "dns-direct"
             for rule in dns.get("rules", []):
                 rule["server"] = "dns-direct"
             pub["dns"] = dns
             json.dump(pub, open(filt, "w", encoding="utf-8"), ensure_ascii=False, indent=4)
-            log("dns: final=dns-direct (через proxy-резолвер не ходим)")
-    except Exception as exc:
-        log(f"правка dns пропущена: {exc}")
+            log("dns: final=dns-direct")
+        except Exception as exc:
+            log(f"правка dns пропущена: {exc}")
 
-    # --- пост-фильтр по пропускной способности ---
-    dropped = []
-    try:
-        pub = json.load(open(filt, encoding="utf-8"))
-        slow_tags = set()
-        for ob in pub.get("outbounds", []):
-            if not ob.get("server"):
-                continue
-            sp = geo.get(node_key(ob), {}).get("speed")
-            if sp is not None and float(sp) < args.min_speed:
-                slow_tags.add(ob["tag"])
-        if slow_tags:
+    def drop_slow(min_speed):
+        """Убирает ноды без реальной полосы из outbounds и всех групп (иначе urltest
+        выбирает их по пингу — vles-6: 391 мс и 2 КБ/с)."""
+        dropped = []
+        try:
+            pub = json.load(open(filt, encoding="utf-8"))
+            slow = {ob["tag"] for ob in pub.get("outbounds", [])
+                    if ob.get("server")
+                    and float(geo.get(node_key(ob), {}).get("speed") or 0) < min_speed}
+            if not slow:
+                return dropped
             keep = []
             for ob in pub.get("outbounds", []):
-                if ob.get("tag") in slow_tags:
+                if ob.get("tag") in slow:
                     dropped.append(ob["tag"])
                     continue
                 if ob.get("type") in ("selector", "urltest"):
-                    ob["outbounds"] = [m for m in (ob.get("outbounds") or []) if m not in slow_tags]
-                    if ob.get("default") in slow_tags:
+                    ob["outbounds"] = [m for m in (ob.get("outbounds") or []) if m not in slow]
+                    if ob.get("default") in slow:
                         ob["default"] = (ob["outbounds"] or [None])[0]
                 keep.append(ob)
             pub["outbounds"] = keep
             json.dump(pub, open(filt, "w", encoding="utf-8"), ensure_ascii=False, indent=4)
-            log(f"выкинуто медленных нод (<{args.min_speed} МБ/с): {len(dropped)} {sorted(dropped)}")
-    except Exception as exc:  # фильтр не должен ломать основной путь
-        log(f"пост-фильтр скорости пропущен: {exc}")
+            log(f"выкинуто медленных (<{min_speed} МБ/с): {len(dropped)} {sorted(dropped)}")
+        except Exception as exc:
+            log(f"фильтр скорости пропущен: {exc}")
+        return dropped
+
+    if not generate(True):
+        return 1
+    if count_sub(filt) < 3:
+        log(f"после строгого гейта нод мало ({count_sub(filt)}) — ослабляю до --strict")
+        if not generate(False):
+            return 1
+    fix_dns()
+
+    dropped = drop_slow(args.min_speed)
+    # Запас важнее строгости: одна нода в конфиге = нет выхода, если она умрёт
+    if count_sub(filt) < 2:
+        log(f"после фильтра скорости осталось {count_sub(filt)} — собираю мягкий вариант без отсева")
+        if not generate(False):
+            return 1
+        fix_dns()
+        # в мягком режиме всё равно убираем совсем мёртвые (2 КБ/с), иначе urltest
+        # выберет их по пингу при отказе пина
+        drop_slow(0.05)
 
     r = sh([SINGBOX, "check", "-c", filt])
     if r.returncode != 0:
