@@ -468,6 +468,11 @@ def main():
     if len(uniq) != len(links):
         print(f"дедуп по подключению: {len(links)} -> {len(uniq)}")
     links = uniq
+    if os.environ.get("SUB_NO_SEC_NONE") == "1":
+        before_sn = len(links)
+        links = [l for l in links if not (l.startswith("vless://") and "security=none" in l.lower())]
+        if len(links) < before_sn:
+            print(f"отсеяно vless security=none: {before_sn - len(links)}")
     # Потолок на протокол: расширены квоты для устойчивых современных протоколов (hy2, vless, tuic)
     CAPS = {"hy2": 60, "vless": 80, "ss": 60, "trojan": 25, "vmess": 20,
             "ssr": 15, "tuic": 30, "anytls": 15, "hysteria": 10}
@@ -476,19 +481,25 @@ def main():
     # Потолок на панель: одинаковый ключ = один сервер с разными входными IP.
     # Подписка, собранная из одной панели, умирает целиком вместе с ней.
     MAX_PER_PANEL = int(os.environ.get("SUB_MAX_PER_PANEL", "3"))
+    max_cf = int(os.environ.get("SUB_MAX_CF", "0"))
+    cf_prefixes = ("162.159.", "170.114.", "104.16.", "104.17.", "104.18.", "104.19.", "104.20.", "104.21.", "104.22.", "104.24.", "104.25.", "104.26.", "104.27.", "172.64.", "172.65.", "172.66.", "172.67.")
     panel_seen = {}
     fam = lambda l: "hy2" if is_hy2(l) else l.split("://")[0]
-    kept, cnt = [], {}
+    kept, cf_kept, cnt = [], [], {}
     for l in links:
         f = fam(l)
         if cnt.get(f, 0) >= CAPS.get(f, 30):
             continue
         pr = ffv.link_to_proxy(l, "x") or {}
+        srv = str(pr.get("server") or "")
+        is_cf = srv.startswith(cf_prefixes)
+        if max_cf > 0 and is_cf and len(cf_kept) >= max_cf:
+            continue
         pwd = str(pr.get("uuid") or pr.get("password") or pr.get("auth") or "")
         # Для Shadowsocks короткие/шаблонные пароли (password, 123456 и т.п.)
         # не должны склеивать независимые серверы в одну «панель»
         if f == "ss" and len(pwd) <= 8:
-            pk = (f, f"{pr.get('server')}:{pwd}")
+            pk = (f, f"{srv}:{pwd}")
         else:
             pk = (f, pwd)
         adapt_min = int(os.environ.get("SUB_PANEL_ADAPTIVE_MIN", "0"))
@@ -496,7 +507,12 @@ def main():
             continue
         panel_seen[pk] = panel_seen.get(pk, 0) + 1
         cnt[f] = cnt.get(f, 0) + 1
-        kept.append(l)
+        if max_cf > 0 and is_cf:
+            cf_kept.append(l)
+        else:
+            kept.append(l)
+    if cf_kept:
+        kept.extend(cf_kept)
     if len(kept) < len(links):
         print(f"потолок по протоколу: {len(links)} -> {len(kept)} {dict(cnt)}")
     links = kept

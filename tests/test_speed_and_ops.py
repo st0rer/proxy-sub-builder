@@ -282,6 +282,21 @@ class TestFunnelAndSourcesUpgrades(unittest.TestCase):
             self.assertEqual(socks_in["listen_port"], 1090)
             self.assertEqual(cfg["experimental"]["clash_api"]["external_controller"], "127.0.0.1:9091")
 
+    def test_trap_snis_allows_ru_whitelist_on_reality_blocks_gov_and_non_reality(self):
+        # Commercial RU whitelist SNI on VLESS+Reality MUST be allowed (Yota mobile bypass)
+        self.assertFalse(sa.is_useless_candidate("vless://u@1.2.3.4:443?security=reality&pbk=abc&sni=ozon.ru", for_singbox=True))
+        self.assertFalse(sa.is_useless_candidate("vless://u@1.2.3.4:443?security=reality&pbk=abc&sni=vk.com", for_singbox=True))
+        self.assertFalse(sa.is_useless_candidate("vless://u@1.2.3.4:443?security=reality&pbk=abc&sni=yandex.ru", for_singbox=True))
+        # Gov SNIs remain blocked even on Reality
+        self.assertTrue(sa.is_useless_candidate("vless://u@1.2.3.4:443?security=reality&pbk=abc&sni=gosuslugi.ru", for_singbox=True))
+        # Non-Reality TLS/WS with RU SNI remains blocked
+        self.assertTrue(sa.is_useless_candidate("vless://u@1.2.3.4:443?security=tls&type=ws&sni=ozon.ru", for_singbox=True))
+
+    def test_mobile_push_defaults_to_native_no_fragment(self):
+        src = open(os.path.join(SCRIPTS, "mobile_push.py"), encoding="utf-8").read()
+        self.assertIn('os.environ.get("PI_TLS_FRAGMENT", "0") == "1"', src)
+        self.assertIn('enable_fragment=pi_frag', src)
+
 
 if __name__ == "__main__":
     unittest.main()

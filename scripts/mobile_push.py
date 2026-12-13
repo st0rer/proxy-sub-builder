@@ -508,20 +508,34 @@ def pick_candidates():
     if verified_picked:
         print(f"  от рабочих нод N100 (verified/history/alive): {verified_picked} кандидатов", flush=True)
 
+    def _is_cf_or_aws(link):
+        low = link.lower()
+        a = sa._host_of(link)
+        h = a[0] if a else ""
+        if h.startswith(("162.159.", "170.114.", "104.16.", "104.17.", "104.18.", "104.19.", "104.20.", "104.21.", "104.22.", "104.24.", "104.25.", "104.26.", "104.27.", "172.64.", "172.65.", "172.66.", "172.67.")):
+            return True
+        if "console.aws.amazon.com" in low or "bigairport.com" in low:
+            return True
+        return False
+
     def vless_cand_pri(l):
         lower = l.lower()
         is_reality = ("pbk=" in l or "security=reality" in l)
+        is_grpc = ("type=grpc" in lower)
         is_ws = ("type=ws" in lower or "type=httpupgrade" in lower)
         is_ru = any(dom in lower for dom in RU_WHITELIST_SNIS)
         is_global = any(dom in lower for dom in GLOBAL_WHITELIST_SNIS)
         a = sa._host_of(l)
         is_non_443 = (a[1] != 443) if a else False
         pri = 0
-        if is_ru: pri += 45
-        elif is_global: pri += 25
-        if is_ws: pri += 25   # WS даёт 16.6% против 7.9% у случайного Reality
-        elif is_reality: pri += 15
+        if is_reality and is_ru: pri += 70   # лучший нативный обход мобильного ТСПУ в любом городе РФ
+        elif is_ru: pri += 45
+        elif is_global: pri += 20
+        if is_reality and is_grpc: pri += 30
+        elif is_reality: pri += 25
+        elif is_ws: pri += 15
         if is_non_443: pri += 10
+        if _is_cf_or_aws(l): pri -= 30       # CF/AWS часто режутся ТСПУ Yota в других регионах
         return -pri
 
     # Единый протокольный добор из all_links.json + web_links.txt через N100 sb-probe (-mode latency):
@@ -738,9 +752,11 @@ def pick_candidates():
 
     # Разнообразие по подсетям: Yota режет диапазоны целиком, поэтому десяток
     # нод из одной /24 даёт один шанс на всех. Режем до PER_NET на подсеть.
-    # Убираем дубликаты одного и того же аккаунта/хоста (например :443/ vs :443) до отправки на Pi
+    # Отсекаем открытый vless security=none (легко режется ТСПУ) и дубликаты аккаунтов до отправки на Pi
     dedup_picked, seen_conn = [], set()
     for l in picked:
+        if l.startswith("vless://") and "security=none" in l.lower():
+            continue
         a = sa._host_of(l)
         pr = ffv.link_to_proxy(l, "x") or {}
         cred = str(pr.get("uuid") or pr.get("password") or pr.get("auth") or "")
@@ -866,7 +882,10 @@ def build_sb_config(pairs):
     for p, n in pairs:
         if p.get("type") in SB_SKIP_TYPES or p.get("network") in SB_SKIP_NETS:
             continue
-        ob = sbv.to_singbox(p, n["name"], enable_fragment=True, is_mobile=True)
+        # Тестируем Yota нативно (без record_fragment по умолчанию), чтобы прошедшие ноды
+        # работали в Hiddify/v2rayNG из коробки в любом городе без ручной настройки фрагментации.
+        pi_frag = os.environ.get("PI_TLS_FRAGMENT", "0") == "1"
+        ob = sbv.to_singbox(p, n["name"], enable_fragment=pi_frag, is_mobile=True)
         if not ob:
             continue
         # Битый flow валит sing-box на малинке: поддерживается только xtls-rprx-vision
