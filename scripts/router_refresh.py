@@ -67,6 +67,7 @@ def main():
     ap.add_argument("--speed-top", type=int, default=12, help="мерить скорость у N лучших по задержке")
     ap.add_argument("--speed-bytes", type=int, default=1000000)
     ap.add_argument("--speed-timeout", type=int, default=10)
+    ap.add_argument("--min-speed", type=float, default=0.2, help="МБ/с: ниже — нода выбрасывается из конфига")
     ap.add_argument("--publish-dir", default=OUT_DIR)
     args = ap.parse_args()
 
@@ -144,6 +145,7 @@ def main():
             "ms204b": delay,
             "p8443": "200" if res.get("high_port") else "000",
             "speed": float(res.get("speed_MBps") or 0.0),
+            "yt_ms": int(res.get("yt_ms") or 0),
             "google_host": "",
             "google_bad": (res.get("gemini") == "geoblock"),
         }
@@ -160,6 +162,53 @@ def main():
     if r.returncode != 0:
         log(f"ОШИБКА: sbgen (фильтр): {r.stderr.strip()[:300]}")
         return 1
+
+    # --- DNS: только системный резолвер роутера (dnsmasq + https-dns-proxy) ---
+    # dns-proxy (udp 1.1.1.1 через proxy) добавлял 3-8 с к каждому новому соединению:
+    # youtube.com отдавал TTFB 8-13 с вместо 3. Проверено 13.12 на живой ноде.
+    try:
+        pub = json.load(open(filt, encoding="utf-8"))
+        dns = pub.get("dns") or {}
+        if dns.get("servers"):
+            for srv in dns["servers"]:
+                if srv.get("tag") != "dns-direct":
+                    continue
+            dns["final"] = "dns-direct"
+            for rule in dns.get("rules", []):
+                rule["server"] = "dns-direct"
+            pub["dns"] = dns
+            json.dump(pub, open(filt, "w", encoding="utf-8"), ensure_ascii=False, indent=4)
+            log("dns: final=dns-direct (через proxy-резолвер не ходим)")
+    except Exception as exc:
+        log(f"правка dns пропущена: {exc}")
+
+    # --- пост-фильтр по пропускной способности ---
+    dropped = []
+    try:
+        pub = json.load(open(filt, encoding="utf-8"))
+        slow_tags = set()
+        for ob in pub.get("outbounds", []):
+            if not ob.get("server"):
+                continue
+            sp = geo.get(node_key(ob), {}).get("speed")
+            if sp is not None and float(sp) < args.min_speed:
+                slow_tags.add(ob["tag"])
+        if slow_tags:
+            keep = []
+            for ob in pub.get("outbounds", []):
+                if ob.get("tag") in slow_tags:
+                    dropped.append(ob["tag"])
+                    continue
+                if ob.get("type") in ("selector", "urltest"):
+                    ob["outbounds"] = [m for m in (ob.get("outbounds") or []) if m not in slow_tags]
+                    if ob.get("default") in slow_tags:
+                        ob["default"] = (ob["outbounds"] or [None])[0]
+                keep.append(ob)
+            pub["outbounds"] = keep
+            json.dump(pub, open(filt, "w", encoding="utf-8"), ensure_ascii=False, indent=4)
+            log(f"выкинуто медленных нод (<{args.min_speed} МБ/с): {len(dropped)} {sorted(dropped)}")
+    except Exception as exc:  # фильтр не должен ломать основной путь
+        log(f"пост-фильтр скорости пропущен: {exc}")
 
     r = sh([SINGBOX, "check", "-c", filt])
     if r.returncode != 0:

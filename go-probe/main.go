@@ -53,6 +53,7 @@ type ProbeResult struct {
 	CC            string  `json:"cc,omitempty"`
 	Gemini        string  `json:"gemini,omitempty"`
 	AG            string  `json:"ag,omitempty"`
+	YtMs          int     `json:"yt_ms,omitempty"`
 	TgOK          bool    `json:"tg_ok,omitempty"`
 	RtOK          bool    `json:"rt_ok,omitempty"`
 	TlsMITM       bool    `json:"tls_mitm,omitempty"`
@@ -371,6 +372,30 @@ func fetchCFTrace(ctx context.Context, client *http.Client, timeout time.Duratio
 		}
 	}
 	return "", ""
+}
+
+func checkYouTube(ctx context.Context, client *http.Client, timeout time.Duration) int {
+	// TTFB главной страницы YouTube: пики 8-12 с при живом пинге — типичная картина,
+	// когда Google душит датацентровый IP, и «видео не грузит» при формально живых нодах.
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, "https://www.youtube.com/", nil)
+	if err != nil {
+		return 0
+	}
+	setBrowserHeaders(req)
+	t0 := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0
+	}
+	ttfb := int(time.Since(t0).Milliseconds())
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 65536))
+	resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return 0
+	}
+	return ttfb
 }
 
 func checkAG(ctx context.Context, client *http.Client, timeout time.Duration) string {
@@ -747,6 +772,11 @@ func main() {
 							// нестандартный порт: HA-extern живёт на 8443, ноды,
 							// режущие всё кроме 443, для него бесполезны
 							results[i].HighPortOK = checkHighPort(baseCtx, client, passTmo)
+						}()
+						inner.Add(1)
+						go func() {
+							defer inner.Done()
+							results[i].YtMs = checkYouTube(baseCtx, client, passTmo+4*time.Second)
 						}()
 					}
 					inner.Wait()

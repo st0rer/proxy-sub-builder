@@ -112,11 +112,18 @@ def score(entry, ob=None):
     # Пропускная способность: нода с пингом 300 мс и 2 КБ/с мертва для видео.
     # speed приходит из замера (sb-probe speed_MBps); отсутствует — считаем неизвестной.
     sp = _speed(entry)
-    if sp is not None:
-        if sp < 0.2:
-            return -1
-        if sp >= 0.5:
-            s += 1
+    if sp is not None and sp < 0.2:
+        return -1
+    # Страница YouTube с TTFB >5 с — «грузит, но не грузит»; такие IP душит Google
+    yt = entry.get("yt_ms")
+    try:
+        yt = int(yt) if yt else None
+    except (TypeError, ValueError):
+        yt = None
+    if yt is not None and yt > 5000:
+        return -1
+    if sp is not None and sp >= 0.5:
+        s += 1
     return s
 
 
@@ -151,9 +158,15 @@ def pick(geo, cfg, min_score=4, prev=""):
         # Сначала «полный гейт» (>=8: tls+gemini+ag — нода годится и для обхода, и для
         # Antigravity), внутри группы решает ПРОПУСКНАЯ СПОСОБНОСТЬ, потом балл и задержка.
         # Пинг обманывает: vles-6 давал 391 мс и 2 КБ/с, vles-0 — 731 КБ/с при том же гейте.
-        sp = _speed(geo.get(node_key(by_tag[t])))
+        entry = geo.get(node_key(by_tag[t])) or {}
+        sp = _speed(entry)
+        yt = entry.get("yt_ms") or 9999
+        try:
+            yt = int(yt)
+        except (TypeError, ValueError):
+            yt = 9999
         gate = 1 if scores[t] >= 8 else 0
-        return (-gate, -(sp if sp is not None else -1), -scores[t], _msof(t), tags.index(t))
+        return (-gate, yt, -(sp if sp is not None else -1), -scores[t], _msof(t), tags.index(t))
 
     best = sorted(pool, key=_sortkey)[0]
     # Прежний пин держим, только если он не хуже лучшего более чем на балл и не тормоз
