@@ -297,6 +297,12 @@ class TestFunnelAndSourcesUpgrades(unittest.TestCase):
         self.assertIn('os.environ.get("PI_TLS_FRAGMENT", "0") == "1"', src)
         self.assertIn('enable_fragment=pi_frag', src)
 
+    def test_go_probe_three_tier_https_speed_fallback(self):
+        src = open(os.path.join(ROOT, "go-probe", "main.go"), encoding="utf-8").read()
+        self.assertIn("https://cachefly.cachefly.net/1mb.test", src)
+        self.assertIn("https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb", src)
+        self.assertIn("resp.StatusCode != 200 && resp.StatusCode != 206", src)
+
 
 if __name__ == "__main__":
     unittest.main()

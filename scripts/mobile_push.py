@@ -55,7 +55,7 @@ API_PORT = 9099
 BASE_PORT = 21000
 FAST_TCP_PRECHECK = os.environ.get("FAST_TCP_PRECHECK", "1") == "1"
 N100_SB_PREFILTER = os.environ.get("N100_SB_PREFILTER", "1") == "1"
-N100_PREFILTER_MAX = int(os.environ.get("N100_PREFILTER_MAX", "1200"))
+N100_PREFILTER_MAX = int(os.environ.get("N100_PREFILTER_MAX", "3600"))
 
 
 def _net24(host):
@@ -150,6 +150,17 @@ def filter_live_tcp(links, timeout=1.6, max_workers=48):
     """
     if not FAST_TCP_PRECHECK or not links:
         return list(links)
+    if cdb is not None and len(links) >= 200:
+        try:
+            udp_pass = [l for l in links if l.split("://")[0] in ("hy2", "hysteria2", "hysteria", "tuic")]
+            tcp_cands = [l for l in links if l.split("://")[0] not in ("hy2", "hysteria2", "hysteria", "tuic")]
+            tcp_ok = cdb.async_tcp_tls_prefilter(
+                tcp_cands, sa._host_of, check_tls=False,
+                tcp_timeout=float(timeout), concurrency=256,
+            )
+            return udp_pass + tcp_ok
+        except Exception:
+            pass
 
     def probe_one(l):
         proto = l.split("://")[0]
@@ -168,7 +179,7 @@ def filter_live_tcp(links, timeout=1.6, max_workers=48):
         return [l for l in ex.map(probe_one, links) if l is not None]
 
 
-def prefilter_live_n100(links, timeout=6, par=64):
+def prefilter_live_n100(links, timeout=5, par=80):
     """Протокольная проверка сырых кандидатов на N100 (500 Мбит/с, 0 байт LTE-трафика).
 
     Отсеивает ~85% мёртвых аккаунтов/ключей ДО отправки на малинку, чтобы Pi тратил
@@ -641,15 +652,39 @@ def pick_candidates():
             "tuic": b_tuic,
         }
         batch_for_prefilter = []
-        # Пропорционально набираем кандидатов (с запасом x15 для trojan/anytls/vless) под N100 prefilter (до N100_PREFILTER_MAX)
-        mult_map = {"trojan": 15, "anytls": 15, "vless": 15, "ss": 8, "hy2": 8, "tuic": 8}
-        for f in ("trojan", "anytls", "vless", "ss", "hy2", "tuic"):
+        # Сначала ВСЕ приоритетные Yota-кандидаты (RU-SNI Reality, gRPC Reality, AnyTLS) — даже из недавнего mtested!
+        priority_extra = []
+        seen_pe = set(picked_set)
+        for l in combined_pool:
+            if l in seen_pe or l in known_ru or _is_src_bloater(l):
+                continue
+            low = l.lower()
+            is_any = l.startswith("anytls://")
+            is_ru_real = l.startswith("vless://") and ("security=reality" in low or "pbk=" in low) and any(d in low for d in RU_WHITELIST_SNIS)
+            is_grpc_real = l.startswith("vless://") and ("security=reality" in low or "pbk=" in low) and "type=grpc" in low
+            if not (is_any or is_ru_real or is_grpc_real):
+                continue
+            a = sa._host_of(l)
+            if not a or _host_blocked(a[0]) or per_addr.get(a, 0) >= PER_ADDR:
+                continue
+            if l.startswith("vless://") and not is_valid_vless(l):
+                continue
+            seen_pe.add(l)
+            priority_extra.append(l)
+        batch_for_prefilter.extend(priority_extra[:1500])
+
+        # Затем массовый добор по протоколам под N100 prefilter (до N100_PREFILTER_MAX TCP-живых, 0 байт LTE)
+        mult_map = {"vless": 30, "trojan": 25, "anytls": 25, "ss": 12, "hy2": 15, "tuic": 10}
+        for f in ("anytls", "vless", "trojan", "hy2", "ss", "tuic"):
             cur = sum(1 for l in picked if fam(l) == f)
             need = max(0, target_budgets[f] - cur)
             if need <= 0:
                 continue
-            take_raw = min(len(raw_buckets[f]), max(need * mult_map[f], 120))
-            batch_for_prefilter.extend(raw_buckets[f][:take_raw])
+            take_raw = min(len(raw_buckets[f]), max(need * mult_map[f], 250))
+            for l in raw_buckets[f][:take_raw]:
+                if l not in seen_pe:
+                    seen_pe.add(l)
+                    batch_for_prefilter.append(l)
 
         if batch_for_prefilter:
             tcp_ok = filter_live_tcp(batch_for_prefilter)
@@ -721,8 +756,7 @@ def pick_candidates():
             if taken_sib >= N_SIB:
                 break
 
-    # Ноды, которые уже работали с Yota, но выпали из домашнего alive.json:
-    # Приоритет отдаём подтверждённым нодам с Gemini/Antigravity.
+    # Ноды из mobile_history.json: прогоняем через N100 sb-probe, чтобы не слать 150 мёртвых трупов на Pi!
     hist_f = os.path.join(CACHE, "mobile_history.json")
     if os.path.exists(hist_f):
         hist = json.load(open(hist_f))
@@ -733,11 +767,18 @@ def pick_candidates():
             fails = v.get("consecutive_fails", 0)
             score = v.get("score", 0)
             return (-is_gem, fails, -score, -v.get("ts", 0))
+        hist_cands = []
         for link, _v in sorted(hist.items(), key=hist_sort_key):
             if link in have or link in known_ru:
                 continue
             a = sa._host_of(link)
             if not a or a[0] in known_blocked_ips or per_addr.get(a, 0) >= PER_ADDR:
+                continue
+            hist_cands.append(link)
+        live_hist = prefilter_live_n100(filter_live_tcp(hist_cands[:400]))
+        for link in live_hist:
+            a = sa._host_of(link)
+            if not a or per_addr.get(a, 0) >= PER_ADDR:
                 continue
             per_addr[a] = per_addr.get(a, 0) + 1
             picked.append(link)
@@ -949,10 +990,11 @@ def main():
         print("не залил скрипт проверки:", r.stderr.decode()[:200])
         return 2
 
-    pi_sp_bytes = int(os.environ.get("PI_SPEED_BYTES", "655360"))
-    pi_sp_top = int(os.environ.get("PI_SPEED_TOP", "50"))
-    print(f"проверяю через Yota (малинка, sing-box, нод {sb_used}, speed={pi_sp_bytes // 1024}KB top={pi_sp_top})…")
-    r = ssh(f"SPEED_URL='https://speed.cloudflare.com/__down?bytes={pi_sp_bytes}' SPEED_TOP={pi_sp_top} "
+    pi_sp_bytes = int(os.environ.get("PI_SPEED_BYTES", "524288"))
+    pi_sp_top = int(os.environ.get("PI_SPEED_TOP", "80"))
+    pi_budget_mb = os.environ.get("PI_BUDGET_MB", "55")
+    print(f"проверяю через Yota (малинка, sing-box, нод {sb_used}, speed={pi_sp_bytes // 1024}KB top={pi_sp_top} budget={pi_budget_mb}MB)…")
+    r = ssh(f"BUDGET_MB={pi_budget_mb} SPEED_URL='https://speed.cloudflare.com/__down?bytes={pi_sp_bytes}' SPEED_TOP={pi_sp_top} "
             f"python3 /opt/vpntest/pi_sb_verify.py {WORK}/sb.json {WORK}/sb_nodes.json "
             f"{WORK}/out.json", timeout=int(os.environ.get("PI_TIMEOUT", "4200")))
     print((r.stdout.decode(errors="ignore") or "")[-1500:])

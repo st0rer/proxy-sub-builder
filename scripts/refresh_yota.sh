@@ -60,16 +60,16 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
     exit 0
   fi
 
-  PI_MIN_SPEED=0.03 python3 "$B/mobile_push.py" || { echo "проверка на малинке не удалась"; exit 1; }
+  PI_MIN_SPEED=0.02 python3 "$B/mobile_push.py" || { echo "проверка на малинке не удалась"; exit 1; }
 
   SUB_FROM=$VPN_OUT/mobile_results.json \
   SUB_OUT="$OUT" \
   SUB_CAPS="anytls=100,tuic=35,ss=60,hy2=45,vless=180,trojan=100,vmess=0" \
-  SUB_MAX_PER_PANEL=2 \
+  SUB_MAX_PER_PANEL=3 \
   SUB_NO_SEC_NONE=1 \
   SUB_MAX_CF=2 \
   SUB_ORDER=tcp \
-  SUB_MIN_SPEED=0.03 \
+  SUB_MIN_SPEED=0.02 \
   SUB_MIN_NODES=${SUB_MIN_NODES:-3} \
   SUB_ALLOW_SHRINK=1 \
   SUB_NODES=nodes-yota.txt \
