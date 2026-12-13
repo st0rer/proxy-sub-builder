@@ -961,7 +961,7 @@ def build_sb_config(pairs):
             continue
         # Тестируем Yota нативно (без record_fragment по умолчанию), чтобы прошедшие ноды
         # работали в Hiddify/v2rayNG из коробки в любом городе без ручной настройки фрагментации.
-        pi_frag = os.environ.get("PI_TLS_FRAGMENT", "0") == "1"
+        pi_frag = os.environ.get("PI_TLS_FRAGMENT", "1") == "1"
         ob = sbv.to_singbox(p, n["name"], enable_fragment=pi_frag, is_mobile=True)
         if not ob:
             continue

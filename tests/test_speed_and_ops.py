@@ -294,7 +294,7 @@ class TestFunnelAndSourcesUpgrades(unittest.TestCase):
 
     def test_mobile_push_defaults_to_native_no_fragment(self):
         src = open(os.path.join(SCRIPTS, "mobile_push.py"), encoding="utf-8").read()
-        self.assertIn('os.environ.get("PI_TLS_FRAGMENT", "0") == "1"', src)
+        self.assertIn('os.environ.get("PI_TLS_FRAGMENT", "1") == "1"', src)
         self.assertIn('enable_fragment=pi_frag', src)
 
     def test_go_probe_three_tier_https_speed_fallback(self):
