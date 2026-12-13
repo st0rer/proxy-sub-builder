@@ -375,7 +375,7 @@ def main():
     src_path = os.environ.get("SINGBOX_SOURCE", "/tmp/ps_nodes.txt")
     out_path = os.environ.get("SINGBOX_CONFIG", "/tmp/sb-config.json")
     args = sys.argv[1:]
-    geo_path, strict, exclude, req_gemini = None, False, set(DEFAULT_EXCLUDE), False
+    geo_path, strict, exclude, req_gemini, allow_sorry_proxy = None, False, set(DEFAULT_EXCLUDE), False, False
     for i, a in enumerate(args):
         if a == "--geo" and i + 1 < len(args):
             geo_path = args[i + 1]
@@ -385,6 +385,8 @@ def main():
             strict = True
         elif a == "--require-gemini":
             req_gemini = True
+        elif a == "--allow-sorry-proxy":
+            allow_sorry_proxy = True
 
     geo = {}
     if geo_path and os.path.exists(geo_path):
@@ -445,8 +447,21 @@ def main():
                 dropped["tls"] = dropped.get("tls", 0) + 1
                 continue
             if req_gemini and g.get("gemini") != "ok":
-                dropped["gemini"] = dropped.get("gemini", 0) + 1
-                continue
+                # При --allow-sorry-proxy пускаем быстрые «полугрязные» ноды (gem=sorry, но tg=200,
+                # tls_ok=True, speed>=0.25) в общий пул proxy/video; gcp_pool ниже всё равно строго
+                # принимает ТОЛЬКО gemini == "ok" + ag == 401.
+                sp_val = float(g.get("speed") or g.get("speed_mbps") or 0)
+                sorry_ok = (
+                    allow_sorry_proxy
+                    and g.get("gemini") == "sorry"
+                    and str(g.get("tg") or "") == "200"
+                    and g.get("tls_ok") is True
+                    and not google_bad(g)
+                    and sp_val >= 0.25
+                )
+                if not sorry_ok:
+                    dropped["gemini"] = dropped.get("gemini", 0) + 1
+                    continue
 
         ob["tag"] = f"{ob['type'][:4]}-{len(out)}"
         tags.append(ob["tag"])
@@ -607,7 +622,7 @@ def main():
     def video_rank(ob):
         k = key_of(ob)
         g = geo.get(k, {})
-        speed = g.get("speed_mbps") or 0
+        speed = float(g.get("speed") or g.get("speed_mbps") or 0)
         cc = (g.get("cc") or "").upper()
         is_eu = 1 if cc in EU_GEO else 0
         is_fast_proto = 1 if ob["type"] in ("vless", "hysteria2") else 0

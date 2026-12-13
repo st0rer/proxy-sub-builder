@@ -64,8 +64,8 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
 
   SUB_FROM=$VPN_OUT/mobile_results.json \
   SUB_OUT="$OUT" \
-  SUB_CAPS="anytls=60,tuic=35,ss=100,hy2=55,vless=120,trojan=25,vmess=0" \
-  SUB_MAX_PER_PANEL=3 \
+  SUB_CAPS="anytls=100,tuic=35,ss=60,hy2=45,vless=180,trojan=100,vmess=0" \
+  SUB_MAX_PER_PANEL=5 \
   SUB_ORDER=tcp \
   SUB_MIN_SPEED=0.03 \
   SUB_MIN_NODES=${SUB_MIN_NODES:-3} \

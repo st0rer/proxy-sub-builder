@@ -492,23 +492,28 @@ def compute_yota_budgets(runs_dir: str = None, total_budget: int = 360) -> dict:
                 if row.get("delay"):
                     alive[f] += 1
 
-    # Байесовский расчёт отдачи с минимальными/максимальными страховками
+    # Байесовский расчёт отдачи с низкими полами для мёртвых протоколов и высокими потолками для лидеров
     total_chk = sum(checked.values())
     budgets = dict(defaults)
     if total_chk >= 50:
+        floors = {"anytls": 25, "tuic": 5, "ss": 10, "hy2": 10, "vless": 45, "trojan": 25}
+        caps = {"anytls": 100, "tuic": 40, "ss": 110, "hy2": 50, "vless": 180, "trojan": 100}
         weights = {}
         for f in defaults:
             c, a = checked[f], alive[f]
-            rate = (a + 1.0) / (c + 8.0)
-            # Даём редким, но точным (anytls/tuic) высокий приоритет
-            bonus = 1.35 if f in ("anytls", "tuic", "ss") else 1.0
+            if c >= 15 and a == 0:
+                weights[f] = 0.0
+                continue
+            rate = (a + 0.5) / (c + 6.0)
+            bonus = 1.25 if f in ("anytls", "trojan") else 1.0
             weights[f] = rate * bonus
         wsum = sum(weights.values()) or 1.0
-        floors = {"anytls": 40, "tuic": 20, "ss": 75, "hy2": 35, "vless": 85, "trojan": 15}
-        caps = {"anytls": 70, "tuic": 45, "ss": 120, "hy2": 65, "vless": 140, "trojan": 35}
         for f in defaults:
-            raw = int(round(total_budget * (weights[f] / wsum)))
-            budgets[f] = max(floors[f], min(caps[f], raw))
+            if weights[f] <= 0.0:
+                budgets[f] = floors[f]
+            else:
+                raw = int(round(total_budget * (weights[f] / wsum)))
+                budgets[f] = max(floors[f], min(caps[f], raw))
 
     env_map = {"hy2": "PI_N_HY2", "vless": "PI_N_VLESS", "ss": "PI_N_SS",
                "anytls": "PI_N_ANYTLS", "tuic": "PI_N_TUIC", "trojan": "PI_N_TROJAN"}
