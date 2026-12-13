@@ -54,6 +54,8 @@ TIER1_SOURCES = {
     "kort_clean_hy2", "kort_clean_hy2_2", "kort_clean_tuic", "kort_ru_hy2",
     "igareck_ru", "igareck_ss", "igareck_mobile", "igareck_wl", "igareck_wl_all", "igareck_wl_chk",
     "zieng2_wl_uni", "zieng2_wl_lite", "radikal_top100", "nomorewalls",
+    "flaafix_configs", "darkroyalt_17", "darkroyalt_19", "darkroyalt_4", "darkroyalt_15",
+    "wlunlocker_wl", "wlunlocker_bl", "void_bypass", "darkroyalt_12", "kilib1k_sub", "v2hubir_sub",
     "fastnodes_verified", "fastnodes_top", "fastnodes_anytls",
     "barabara_merged", "barabara_clash", "barabara_freeclash", "nikita_1", "nikita_4",
     "tgparse", "web_scrape",
@@ -167,6 +169,18 @@ SOURCES = {
     "igareck_wl_chk":     "igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-checked.txt",
     "zieng2_wl_uni":      "zieng2/wl/main/vless_universal.txt",
     "zieng2_wl_lite":     "zieng2/wl/main/vless_lite.txt",
+    # Свежие источники (декабрь 2026, проверены живьём через sb-probe: 12-25% HTTPS-выход + RU-WL)
+    "flaafix_configs":    "flaafix/AetrisVPN-black-list/main/configs.txt",
+    "darkroyalt_17":      "DarkRoyalty/shnajder-vpn-configs/main/githubmirror/17.txt",
+    "darkroyalt_19":      "DarkRoyalty/shnajder-vpn-configs/main/githubmirror/19.txt",
+    "darkroyalt_15":      "DarkRoyalty/shnajder-vpn-configs/main/githubmirror/15.txt",
+    "darkroyalt_4":       "DarkRoyalty/shnajder-vpn-configs/main/githubmirror/4.txt",
+    "darkroyalt_12":      "DarkRoyalty/shnajder-vpn-configs/main/githubmirror/12.txt",
+    "wlunlocker_wl":      "wlunlocker/vpn-configs/main/whitelist_all.txt",
+    "wlunlocker_bl":      "wlunlocker/vpn-configs/main/blacklist_all.txt",
+    "void_bypass":        "VOID-Anonymity/V.O.I.D-VPN_Bypass/main/url_work.txt",
+    "kilib1k_sub":        "kilib1k/Sabkivpnfree/main/subscription.txt",
+    "v2hubir_sub":        "V2HUBIR/V2HUBIR-Free-V2Ray-Configs-free-Sub/main/sub.txt",
 }
 def daily_sources():
     """Свежие файлы каталогов-зеркал: node.<домен>/uploads/YYYY/MM/YYYYMMDD.txt.

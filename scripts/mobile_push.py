@@ -797,7 +797,7 @@ def pick_candidates():
     # замер показал 6.5% живых на Yota (2/31) при 0% на домашнем провайдере N100,
     # т.к. мобильные whitelist-ноды часто доступны только из мобильных сетей РФ.
     if not skip_raw_pool and pool:
-        _wl_srcs = {"igareck_wl", "igareck_wl_all", "igareck_wl_chk", "zieng2_wl_uni", "zieng2_wl_lite", "kort_runsni", "flat447_white"}
+        _wl_srcs = {"igareck_wl", "igareck_wl_all", "igareck_wl_chk", "zieng2_wl_uni", "zieng2_wl_lite", "kort_runsni", "flat447_white", "wlunlocker_wl", "void_bypass", "darkroyalt_12"}
         _lsm = {}
         try:
             _lsm = json.load(open(os.path.join(CACHE, "link_sources.json"), encoding="utf-8"))
@@ -819,7 +819,7 @@ def pick_candidates():
                 continue
             wl_direct.append(l)
         if wl_direct:
-            wl_direct = wl_direct[:140]
+            wl_direct = wl_direct[:180]
             for l in wl_direct:
                 a = sa._host_of(l)
                 if not a or per_addr.get(a, 0) >= PER_ADDR:
