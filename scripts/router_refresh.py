@@ -51,7 +51,18 @@ def node_key(o):
     return f"{o.get('type')}|{o.get('server')}|{port}"
 
 
+LOCAL_NODES = os.path.join(HOME, "vpn_results", "sub", "nodes.txt")
+LOCAL_RELIABLE = os.path.join(HOME, "vpn_results", "sub", "reliable.txt")
+LOCAL_VERIFIED = os.path.join(HOME, ".cache", "vpn-search", "verified.json")
+
+
 def fetch_nodes(dst):
+    # Сначала берём свежий локальный файл N100 (не зависим от кратковременного обрыва GitHub)
+    if os.path.exists(LOCAL_NODES) and os.path.getsize(LOCAL_NODES) > 0:
+        if time.time() - os.path.getmtime(LOCAL_NODES) < 24 * 3600:
+            with open(LOCAL_NODES, encoding="utf-8") as src_f, open(dst, "w", encoding="utf-8") as dst_f:
+                dst_f.write(src_f.read())
+            return True
     for url in (URL_NODES, URL_V2RAY):
         r = sh(["curl", "-sf", "-m", "30", "-o", dst, url])
         if r.returncode == 0 and os.path.getsize(dst) > 0:
@@ -62,9 +73,10 @@ def fetch_nodes(dst):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=0, help="ограничить число нод (для теста)")
-    ap.add_argument("--par", type=int, default=8, help="параллельных проб")
+    ap.add_argument("--par", type=int, default=24, help="параллельных проб")
     ap.add_argument("--timeout", type=int, default=8)
-    ap.add_argument("--speed-top", type=int, default=12, help="мерить скорость у N лучших по задержке")
+    ap.add_argument("--speed-top", type=int, default=50, help="мерить скорость у N лучших по задержке")
+    ap.add_argument("--speed-par", type=int, default=12, help="параллельных замеров скорости")
     ap.add_argument("--speed-bytes", type=int, default=1000000)
     ap.add_argument("--speed-timeout", type=int, default=10)
     ap.add_argument("--min-speed", type=float, default=0.2, help="МБ/с: ниже — нода выбрасывается из конфига")
@@ -82,10 +94,26 @@ def main():
     if not fetch_nodes(src):
         log("ОШИБКА: не скачал список нод")
         return 1
-    rel = sh(["curl", "-sf", "-m", "20", URL_RELIABLE])
-    if rel.returncode == 0 and rel.stdout.strip():
-        with open(src, "a", encoding="utf-8") as f:
-            f.write("\n" + rel.stdout)
+    extra_lines = []
+    if os.path.exists(LOCAL_RELIABLE) and os.path.getsize(LOCAL_RELIABLE) > 0:
+        extra_lines.extend(l.strip() for l in open(LOCAL_RELIABLE, encoding="utf-8") if "://" in l)
+    else:
+        rel = sh(["curl", "-sf", "-m", "20", URL_RELIABLE])
+        if rel.returncode == 0 and rel.stdout.strip():
+            extra_lines.extend(l.strip() for l in rel.stdout.splitlines() if "://" in l)
+    if os.path.exists(LOCAL_VERIFIED) and time.time() - os.path.getmtime(LOCAL_VERIFIED) < 12 * 3600:
+        try:
+            for v in json.load(open(LOCAL_VERIFIED, encoding="utf-8")):
+                if isinstance(v, dict) and v.get("link") and float(v.get("speed_MBps") or 0) >= args.min_speed:
+                    extra_lines.append(v["link"].strip())
+        except Exception:
+            pass
+    if extra_lines:
+        have_src = {l.strip() for l in open(src, encoding="utf-8") if "://" in l}
+        add_u = [l for l in dict.fromkeys(extra_lines) if l not in have_src]
+        if add_u:
+            with open(src, "a", encoding="utf-8") as f:
+                f.write("\n" + "\n".join(add_u) + "\n")
     log(f"нод в источнике: {sum(1 for l in open(src, encoding='utf-8') if '://' in l)}")
 
     env = {**os.environ, "SINGBOX_SOURCE": src, "SINGBOX_CONFIG": full,
@@ -109,6 +137,7 @@ def main():
     t0 = time.time()
     r = subprocess.run([PROBE, "-input", "-", "-mode", "verify", "-gemini", "-ip",
                         "-tls-check", "-speed-top", str(args.speed_top),
+                        "-speed-par", str(args.speed_par),
                         "-speed-bytes", str(args.speed_bytes),
                         "-speed-timeout", str(args.speed_timeout),
                         "-par", str(args.par), "-timeout", str(args.timeout)],
@@ -144,7 +173,8 @@ def main():
             "ms204": delay,
             "ms204b": delay,
             "p8443": "200" if res.get("high_port") else "000",
-            "speed": float(res.get("speed_MBps") or 0.0),
+            "speed": float(res.get("speed_MBps") or 0.0) if res.get("speed_measured", True) else None,
+            "speed_measured": bool(res.get("speed_measured", False)),
             "yt_ms": int(res.get("yt_ms") or 0),
             "google_host": "",
             "google_bad": (res.get("gemini") == "geoblock"),
@@ -153,6 +183,10 @@ def main():
             alive += 1
     log(f"замер: живых {alive} из {len(nodes)} за {time.time() - t0:.0f} c")
     json.dump(geo, open(geo_p, "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+    try:
+        json.dump(geo, open(os.path.join(args.publish_dir, "geo.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+    except Exception:
+        pass
 
     env2 = {**os.environ, "SINGBOX_SOURCE": src, "SINGBOX_CONFIG": filt}
     if os.path.exists(OWN_NODES):
@@ -205,6 +239,7 @@ def main():
             slow = {ob["tag"] for ob in pub.get("outbounds", [])
                     if ob.get("server")
                     and ob.get("tag") not in OWN_TAGS
+                    and geo.get(node_key(ob), {}).get("speed") is not None
                     and float(geo.get(node_key(ob), {}).get("speed") or 0) < min_speed}
             if not slow:
                 return dropped

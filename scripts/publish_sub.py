@@ -120,36 +120,46 @@ def cc_to_flag(cc):
     return ""
 
 
-def calc_node_score(hist_entry, speed=None, gemini=None):
+def calc_node_score(hist_entry, speed=None, gemini=None, ag=None, yt_ms=None, high_port=None, delay=None):
     """Вычисляет оценку надёжности (Reliability Score).
 
-    Использует байесовское сглаживание по истории проверок (runs_ok / runs_total)
-    и нормализованный замер скорости. Нода с 10 подтверждёнными прогонами
-    ранжируется выше ноды с 1 случайным всплеском скорости.
-    При недавних падениях (consecutive_fails > 0) применяется экспоненциальный штраф.
+    Использует байесовское сглаживание по истории проверок (runs_ok / runs_total),
+    скорость и гейты движка (Gemini, Antigravity ag, YouTube TTFB, порт 8443, delay).
     """
-    sp = float(speed if speed is not None else (hist_entry.get("speed") if isinstance(hist_entry, dict) else 0) or 0.0)
+    h = hist_entry if isinstance(hist_entry, dict) else {}
+    sp = float(speed if speed is not None else (h.get("speed") or 0) or 0.0)
     sp_factor = min(1.0, max(0.0, sp / 3.0))
-    is_gem = (gemini == "ok") or (isinstance(hist_entry, dict) and hist_entry.get("gemini") == "ok")
+    is_gem = (gemini == "ok") or (h.get("gemini") == "ok")
+    ag_val = str(ag if ag is not None else (h.get("ag") or ""))
+    yt_val = int(yt_ms if yt_ms is not None else (h.get("yt_ms") or 0))
+    hp_val = high_port if high_port is not None else h.get("high_port")
+    dly_val = int(delay if delay is not None else (h.get("delay") or 0))
 
-    if not hist_entry or not isinstance(hist_entry, dict):
-        base = round(0.5 * 0.6 + sp_factor * 0.4, 4)
-        return round(base + (0.25 if is_gem else 0.0), 4)
+    if not h:
+        score = 0.5 * 0.6 + sp_factor * 0.4
+    else:
+        runs_ok = h.get("runs_ok", 1 if h.get("ts") else 0)
+        runs_total = h.get("runs_total", 1 if h.get("ts") else 0)
+        fails = h.get("consecutive_fails", 0)
+        rel = (runs_ok + 1.0) / (runs_total + 2.0)
+        score = rel * 0.6 + sp_factor * 0.4
+        if fails > 0:
+            score *= (0.5 ** min(fails, 4))
 
-    runs_ok = hist_entry.get("runs_ok", 1 if hist_entry.get("ts") else 0)
-    runs_total = hist_entry.get("runs_total", 1 if hist_entry.get("ts") else 0)
-    fails = hist_entry.get("consecutive_fails", 0)
-
-    # Байесовское сглаживание: (ok + 1) / (total + 2)
-    rel = (runs_ok + 1.0) / (runs_total + 2.0)
-    score = rel * 0.6 + sp_factor * 0.4
-
-    if fails > 0:
-        score *= (0.5 ** min(fails, 4))
-
-    # Бонус за подтверждённый доступ к Gemini/Antigravity
     if is_gem:
         score += 0.25
+    if ag_val in ("200", "401", "ok"):
+        score += 0.15
+    elif ag_val in ("400", "403", "geoblock"):
+        score -= 0.40
+    if hp_val is True:
+        score += 0.08
+    if 0 < yt_val <= 2000 and sp >= 0.5:
+        score += 0.10
+    elif yt_val > 5000:
+        score *= 0.5
+    if dly_val > 2500:
+        score *= 0.5
 
     return round(score, 4)
 
@@ -370,11 +380,13 @@ def main():
     links = [l for l in links if re.match(r"^(vless|vmess|hy2|hysteria2|hysteria|trojan|ss|ssr|tuic|anytls|juicity)://", l)]
     # порядок в подписке = порядок в клиенте: быстрые вперёд (скорость из verified.json)
     speeds = speeds if src else {}
+    verif_meta = {}
     vf = os.path.join(CACHE, "verified.json")
     if not src and os.path.exists(vf):
         try:
             for v in json.load(open(vf)):
                 if isinstance(v, dict) and v.get("link"):
+                    verif_meta[v["link"]] = v
                     if v.get("speed_measured", True):
                         speeds[v["link"]] = float(v.get("speed_MBps") or 0)
         except Exception:
@@ -403,7 +415,18 @@ def main():
                     hist_data = hd
         except Exception:
             pass
-    scores = {l: calc_node_score(hist_data.get(l), speeds.get(l), gemini=row_gemini.get(l)) for l in links}
+    scores = {
+        l: calc_node_score(
+            hist_data.get(l),
+            speeds.get(l),
+            gemini=row_gemini.get(l) or verif_meta.get(l, {}).get("gemini"),
+            ag=verif_meta.get(l, {}).get("ag"),
+            yt_ms=verif_meta.get(l, {}).get("yt_ms"),
+            high_port=verif_meta.get(l, {}).get("high_port"),
+            delay=verif_meta.get(l, {}).get("delay"),
+        )
+        for l in links
+    }
 
     # Порядок в списке = приоритет в клиенте. Дома hy2/tuic впереди (TCP там режут),
     # на Yota наоборот: QUIC не проходит, а vless с рабочим SNI живёт.
@@ -417,12 +440,23 @@ def main():
         links.sort(key=tcp_rank)
     else:
         def proto_priority(l):
-            if is_hy2(l) or l.startswith("tuic://"):
+            if is_hy2(l) or l.startswith(("tuic://", "anytls://")):
                 return 2
             elif l.startswith("vless://"):
                 return 1
             return 0
-        links.sort(key=lambda l: (proto_priority(l), scores.get(l, 0.0), speeds.get(l) or 0), reverse=True)
+
+        def quality_tier(l):
+            sp = speeds.get(l)
+            vm = verif_meta.get(l) or {}
+            dly = int(vm.get("delay") or 0)
+            yt = int(vm.get("yt_ms") or 0)
+            # Ноды с реальной полосой (>=0.2 МБ/с) и нормальной задержкой всегда выше тормозов
+            if sp is not None and sp >= 0.2 and (dly == 0 or dly <= 2500) and (yt == 0 or yt <= 5000):
+                return 1
+            return 0
+
+        links.sort(key=lambda l: (quality_tier(l), scores.get(l, 0.0), proto_priority(l), speeds.get(l) or 0), reverse=True)
 
     seen, uniq = set(), []
     for l in links:

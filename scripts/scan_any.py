@@ -561,12 +561,42 @@ def collect():
                             link_sources.get(u, ""), u in tier1_raw))
         db.upsert_links(db_rows)
         db.close()
-    with open(LINKS_F, "w", encoding="utf-8") as f:
-        json.dump(sorted(links), f)
-    with open(TIER1_F, "w", encoding="utf-8") as f:
-        json.dump(tier1_links, f)
-    with open(LINK_SRC_F, "w", encoding="utf-8") as f:
-        json.dump(link_sources, f)
+    # Защита от перезаписи all_links.json огрызком при кратковременном обрыве GitHub
+    prev_links = []
+    if os.path.exists(LINKS_F) and os.environ.get("COLLECT_ALLOW_SHRINK") != "1":
+        try:
+            prev_links = json.load(open(LINKS_F, encoding="utf-8"))
+        except Exception:
+            prev_links = []
+    if len(prev_links) >= 5000 and len(links) < int(len(prev_links) * 0.30):
+        print(f"!! collect: скачано слишком мало ({len(links)} < 30% от {len(prev_links)}) — сохраняю прежний all_links.json с подмешиванием новых", flush=True)
+        merged_links = sorted(set(prev_links) | set(links))
+        with open(LINKS_F, "w", encoding="utf-8") as f:
+            json.dump(merged_links, f)
+        if os.path.exists(TIER1_F):
+            try:
+                prev_t1 = json.load(open(TIER1_F, encoding="utf-8"))
+                tier1_links = sorted(set(prev_t1) | set(tier1_links))
+            except Exception:
+                pass
+        with open(TIER1_F, "w", encoding="utf-8") as f:
+            json.dump(tier1_links, f)
+        if os.path.exists(LINK_SRC_F):
+            try:
+                prev_ls = json.load(open(LINK_SRC_F, encoding="utf-8"))
+                prev_ls.update(link_sources)
+                link_sources = prev_ls
+            except Exception:
+                pass
+        with open(LINK_SRC_F, "w", encoding="utf-8") as f:
+            json.dump(link_sources, f)
+    else:
+        with open(LINKS_F, "w", encoding="utf-8") as f:
+            json.dump(sorted(links), f)
+        with open(TIER1_F, "w", encoding="utf-8") as f:
+            json.dump(tier1_links, f)
+        with open(LINK_SRC_F, "w", encoding="utf-8") as f:
+            json.dump(link_sources, f)
     print("unique:", len(links), f"(tier1={len(tier1_links)})", dict(collections.Counter(l.split('://')[0] for l in links)))
 
 
@@ -1727,6 +1757,7 @@ def _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv):
         tries=int(os.environ.get("VERIFY_PROBE_TRIES", "1")),
         check_16k=True,
         ip=True,
+        gemini=(os.environ.get("VERIFY_GEMINI_CHECK", "1") == "1"),
         tls_check=(os.environ.get("VERIFY_TLS_CHECK", "1") == "1"),
         speed_top=0,
     )
@@ -1770,6 +1801,8 @@ def _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv):
         out.append({"link": link, "proto": link.split("://")[0], "ip": ip,
                     "cc": g["cc"], "city": g["city"], "isp": g["isp"],
                     "delay": delay, "speed_MBps": sp, "speed_measured": sp_ok,
+                    "gemini": rr.get("gemini") or "", "ag": str(rr.get("ag") or ""),
+                    "yt_ms": int(rr.get("yt_ms") or 0), "high_port": bool(rr.get("high_port")),
                     "tg_ok": bool(rr.get("tg_ok")), "rt_ok": bool(rr.get("rt_ok"))})
         print(f"   {g['cc']} {g['city'][:14]:<14} {delay:>5}ms {sp:>6.2f} MB/s "
               f"{ip:<15} {link[:44]}", flush=True)
@@ -1963,8 +1996,24 @@ def verify(n=45):
         ),
         key=lambda x: (x[0], x[1]),
     )
+    # Золотой пул: всегда перепроверяем топ-30 быстрых нод (>=0.5 МБ/с) из history, чтобы они не вымывались
+    golden = sorted(
+        (
+            (-float(v.get("speed") or 0.0), _hist_ts(v), l)
+            for l, v in hist.items()
+            if isinstance(v, dict)
+            and l not in chosen
+            and int(v.get("consecutive_fails") or 0) == 0
+            and float(v.get("speed") or 0.0) >= 0.5
+        ),
+        key=lambda x: (x[0], x[1]),
+    )
+    golden_picked = [l for _sp, _ts, l in golden[:min(30, max(6, n // 10))]]
+    for l in golden_picked:
+        top.append((l, 0))
+        chosen.add(l)
     budget_stale = max(12, min(160, int(n * 0.30)))
-    stale_picked = [l for _sp, _ts, l in stale[:budget_stale]]
+    stale_picked = [l for _sp, _ts, l in stale if l not in chosen][:budget_stale]
     for l in stale_picked:
         top.append((l, 0))
     if os.environ.get("VERIFY_SEQ", "") == "1":
@@ -1995,6 +2044,12 @@ def verify(n=45):
                 "ip": v.get("ip") or "",
                 "speed": v.get("speed_MBps", 0.0),
                 "delay": v.get("delay", 0),
+                "gemini": v.get("gemini") or prev_d.get("gemini") or "",
+                "ag": str(v.get("ag") or prev_d.get("ag") or ""),
+                "yt_ms": int(v.get("yt_ms") or prev_d.get("yt_ms") or 0),
+                "high_port": bool(v.get("high_port")) if "high_port" in v else bool(prev_d.get("high_port")),
+                "tg_ok": bool(v.get("tg_ok")),
+                "rt_ok": bool(v.get("rt_ok")),
                 "runs_ok": int(prev_d.get("runs_ok", 0)) + 1,
                 "runs_total": int(prev_d.get("runs_total", 0)) + 1,
                 "consecutive_fails": 0,
@@ -2070,6 +2125,12 @@ def verify(n=45):
             "delay": int(hv.get("delay") or 200),
             "speed_MBps": round(sp, 2),
             "speed_measured": True,
+            "gemini": hv.get("gemini") or "",
+            "ag": str(hv.get("ag") or ""),
+            "yt_ms": int(hv.get("yt_ms") or 0),
+            "high_port": bool(hv.get("high_port")),
+            "tg_ok": bool(hv.get("tg_ok")),
+            "rt_ok": bool(hv.get("rt_ok")),
         })
         seen_verif_links.add(lk)
         if len(merged_verif) >= 150:

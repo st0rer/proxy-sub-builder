@@ -434,5 +434,28 @@ class TestReliablePool(unittest.TestCase):
                 db.close()
 
 
+    def test_pick_pin_throughput_beats_small_yt_jitter(self):
+        cfg = {"outbounds": [
+            {"tag": "slow_bw", "type": "vless", "server": "1.1.1.1", "server_port": 443},
+            {"tag": "fast_bw", "type": "vless", "server": "2.2.2.2", "server_port": 443},
+        ]}
+        base = {"cc": "US", "tls_ok": True, "gemini": "ok", "rt": "200", "ag": "401",
+                "google_host": "www.google.com", "ms204": 300, "ms204b": 300, "p8443": "200"}
+        geo = {
+            "vless|1.1.1.1|443": {**base, "speed": 0.22, "yt_ms": 1100},
+            "vless|2.2.2.2|443": {**base, "speed": 3.50, "yt_ms": 1300},
+        }
+        self.assertEqual(pick_pin.pick(geo, cfg)[0], "fast_bw")
+
+    def test_publish_sub_score_uses_engine_gates(self):
+        import publish_sub as ps
+        h = {"runs_ok": 4, "runs_total": 4, "consecutive_fails": 0, "speed": 1.5}
+        good = ps.calc_node_score(h, speed=1.5, gemini="ok", ag="401", yt_ms=900, high_port=True, delay=300)
+        geob = ps.calc_node_score(h, speed=1.5, gemini="ok", ag="403", yt_ms=900, high_port=True, delay=300)
+        slow_yt = ps.calc_node_score(h, speed=1.5, gemini="ok", ag="401", yt_ms=7000, high_port=True, delay=300)
+        self.assertGreater(good, geob)
+        self.assertGreater(good, slow_yt)
+
+
 if __name__ == "__main__":
     unittest.main()
