@@ -169,6 +169,22 @@ for n in nodes:
     r_rt = subprocess.run(["curl", "-s", "-m", "12", "--socks5-hostname", f"127.0.0.1:{socks_port}", "-o", "/dev/null", "-w", "%{http_code}", "https://rutracker.org/forum/index.php"], capture_output=True, text=True)
     r_16k = subprocess.run(["curl", "-4", "-s", "-m", "10", "--socks5-hostname", f"127.0.0.1:{socks_port}", "-o", "/dev/null", "-w", "%{http_code}:%{size_download}", "https://speed.cloudflare.com/__down?bytes=16384"], capture_output=True, text=True)
     c16, _, sz16 = r_16k.stdout.strip().partition(":")
+    # два замера задержки generate_204 (стабильность) + пригодность высоких портов (8443)
+    def _probe(url, extra=()):
+        r = subprocess.run(["curl", "-4", "-s", "-o", "/dev/null", "-m", "8", "--socks5-hostname",
+                            f"127.0.0.1:{socks_port}", "-w", "%{http_code}:%{time_total}"]
+                           + list(extra) + [url], capture_output=True, text=True)
+        code, _, tt = r.stdout.strip().partition(":")
+        try:
+            return code, int(float(tt) * 1000)
+        except Exception:
+            return (code or ("rc%d" % r.returncode)), 0
+    _c1, _ms1 = _probe("https://www.gstatic.com/generate_204")
+    _c2, _ms2 = _probe("https://www.gstatic.com/generate_204")
+    geo[key]["ms204"] = _ms1 if _c1 == "204" else 0
+    geo[key]["ms204b"] = _ms2 if _c2 == "204" else 0
+    _cp, _ = _probe("http://portquiz.net:8443/")
+    geo[key]["p8443"] = _cp
     geo[key]["tg"] = r_tg.stdout.strip() or f"rc{r_tg.returncode}"
     geo[key]["tg_api"] = r_tga.stdout.strip() or f"rc{r_tga.returncode}"
     geo[key]["rt"] = r_rt.stdout.strip() or f"rc{r_rt.returncode}"
@@ -257,8 +273,33 @@ fi
 # Свои узлы (my-wireguard/my-hysteria2 -> endpоint из own_nodes.json) у оператора бывают
 # недоступны (IP режется по адресу),
 # и тогда дефолт own_tags[0] после рестарта уводит весь трафик в мёртвый туннель.
+# Свои узлы приоритетнее пина из подписки: если VDS жив именно сейчас, дефолт
+# остаётся на своём туннеле и после ежедневного refresh, а не уезжает на free-ноду
+# сборщика. Порты socks-own* прибиты к своим outbound'ам в route.rules, поэтому
+# проба не зависит от того, что выбрано в селекторах в этот момент.
+probe_own() {
+    for pair in 1081:my-wireguard 1082:my-hysteria2; do
+        port=${pair%%:*}; tag=${pair##*:}
+        code=$(curl -4 -s -o /dev/null -w "%{http_code}" -m 6 --socks5 127.0.0.1:$port \
+               https://www.gstatic.com/generate_204 2>/dev/null)
+        [ "$code" = "204" ] || continue
+        # 401 = Google-регион принят, 400/403/000 = гео-гейт/блок для Antigravity
+        ag=$(curl -4 -s -m 6 --socks5 127.0.0.1:$port -X POST -H "Content-Type: application/json" \
+             -d '{}' -o /dev/null -w "%{http_code}" \
+             https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist 2>/dev/null)
+        echo "$tag ${ag:-000}"
+        return 0
+    done
+    return 1
+}
+OWN_PROBE=$(probe_own || true)
+OWN_ALIVE=${OWN_PROBE%% *}
+OWN_AG=${OWN_PROBE##* }
+export OWN_ALIVE OWN_AG
+log "свои узлы: жив=${OWN_ALIVE:-нет} ag=${OWN_AG:-n/a}"
+
 python3 - "$FILT" "$GEO" <<'PY2'
-import json, sys
+import json, os, sys
 tgt, geo_path = sys.argv[1], sys.argv[2]
 cfg = json.load(open(tgt))
 try:
@@ -296,6 +337,16 @@ for o in cfg.get("outbounds", []):
         s += 2
     if str(g.get("rt")) in ("200", "301", "302"):
         s += 1
+    # задержка: худший из двух замеров; 0 = оба 204 провалились (нестабильна)
+    _ms = max(int(g.get("ms204") or 0), int(g.get("ms204b") or 0))
+    if _ms == 0 or _ms > 2500:
+        score[o["tag"]] = -1
+        continue
+    # умеет высокие порты (нужно для HA-extern 8443)
+    if str(g.get("p8443")) == "200":
+        s += 1
+    if _ms > 900:
+        s -= 1
     score[o["tag"]] = s
 tags_sub = [o["tag"] for o in cfg.get("outbounds", []) if o.get("server") and o.get("tag") not in ("my-hysteria2", "cf")]
 by_tag = {o["tag"]: o for o in cfg.get("outbounds", []) if o.get("server")}
@@ -310,8 +361,21 @@ ag_eligible = [
 ]
 pool = ag_eligible or eligible
 best = ""
-if pool:
-    best = prev_pin if prev_pin in pool else sorted(pool, key=lambda t: (-score[t], tags.index(t)))[0]
+own_alive = (os.environ.get("OWN_ALIVE") or "").strip()
+own_ag = (os.environ.get("OWN_AG") or "").strip()
+if own_alive and own_alive in [o.get("tag") for o in cfg.get("outbounds", [])] + [e.get("tag") for e in cfg.get("endpoints", [])]:
+    # свой VDS жив прямо сейчас — он и есть постоянка, free-пул только резерв
+    best = own_alive
+elif pool:
+    def _msof(t):
+        _g = geo.get(gkey(by_tag[t])) or {}
+        return max(int(_g.get("ms204") or 0), int(_g.get("ms204b") or 0))
+    _best = sorted(pool, key=lambda t: (-score[t], _msof(t), tags.index(t)))[0]
+    # прежний пин сохраняем, только если он не хуже лучшего более чем на балл и не тормоз
+    if prev_pin in pool and score[prev_pin] >= score[_best] - 1 and _msof(prev_pin) <= 1500:
+        best = prev_pin
+    else:
+        best = _best
 else:
     any_score = {}
     for o in cfg.get("outbounds", []):
@@ -333,17 +397,23 @@ else:
         score[best] = any_score[best]
 if best:
     open("/etc/sing-box/pinned_node", "w").write(best + "\n")
+    own_gcp_bad = best == own_alive and own_ag in ("400", "403", "000", "")
     for sel in cfg.get("outbounds", []):
         if sel.get("type") == "selector":
             outs = sel.get("outbounds") or []
             if best in outs:
-                sel["default"] = best
+                # Google-трафик остаётся на free-пуле, если у своего VDS нет
+                # принятого Google-региона (AG 400/403/000)
+                if sel.get("tag") == "gcp" and own_gcp_bad and "gcp-auto" in outs:
+                    sel["default"] = "gcp-auto"
+                else:
+                    sel["default"] = best
             elif sel.get("tag") == "gcp" and "gcp-auto" in outs:
                 sel["default"] = "gcp-auto"
             elif sel.get("tag") == "video" and "video-auto" in outs:
                 sel["default"] = "video-auto"
     json.dump(cfg, open(tgt, "w"), ensure_ascii=False, indent=4)
-    print(f"  pinned: {best} (score {score[best]})")
+    print(f"  pinned: {best} (score {score.get(best, 'own')})")
 else:
     print("  pinned: нет ноды, прошедшей TLS-гейт — дефолты не меняю")
 PY2
@@ -374,12 +444,52 @@ ip route replace default dev sb0 table pbr_sbtun 2>/dev/null || true
 # Все селекторы — на пин-ноду: живой селектор мог остаться на другой ноде (дрейф),
 # и тогда рабочий выход теряется, хотя пин-файл верный.
 PIN=$(cat /etc/sing-box/pinned_node 2>/dev/null)
+put_sel() {
+    curl -s -m 3 -o /dev/null -X PUT -H "Content-Type: application/json" \
+        -d "{\"name\":\"$2\"}" "http://127.0.0.1:9090/proxies/$1" 2>/dev/null || true
+}
+pin_delay() {
+    curl -s -m 10 "http://127.0.0.1:9090/proxies/$1/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=8000" 2>/dev/null \
+        | sed -n 's/.*"delay":\([0-9]*\).*/\1/p'
+}
+to_urltest() {
+    put_sel proxy auto; put_sel gcp gcp-auto; put_sel video video-auto
+    echo "auto" > /etc/sing-box/pinned_node
+}
 if [ "$OK" -eq 1 ] && [ -n "$PIN" ]; then
-    for SEL in proxy gcp video; do
-        curl -s -m 3 -o /dev/null -X PUT -H "Content-Type: application/json" \
-            -d "{\"name\":\"$PIN\"}" "http://127.0.0.1:9090/proxies/$SEL" 2>/dev/null || true
-    done
-    log "селекторы переведены на пин: $PIN"
+    case "$PIN" in
+        auto)
+            to_urltest
+            log "режим urltest: селекторы на auto/gcp-auto/video-auto" ;;
+        *)
+            put_sel proxy "$PIN"; put_sel gcp "$PIN"; put_sel video "$PIN"
+            # своя нода без Google-региона (AG 400/403/000) — Google снова на free-пул
+            case "$PIN" in
+                my-*)
+                    case "${OWN_AG:-000}" in
+                        400|403|000|"")
+                            put_sel gcp gcp-auto ;;
+                    esac ;;
+            esac
+            log "селекторы переведены на пин: $PIN"
+            # --- проверка пина на живом инстансе: 3 пробы, 2 неудачи = уходим в urltest ---
+            _pf=0
+            for _ in 1 2 3; do
+                _d=$(pin_delay "$PIN")
+                if [ -n "$_d" ] && [ "$_d" -gt 0 ] && [ "$_d" -le 2500 ]; then
+                    _pf=0
+                else
+                    _pf=$((_pf + 1))
+                fi
+                sleep 2
+            done
+            if [ "$_pf" -ge 2 ]; then
+                to_urltest
+                log "ПРЕДУПРЕЖДЕНИЕ: пин $PIN не прошёл проверку после рестарта -> режим urltest"
+            else
+                log "пин $PIN проверен: отвечает"
+            fi ;;
+    esac
 fi
 
 if [ "$OK" -eq 1 ]; then
