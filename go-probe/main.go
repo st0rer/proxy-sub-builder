@@ -52,10 +52,11 @@ type ProbeResult struct {
 	IP            string  `json:"ip,omitempty"`
 	CC            string  `json:"cc,omitempty"`
 	Gemini        string  `json:"gemini,omitempty"`
+	AG            string  `json:"ag,omitempty"`
 	TgOK          bool    `json:"tg_ok,omitempty"`
 	RtOK          bool    `json:"rt_ok,omitempty"`
 	TlsMITM       bool    `json:"tls_mitm,omitempty"`
-	HighPortOK    bool    `json:"high_port,omitempty"`
+	HighPortOK    bool    `json:"high_port"`
 	Stage         string  `json:"stage,omitempty"`
 	Reason        string  `json:"reason,omitempty"`
 	BytesUsed     int64   `json:"bytes_used,omitempty"`
@@ -370,6 +371,28 @@ func fetchCFTrace(ctx context.Context, client *http.Client, timeout time.Duratio
 		}
 	}
 	return "", ""
+}
+
+func checkAG(ctx context.Context, client *http.Client, timeout time.Duration) string {
+	// код loadCodeAssist отдельно от checkGemini: 401 = нода доходит до Google-авторизации,
+	// 400/403 = гео-гейт, 000 = запрос не проходит вовсе. Роутер по этому полю чистит пул gcp.
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost,
+		"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+		strings.NewReader("{}"))
+	if err != nil {
+		return "000"
+	}
+	req.Header.Set("Content-Type", "application/json")
+	setBrowserHeaders(req)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "000"
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
+	return fmt.Sprintf("%d", resp.StatusCode)
 }
 
 func checkGemini(ctx context.Context, client *http.Client, timeout time.Duration) string {
@@ -706,6 +729,7 @@ func main() {
 						go func() {
 							defer inner.Done()
 							results[i].Gemini = checkGemini(baseCtx, client, passTmo+2*time.Second)
+							results[i].AG = checkAG(baseCtx, client, passTmo+2*time.Second)
 						}()
 					}
 					if *tlsCheck {
