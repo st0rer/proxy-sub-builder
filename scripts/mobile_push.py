@@ -793,6 +793,42 @@ def pick_candidates():
 
     # Разнообразие по подсетям: Yota режет диапазоны целиком, поэтому десяток
     # нод из одной /24 даёт один шанс на всех. Режем до PER_NET на подсеть.
+    # Прямой канал RU-whitelist -> Pi (в обход домашнего N100 sb-probe!):
+    # замер показал 6.5% живых на Yota (2/31) при 0% на домашнем провайдере N100,
+    # т.к. мобильные whitelist-ноды часто доступны только из мобильных сетей РФ.
+    if not skip_raw_pool and pool:
+        _wl_srcs = {"igareck_wl", "igareck_wl_all", "igareck_wl_chk", "zieng2_wl_uni", "zieng2_wl_lite", "kort_runsni", "flat447_white"}
+        _lsm = {}
+        try:
+            _lsm = json.load(open(os.path.join(CACHE, "link_sources.json"), encoding="utf-8"))
+        except Exception:
+            pass
+        wl_direct = []
+        for l in pool:
+            if l in picked_set or l in known_ru or not l.startswith("vless://"):
+                continue
+            if not is_valid_vless(l):
+                continue
+            src = _lsm.get(l.split("#", 1)[0]) or _lsm.get(l) or ""
+            low = l.lower()
+            is_ru_real = ("security=reality" in low or "pbk=" in low) and any(d in low for d in RU_WHITELIST_SNIS)
+            if src not in _wl_srcs and not is_ru_real:
+                continue
+            a = sa._host_of(l)
+            if not a or _host_blocked(a[0]) or per_addr.get(a, 0) >= PER_ADDR:
+                continue
+            wl_direct.append(l)
+        if wl_direct:
+            wl_direct = wl_direct[:140]
+            for l in wl_direct:
+                a = sa._host_of(l)
+                if not a or per_addr.get(a, 0) >= PER_ADDR:
+                    continue
+                per_addr[a] = per_addr.get(a, 0) + 1
+                picked.append(l)
+                picked_set.add(l)
+            print(f"  прямой канал RU-whitelist -> Pi (мимо N100): +{len(wl_direct)} кандидатов", flush=True)
+
     # Отсекаем открытый vless security=none (легко режется ТСПУ) и дубликаты аккаунтов до отправки на Pi
     dedup_picked, seen_conn = [], set()
     for l in picked:
