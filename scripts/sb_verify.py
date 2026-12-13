@@ -38,6 +38,11 @@ BASE_PORT = int(os.environ.get("SB_BASE_PORT", "31000"))
 PAR = int(os.environ.get("SB_PAR", "12"))
 TIMEOUT = int(os.environ.get("SB_TIMEOUT", "10"))
 SPEED_TOP = int(os.environ.get("SB_SPEED_TOP", "25"))
+# Гейты движка: отсекают ноды, которые формально живы, но негодны на практике.
+# SB_MAX_DELAY_MS=0 — выключено; SB_REQUIRE_HIGH_PORT=1 требует -tls-check (иначе поля нет).
+MAX_DELAY_MS = int(os.environ.get("SB_MAX_DELAY_MS", "0") or 0)
+REQUIRE_HIGH_PORT = os.environ.get("SB_REQUIRE_HIGH_PORT", "0") == "1"
+PROBE_TLS = os.environ.get("SB_PROBE_TLS", "0") == "1"
 SPEED_URL = "https://speed.cloudflare.com/__down?bytes=1000000"
 WORKDIR = os.path.join(paths.SCRATCH, "sb_run")
 
@@ -333,6 +338,25 @@ def run_sb_probe_sharded(nodes, workers=1, **kwargs):
     return merged
 
 
+def apply_gates(row):
+    """Гейты движка: медленная нода или нода без высоких портов не идёт дальше.
+
+    Живость по одному 204 ничего не значит: нода на 2.5 с отдаёт страницу, но видео
+    не тянет, а нода без нестандартных портов бесполезна для HA-extern на 8443.
+    Помечаем такие строки alive=false с причиной, чтобы подписка и пул их не брали.
+    """
+    if not row.get("alive"):
+        return row
+    delay = int(row.get("delay") or 0)
+    if MAX_DELAY_MS and delay > MAX_DELAY_MS:
+        row["alive"] = False
+        row["reason"] = f"gate:slow-{delay}ms"
+    elif REQUIRE_HIGH_PORT and row.get("high_port") is not True:
+        row["alive"] = False
+        row["reason"] = "gate:no-high-port"
+    return row
+
+
 def main():
     args = sys.argv[1:]
     if not args:
@@ -357,6 +381,8 @@ def main():
             tries=tries,
             check_16k=True,
             ip=False,
+            tls_check=PROBE_TLS,
+            gemini=os.environ.get("SB_PROBE_GEMINI", "0") == "1",
             speed_top=SPEED_TOP,
         )
         if rows is not None:
@@ -370,7 +396,17 @@ def main():
                     "speed_MBps": float(r.get("speed_MBps", 0.0) or 0.0),
                     "stage": r.get("stage", ""),
                 }
-                if not out["alive"] and r.get("reason"):
+                # вердикты пробы раньше терялись здесь: дальше шли только жив/задержка,
+                # и страна/Gemini/ag/порты до подписки и пула не доезжали
+                for src in ("cc", "ip", "gemini", "ag"):
+                    val = r.get(src)
+                    if val not in (None, ""):
+                        out[src] = val
+                for src in ("tg_ok", "rt_ok", "high_port"):
+                    if src in r:
+                        out[src] = bool(r.get(src))
+                apply_gates(out)
+                if not out["alive"] and r.get("reason") and "reason" not in out:
                     out["reason"] = r["reason"]
                 print(json.dumps(out, ensure_ascii=False))
             print(f"# sb-probe: {len(alive)} живых из {len(nodes)}, {time.time()-t0:.1f} c", file=sys.stderr)
