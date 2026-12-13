@@ -258,6 +258,30 @@ class TestFunnelAndSourcesUpgrades(unittest.TestCase):
             self.assertNotIn("vless://died@2.2.2.2:443", merged)
             self.assertNotIn("vless://stale@3.3.3.3:443", merged)
 
+    def test_sbgen_respects_bench_socks_and_clash_ports(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "nodes.txt")
+            out_p = os.path.join(td, "bench.json")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write("vless://11111111-1111-1111-1111-111111111111@10.0.0.1:443?security=tls&sni=a.com#n1\n")
+            env = {
+                **os.environ,
+                "SINGBOX_SOURCE": src,
+                "SINGBOX_CONFIG": out_p,
+                "SINGBOX_MODE": "socks",
+                "SINGBOX_NO_OWN": "1",
+                "SINGBOX_NO_CF": "1",
+                "SINGBOX_BENCH": "1",
+                "SINGBOX_SOCKS_PORT": "1090",
+                "SINGBOX_CLASH_PORT": "9091",
+            }
+            r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "sbgen.py")], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            cfg = json.load(open(out_p, encoding="utf-8"))
+            socks_in = next(i for i in cfg["inbounds"] if i.get("tag") == "socks-in")
+            self.assertEqual(socks_in["listen_port"], 1090)
+            self.assertEqual(cfg["experimental"]["clash_api"]["external_controller"], "127.0.0.1:9091")
+
 
 if __name__ == "__main__":
     unittest.main()
