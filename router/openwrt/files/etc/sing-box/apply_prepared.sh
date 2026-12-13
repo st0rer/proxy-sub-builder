@@ -62,7 +62,35 @@ if [ "$OK" -ne 1 ]; then
 fi
 
 PIN=$(cat "$PIN_FILE" 2>/dev/null)
-if [ -z "$PIN" ] || [ "$PIN" = "auto" ]; then
+# Свои узлы приоритетнее пина: если VDS жив именно сейчас, трафик должен идти через
+# него, а не через free-ноду (это же правило соблюдает update_from_github.sh).
+OWN=""
+for _own in my-wireguard my-hysteria2; do
+    _d=$(pin_delay "$_own")
+    if [ -n "$_d" ] && [ "$_d" -gt 0 ] && [ "$_d" -le 2500 ]; then
+        OWN="$_own"
+        break
+    fi
+done
+
+if [ -n "$OWN" ]; then
+    put_sel proxy "$OWN"; put_sel video "$OWN"
+    # Antigravity: Google-регион своего узла проверяем через его же socks-порт
+    case "$OWN" in
+        my-wireguard) _sport=1081 ;;
+        my-hysteria2) _sport=1082 ;;
+        *) _sport=1080 ;;
+    esac
+    _ag=$(curl -4 -s -m 8 --socks5 "127.0.0.1:$_sport" -X POST \
+          -H "Content-Type: application/json" -d '{}' -o /dev/null -w "%{http_code}" \
+          https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist 2>/dev/null)
+    case "$_ag" in
+        400|403|000|"") put_sel gcp gcp-auto; log "свой узел ag=$_ag -> gcp остаётся на free-пуле" ;;
+        *) put_sel gcp "$OWN"; log "свой узел ag=$_ag -> gcp на $OWN" ;;
+    esac
+    echo "$OWN" > "$PIN_FILE"
+    log "свой узел жив -> селекторы на $OWN (пин из подписки не используется)"
+elif [ -z "$PIN" ] || [ "$PIN" = "auto" ]; then
     to_urltest
     log "селекторы: urltest (auto/gcp-auto/video-auto)"
 else
