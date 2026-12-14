@@ -179,7 +179,7 @@ def filter_live_tcp(links, timeout=1.6, max_workers=48):
         return [l for l in ex.map(probe_one, links) if l is not None]
 
 
-def prefilter_live_n100(links, timeout=5, par=80):
+def prefilter_live_n100(links, timeout=8, par=24):
     """Протокольная проверка сырых кандидатов на N100 (500 Мбит/с, 0 байт LTE-трафика).
 
     Отсеивает ~85% мёртвых аккаунтов/ключей ДО отправки на малинку, чтобы Pi тратил
@@ -199,7 +199,7 @@ def prefilter_live_n100(links, timeout=5, par=80):
     if not nodes:
         return []
     t0 = time.time()
-    workers = int(os.environ.get("N100_PREFILTER_WORKERS", "4"))
+    workers = int(os.environ.get("N100_PREFILTER_WORKERS", "2"))
     rows = sbv.run_sb_probe_sharded(
         nodes,
         workers=workers,
@@ -207,7 +207,7 @@ def prefilter_live_n100(links, timeout=5, par=80):
         mode="latency",
         par=par,
         timeout=timeout,
-        tries=1,
+        tries=2,
         check_16k=False,
         ip=False,
         speed_top=0,
@@ -539,12 +539,13 @@ def pick_candidates():
         a = sa._host_of(l)
         is_non_443 = (a[1] != 443) if a else False
         pri = 0
-        if is_reality and is_ru: pri += 70   # лучший нативный обход мобильного ТСПУ в любом городе РФ
-        elif is_ru: pri += 45
-        elif is_global: pri += 20
-        if is_reality and is_grpc: pri += 30
-        elif is_reality: pri += 25
-        elif is_ws: pri += 15
+        # Замер по 12 прогонам Yota: ws 13%, reality (не-RU) 14%, trojan/anytls 39%,
+        # а RU-SNI reality — 0.4% (549 проверок -> 2 живых). Поэтому RU-SNI вниз, ws/reality вверх.
+        if is_ws: pri += 45
+        elif is_reality and not is_ru: pri += 40
+        elif is_reality and is_ru: pri -= 30
+        if is_grpc and is_reality: pri += 15
+        if is_global: pri += 15
         if is_non_443: pri += 10
         if _is_cf_or_aws(l): pri -= 30       # CF/AWS часто режутся ТСПУ Yota в других регионах
         return -pri
@@ -659,10 +660,13 @@ def pick_candidates():
             if l in seen_pe or l in known_ru or _is_src_bloater(l):
                 continue
             low = l.lower()
+            # 12 прогонов Yota: RU-SNI reality 0.4% живых (549 проверок -> 2), а ws / reality-не-RU /
+            # trojan / anytls — 13-39%. Приоритет добора — по ним, а не по RU-SNI.
             is_any = l.startswith("anytls://")
-            is_ru_real = l.startswith("vless://") and ("security=reality" in low or "pbk=" in low) and any(d in low for d in RU_WHITELIST_SNIS)
-            is_grpc_real = l.startswith("vless://") and ("security=reality" in low or "pbk=" in low) and "type=grpc" in low
-            if not (is_any or is_ru_real or is_grpc_real):
+            is_ws = l.startswith("vless://") and ("type=ws" in low or "type=httpupgrade" in low)
+            is_real = l.startswith("vless://") and ("security=reality" in low or "pbk=" in low) and not any(d in low for d in RU_WHITELIST_SNIS)
+            is_trojan = l.startswith("trojan://")
+            if not (is_any or is_ws or is_real or is_trojan):
                 continue
             a = sa._host_of(l)
             if not a or _host_blocked(a[0]) or per_addr.get(a, 0) >= PER_ADDR:
@@ -819,7 +823,9 @@ def pick_candidates():
                 continue
             wl_direct.append(l)
         if wl_direct:
-            wl_direct = wl_direct[:180]
+            # Прямой канал RU-whitelist раньше гнал 180 кандидатов, но за 12 прогонов дал 2 живых
+            # из 555 проверок (0.4%) — держим только небольшой срез для разнообразия.
+            wl_direct = wl_direct[:40]
             for l in wl_direct:
                 a = sa._host_of(l)
                 if not a or per_addr.get(a, 0) >= PER_ADDR:
