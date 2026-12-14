@@ -152,55 +152,8 @@ if [ -n "$VIDEO_JSON" ]; then
     fi
 fi
 
-meta=$(curl -s -m 5 "$API/proxies/$GCP_SELECTOR" \
-       | python3 -c 'import json,sys
-try:
-    d = json.load(sys.stdin)
-    now = d.get("now", "")
-    all_nodes = [x for x in d.get("all", []) if x not in ("cf", "auto", "direct", "video", "video-auto", "proxy")]
-    print(now + "|" + " ".join(all_nodes))
-except Exception:
-    print("|")' 2>/dev/null)
-
-now="${meta%%|*}"
-pool_str="${meta#*|}"
-if [ -n "$pool_str" ]; then
-    read -r -a POOL <<< "$pool_str"
-else
-    read -r -a POOL <<< "$DEFAULT_POOL"
-fi
-
-# Гейт Google глазами клиента: 401 на loadCodeAssist (ждёт токен) и код gemini.
-# 403 = IP забанен целиком (типично для хостинговых подсетей), 400 = геоблок локации.
-# ⚠️ Код gemini сам по себе ничего не говорит о стране: годная нода может отдавать
-# 302 → google.com/sorry (анти-абуз капча), а Гонконг отдаёт 200 и при этом
-# не проходит Cloud Code («User location is not supported for the API use»).
-# Поэтому страну смотрим отдельно: www.google.com отдаёт Location на местный
-# домен (google.com.hk / .ru / .cn / .ir / .kp) — это и есть вердикт Google.
-bad_loc() {  # $1 = домен из Location; 0 = страна не годится
-    case "$1" in
-        *.hk|*.ru|*.cn|*.ir|*.kp) return 0 ;;
-    esac
-    return 1
-}
-
-gate_probe() {  # $1 = тег; печатает "lca gemini loc"
-    local lca g loc
-    lca=$(curl -s -o /dev/null -w '%{http_code}' -m 8 -X POST -H 'Content-Type: application/json' \
-          -d '{}' --socks5-hostname "127.0.0.1:$SOCKS_PORT" \
-          https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist 2>/dev/null)
-    g=$(curl -s -o /dev/null -w '%{http_code}' -m 8 --socks5-hostname "127.0.0.1:$SOCKS_PORT" \
-        https://gemini.google.com/app 2>/dev/null)
-    loc=$(curl -s -o /dev/null -D - -m 8 --socks5-hostname "127.0.0.1:$SOCKS_PORT" \
-          https://www.google.com/ 2>/dev/null | tr -d '\r' \
-          | grep -i '^location:' | grep -oE 'google\.[a-z.]+' | head -1)
-    echo "${lca:-000} ${g:-000} ${loc:-google.com}"
-}
-
-delay_of() {  # $1 = tag → ms, 0 если молчит
-    curl -s -m 12 "$API/proxies/$1/delay?timeout=8000&url=$PROBE_URL" \
-        | python3 -c 'import json,sys;print(json.load(sys.stdin).get("delay",0))' 2>/dev/null
-}
+# Гейт страны выхода и ротация gcp переехали в роутерный сторож
+# (/etc/sing-box/watchdog.sh): он один владеет селектором gcp.
 
 # --- здоровье IDE: новые строки геоблока в логе language_server (через WinRM) ---
 probe_ide() {
@@ -228,68 +181,11 @@ else
     log "не смог прочитать лог IDE (WinRM), работаю по состоянию селектора"
 fi
 
-# cf для этого гейта не годится всегда — уводим даже без ошибок в логе
-if [ "$now" = "cf" ]; then broken=1; log "$GCP_SELECTOR стоит на cf — уводим"; fi
-
-# гейт проверяем всегда: узел может быть жив по задержке и при этом забанен Google
-read -r glca ggem gloc <<< "$(gate_probe "$now")"
-gate_ok=0
-case "${glca:-000}" in
-    401|200) case "${ggem:-000}" in
-                 200|302) bad_loc "$gloc" || gate_ok=1 ;;
-             esac ;;
-esac
-if bad_loc "$gloc"; then
-    broken=1
-    log "страна выхода $gloc не годится для Cloud Code — ротация"
-elif [ "$gate_ok" = "0" ]; then
-    broken=1
-    log "гейт через $now: loadCodeAssist $glca, gemini $ggem ($gloc) — ротация"
-fi
-
-if [ "$broken" = "0" ]; then
-    d=$(delay_of "$now")
-    if [ -n "${d:-}" ] && [ "${d:-0}" != "0" ]; then
-        log "ок: $now жив (${d}ms), гейт $glca/$ggem, новых ошибок нет"
-        exit 0
-    fi
-    log "текущий узел $now не отвечает (${d:-?}) — ротация"
-fi
-
-pick=""; pick_ms=""
-for n in "${POOL[@]}"; do
-    [ "$n" = "$now" ] && continue
-    d=$(delay_of "$n")
-    [ -n "${d:-}" ] && [ "${d:-0}" != "0" ] || continue
-    # гейт можно померить только с самого узла, поэтому сначала переключаем на него
-    code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X PUT \
-           -H 'Content-Type: application/json' -d "{\"name\":\"$n\"}" "$API/proxies/$GCP_SELECTOR")
-    [ "$code" = "204" ] || { log "  $n: переключение HTTP $code — пропускаю"; continue; }
-    sleep 0.4
-    read -r clca cgem cloc <<< "$(gate_probe "$n")"
-    case "${clca:-000}" in
-        401|200) case "${cgem:-000}" in
-                     200|302)
-                         if bad_loc "$cloc"; then
-                             log "  $n: жив, но страна $cloc не годится — пропускаю"
-                         else
-                             pick="$n"; pick_ms="$d"; break
-                         fi ;;
-                     *) log "  $n: жив, но гейт $clca/$cgem ($cloc) — пропускаю" ;;
-                 esac ;;
-        *) log "  $n: жив, но гейт $clca/$cgem ($cloc) — пропускаю" ;;
-    esac
-done
-
-if [ -z "$pick" ]; then
-    # откат: ни один кандидат гейт не прошёл — возвращаем прежний узел
-    curl -s -o /dev/null -m 5 -X PUT -H 'Content-Type: application/json' \
-         -d "{\"name\":\"$now\"}" "$API/proxies/$GCP_SELECTOR"
-    log "нет узлов с проходящим гейтом — оставляю $now"
-    exit 1
-fi
-if true; then
-    log "$GCP_SELECTOR -> $pick (${pick_ms}ms, гейт ${clca}/${cgem}, было $now)"
+# gcp принадлежит роутерному сторожу (/etc/sing-box/watchdog.sh): он один знает
+# вердикт Google о стране выхода и не спорит сам с собой. Здесь только телеметрия:
+# сообщаем в лог, что IDE видит геоблок, — чтобы это было чем объяснить.
+if [ "$broken" = "1" ]; then
+    log "IDE сообщает о геоблоке — gcp на роутере, смотреть logread | grep singbox-watchdog"
 else
-    log "не смог $GCP_SELECTOR -> $pick: HTTP $code"
+    log "IDE чисто, gcp не трогаю (владелец — роутерный сторож)"
 fi
