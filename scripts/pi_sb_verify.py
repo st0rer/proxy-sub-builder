@@ -33,7 +33,7 @@ QUIC_PROTOS = ("hy2", "hysteria2", "hysteria", "tuic")
 SPEED_URL = os.environ.get("SPEED_URL", "https://speed.cloudflare.com/__down?bytes=1200000")
 SPEED_TOP = int(os.environ.get("SPEED_TOP", "30"))
 BUDGET_MB = float(os.environ.get("BUDGET_MB", "45"))
-DELAY_TIMEOUT = int(os.environ.get("DELAY_TIMEOUT", "7"))
+DELAY_TIMEOUT = int(os.environ.get("DELAY_TIMEOUT", "12"))
 DNS_Q = bytes.fromhex("abcd01000001000000000000076578616d706c6503636f6d0000010001")
 
 
