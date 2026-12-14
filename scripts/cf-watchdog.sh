@@ -170,16 +170,31 @@ else
     read -r -a POOL <<< "$DEFAULT_POOL"
 fi
 
-# Гейт Google глазами клиента: 401 на loadCodeAssist (ждёт токен) и 200 на gemini.google.com/app.
+# Гейт Google глазами клиента: 401 на loadCodeAssist (ждёт токен) и код gemini.
 # 403 = IP забанен целиком (типично для хостинговых подсетей), 400 = геоблок локации.
-gate_probe() {  # $1 = тег; печатает "lca gemini"
-    local lca g
+# ⚠️ Код gemini сам по себе ничего не говорит о стране: годная нода может отдавать
+# 302 → google.com/sorry (анти-абуз капча), а Гонконг отдаёт 200 и при этом
+# не проходит Cloud Code («User location is not supported for the API use»).
+# Поэтому страну смотрим отдельно: www.google.com отдаёт Location на местный
+# домен (google.com.hk / .ru / .cn / .ir / .kp) — это и есть вердикт Google.
+bad_loc() {  # $1 = домен из Location; 0 = страна не годится
+    case "$1" in
+        *.hk|*.ru|*.cn|*.ir|*.kp) return 0 ;;
+    esac
+    return 1
+}
+
+gate_probe() {  # $1 = тег; печатает "lca gemini loc"
+    local lca g loc
     lca=$(curl -s -o /dev/null -w '%{http_code}' -m 8 -X POST -H 'Content-Type: application/json' \
           -d '{}' --socks5-hostname "127.0.0.1:$SOCKS_PORT" \
           https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist 2>/dev/null)
     g=$(curl -s -o /dev/null -w '%{http_code}' -m 8 --socks5-hostname "127.0.0.1:$SOCKS_PORT" \
         https://gemini.google.com/app 2>/dev/null)
-    echo "${lca:-000} ${g:-000}"
+    loc=$(curl -s -o /dev/null -D - -m 8 --socks5-hostname "127.0.0.1:$SOCKS_PORT" \
+          https://www.google.com/ 2>/dev/null | tr -d '\r' \
+          | grep -i '^location:' | grep -oE 'google\.[a-z.]+' | head -1)
+    echo "${lca:-000} ${g:-000} ${loc:-google.com}"
 }
 
 delay_of() {  # $1 = tag → ms, 0 если молчит
@@ -217,14 +232,19 @@ fi
 if [ "$now" = "cf" ]; then broken=1; log "$GCP_SELECTOR стоит на cf — уводим"; fi
 
 # гейт проверяем всегда: узел может быть жив по задержке и при этом забанен Google
-read -r glca ggem <<< "$(gate_probe "$now")"
+read -r glca ggem gloc <<< "$(gate_probe "$now")"
 gate_ok=0
 case "${glca:-000}" in
-    401|200) [ "${ggem:-000}" = "200" ] && gate_ok=1 ;;
+    401|200) case "${ggem:-000}" in
+                 200|302) bad_loc "$gloc" || gate_ok=1 ;;
+             esac ;;
 esac
-if [ "$gate_ok" = "0" ]; then
+if bad_loc "$gloc"; then
     broken=1
-    log "гейт через $now: loadCodeAssist $glca, gemini $ggem — ротация"
+    log "страна выхода $gloc не годится для Cloud Code — ротация"
+elif [ "$gate_ok" = "0" ]; then
+    broken=1
+    log "гейт через $now: loadCodeAssist $glca, gemini $ggem ($gloc) — ротация"
 fi
 
 if [ "$broken" = "0" ]; then
@@ -246,11 +266,18 @@ for n in "${POOL[@]}"; do
            -H 'Content-Type: application/json' -d "{\"name\":\"$n\"}" "$API/proxies/$GCP_SELECTOR")
     [ "$code" = "204" ] || { log "  $n: переключение HTTP $code — пропускаю"; continue; }
     sleep 0.4
-    read -r clca cgem <<< "$(gate_probe "$n")"
+    read -r clca cgem cloc <<< "$(gate_probe "$n")"
     case "${clca:-000}" in
-        401|200) if [ "${cgem:-000}" = "200" ]; then pick="$n"; pick_ms="$d"; break; fi
-                 log "  $n: жив, но гейт $clca/$cgem — пропускаю" ;;
-        *) log "  $n: жив, но гейт $clca/$cgem — пропускаю" ;;
+        401|200) case "${cgem:-000}" in
+                     200|302)
+                         if bad_loc "$cloc"; then
+                             log "  $n: жив, но страна $cloc не годится — пропускаю"
+                         else
+                             pick="$n"; pick_ms="$d"; break
+                         fi ;;
+                     *) log "  $n: жив, но гейт $clca/$cgem ($cloc) — пропускаю" ;;
+                 esac ;;
+        *) log "  $n: жив, но гейт $clca/$cgem ($cloc) — пропускаю" ;;
     esac
 done
 
