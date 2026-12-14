@@ -1337,7 +1337,9 @@ def latency(n_vless=1400):
         cand = links
     elif runner == run_chunk_sb:
         eff_vless = max(n_vless * 4, 8000) if use_native_probe else n_vless
-        per_tcp = max(2800 if use_native_probe else 800, int(eff_vless * 0.45))
+        # Замер 14.12: при per_tcp=3600 срезы давали 9.8k из 11.7k доступных по IP,
+        # т.е. четверть пула не тестировали.
+        per_tcp = max(8000 if use_native_probe else 800, int(eff_vless * (1.0 if use_native_probe else 0.45)))
         sibs = _live_sibling_boost(links, recently_tested, limit=300)
         if sibs:
             print(f"усиление пула: +{len(sibs)} непроверенных родственников живых панелей (<24ч)", flush=True)
