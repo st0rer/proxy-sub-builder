@@ -38,8 +38,16 @@ pin_delay() {
     curl -s -m 10 "$CLASH/proxies/$1/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=8000" 2>/dev/null \
         | sed -n 's/.*"delay":\([0-9]*\).*/\1/p'
 }
+# В конфигах от sbgen группы gcp-auto больше нет: PUT даёт 400, gcp залипал на
+# дефолте из конфига (мёртвая нода) и Google молчал. Пробуем gcp-auto, иначе auto.
+put_gcp_auto() {
+    _code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X PUT -H "Content-Type: application/json" \
+        -d '{"name":"gcp-auto"}' "$CLASH/proxies/gcp" 2>/dev/null)
+    case "$_code" in 200|204) return 0;; esac
+    put_sel gcp auto
+}
 to_urltest() {
-    put_sel proxy auto; put_sel gcp gcp-auto; put_sel video video-auto
+    put_sel proxy auto; put_gcp_auto; put_sel video video-auto
     echo "auto" > "$PIN_FILE"
 }
 
@@ -110,11 +118,11 @@ if [ -n "$OWN" ]; then
                     put_sel gcp "$PIN"
                     log "свой узел ag=$_ag -> gcp переведён на проверенный пин $PIN (${_dp}ms)"
                 else
-                    put_sel gcp gcp-auto
+                    put_gcp_auto
                     log "свой узел ag=$_ag, пин $PIN недоступен -> gcp остаётся на gcp-auto"
                 fi
             else
-                put_sel gcp gcp-auto
+                put_gcp_auto
                 log "свой узел ag=$_ag -> gcp остаётся на free-пуле"
             fi
             ;;
