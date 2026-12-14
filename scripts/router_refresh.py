@@ -351,6 +351,44 @@ def main():
         # выберет их по пингу при отказе пина
         drop_slow(0.05)
 
+    # --- страховка gcp: группа не должна остаться без годных по стране нод ---
+    # 14.12: из-за одного неудачного замера Gemini в gcp остались только HK и мёртвая нода,
+    # и «Гемини» отдавал «страна не поддерживается», хотя в конфиге были NL/DE ноды.
+    try:
+        pub = json.load(open(filt, encoding="utf-8"))
+        NOT_GCP_CC = {"RU", "BY", "HK", "CN", "IR", "KP"}
+        gsel = next((o for o in pub.get("outbounds", [])
+                     if o.get("tag") == "gcp" and o.get("type") == "selector"), None)
+        if gsel is not None:
+            members = list(gsel.get("outbounds") or [])
+            own = {o["tag"] for o in pub.get("outbounds", [])
+                   if o.get("tag", "").startswith("my-")}
+            good = [m for m in members if m not in own and m != "auto"]
+            if len(good) < 3:
+                cand = []
+                for ob in pub.get("outbounds", []):
+                    t = ob.get("tag") or ""
+                    if not ob.get("server") or t in own or t == "auto" or t in members:
+                        continue
+                    g = geo.get(node_key(ob), {})
+                    if str(g.get("cc") or "").upper() in NOT_GCP_CC:
+                        continue
+                    try:
+                        sp = float(g.get("speed") or 0)
+                    except (TypeError, ValueError):
+                        sp = 0.0
+                    if sp < args.min_speed:
+                        continue
+                    cand.append((sp, t))
+                cand.sort(reverse=True)
+                add = [t for _, t in cand[:3 - len(good)]]
+                if add:
+                    gsel["outbounds"] = members[:2] + add + members[2:]
+                    json.dump(pub, open(filt, "w", encoding="utf-8"), ensure_ascii=False, indent=4)
+                    log(f"gcp: годных нод мало ({len(good)}) — добавил по стране+скорости: {add}")
+    except Exception as exc:
+        log(f"страховка gcp пропущена: {exc}")
+
     r = sh([SINGBOX, "check", "-c", filt])
     if r.returncode != 0:
         log(f"ОШИБКА: конфиг не прошёл sing-box check: {r.stderr.strip()[:300]}")
