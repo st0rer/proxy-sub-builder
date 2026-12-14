@@ -379,9 +379,12 @@ def main():
                         sp = 0.0
                     if sp < args.min_speed:
                         continue
-                    cand.append((sp, t))
+                    # gemini == "ok" (200) вперёд; "sorry" (анти-абуз капча Google)
+                    # и прочие — только если ok-нод не хватает
+                    ok_rank = 1 if g.get("gemini") == "ok" else 0
+                    cand.append((ok_rank, sp, t))
                 cand.sort(reverse=True)
-                add = [t for _, t in cand[:3 - len(good)]]
+                add = [t for _, _, t in cand[:3 - len(good)]]
                 if add:
                     gsel["outbounds"] = members[:2] + add + members[2:]
                     json.dump(pub, open(filt, "w", encoding="utf-8"), ensure_ascii=False, indent=4)
