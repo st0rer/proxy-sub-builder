@@ -392,6 +392,23 @@ def main():
     except Exception as exc:
         log(f"страховка gcp пропущена: {exc}")
 
+    # Защита от FATAL: если default селектора выпал из списка членов (например, ноду
+    # убрали как мёртвую), sing-box не стартует: «default outbound not found: vles-0».
+    try:
+        cfg = json.load(open(filt, encoding="utf-8"))
+        changed = False
+        for o in cfg.get("outbounds", []):
+            if o.get("type") == "selector":
+                mem = o.get("outbounds") or []
+                if o.get("default") not in mem and mem:
+                    log(f"selector {o['tag']}: default {o.get('default')} не в списке -> {mem[0]}")
+                    o["default"] = mem[0]
+                    changed = True
+        if changed:
+            json.dump(cfg, open(filt, "w", encoding="utf-8"), ensure_ascii=False, indent=4)
+    except Exception as exc:
+        log(f"проверка default селекторов пропущена: {exc}")
+
     r = sh([SINGBOX, "check", "-c", filt])
     if r.returncode != 0:
         log(f"ОШИБКА: конфиг не прошёл sing-box check: {r.stderr.strip()[:300]}")
