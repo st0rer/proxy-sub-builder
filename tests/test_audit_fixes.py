@@ -499,8 +499,10 @@ class TestAuditFixes(unittest.TestCase):
              patch.object(psb, "_invoke_sb_probe", side_effect=fake_probe):
             rc2 = psb.run_native_probe(cfg_p, nodes, out_p, 500)
         self.assertEqual(rc2, 0)
-        self.assertEqual(len(calls), 3)
+        # 4-й вызов — повторный замер «нулевой» N1 (живая нода, замер сорвался)
+        self.assertEqual(len(calls), 4)
         self.assertEqual(calls[2]["speed_bytes"], 131072)
+        self.assertEqual(calls[3]["mode"], "speed")
         out_rows = json.load(open(out_p))
         by_n = {r["name"]: r for r in out_rows}
         self.assertEqual(by_n["N0"]["speed"], 1.2)
