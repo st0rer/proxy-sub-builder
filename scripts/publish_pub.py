@@ -101,7 +101,8 @@ def payload(include_countries=True):
     # чтобы клиент мог держать два профиля и не путать домашние ноды с мобильными
     yota = os.path.join(os.path.dirname(SUB.rstrip("/")), "sub-yota")
     for src, dst in (("nodes-yota.txt", "yota-nodes.txt"), ("yota.txt", "yota.txt"),
-                     ("clash.yaml", "yota-clash.yaml"), ("singbox.json", "yota-singbox.json")):
+                     ("clash.yaml", "yota-clash.yaml"), ("singbox.json", "yota-singbox.json"),
+                     ("xray.json", "yota-xray.json"), ("xhttp.txt", "yota-xhttp.txt")):
         p = os.path.join(yota, src)
         if os.path.exists(p):
             out[dst] = open(p, encoding="utf-8").read()
