@@ -181,7 +181,21 @@ SOURCES = {
     "void_bypass":        "VOID-Anonymity/V.O.I.D-VPN_Bypass/main/url_work.txt",
     "kilib1k_sub":        "kilib1k/Sabkivpnfree/main/subscription.txt",
     "v2hubir_sub":        "V2HUBIR/V2HUBIR-Free-V2Ray-Configs-free-Sub/main/sub.txt",
+    # Найдено через GitHub API (search repositories, pushed>2026-12-10) 15.12.2026.
+    # Самая крупная находка: mirror_vless — 14.7k ссылок / 11.2k хостов, из них 6.0k хостов
+    # не встречались в пуле (пул на тот момент 14.2k хостов).
+    "mirror_vless":       "mirrorrepomagic/free-v2ray-public-list/main/vless_configs.txt",
+    "daily_free_vpn_z":   "cbusifabcap/daily_free_vpn/main/Z.txt",
+    "grisha_keys":        "grisha-seleznev/free-vless-keys-russia/main/keys.txt",
+    "penij_ru":           "penij/v2ray/main/PenVPNRussia.txt",
+    "penij_all":          "penij/v2ray/main/PenVPNAll.txt",
+    "amir_mix":           "amirkma/proxykma/main/mix.txt",
+    "namira_res":         "NamiraNet/V2Configs/main/results.txt",
+    "andrejewild_sub":    "Andrejewild/hiddify-singbox-configs-ru/main/sub.txt",
 }
+# Крупным источникам — свой кап вместо общего bloater_cap (350), иначе от 14.7k ссылок
+# берётся 350 случайных и весь смысл источника теряется.
+BIG_SOURCE_CAPS = {"mirror_vless": 5000, "daily_free_vpn_z": 1500}
 def daily_sources():
     """Свежие файлы каталогов-зеркал: node.<домен>/uploads/YYYY/MM/YYYYMMDD.txt.
 
@@ -532,12 +546,13 @@ def collect():
             found = extract_raw_links(raw)
             is_t1 = name in TIER1_SOURCES or name in good_learned_sources
             # Ограничиваем "шумные" не-Tier1 фиды, но никогда не теряем редкие схемы (anytls/tuic/hy2)
-            if (not is_t1) and (ucb_weights.get(name, {}).get("bloater") or len(found) > 2500) and len(found) > bloater_cap:
+            src_cap = BIG_SOURCE_CAPS.get(name, bloater_cap)
+            if (not is_t1) and (ucb_weights.get(name, {}).get("bloater") or len(found) > 2500) and len(found) > src_cap:
                 rare_keep = [x for x in found if x.startswith(("anytls://", "tuic://", "hy2://", "hysteria2://", "hysteria://"))]
                 other_list = sorted(x for x in found if x not in set(rare_keep))
                 rnd_b = random.Random(int(time.time() // 3600))
                 rnd_b.shuffle(other_list)
-                found = set(rare_keep) | set(other_list[:bloater_cap])
+                found = set(rare_keep) | set(other_list[:src_cap])
             for fl in found:
                 norm_fl = ffv.normalize_link(ffv.safe_url_unescape(re.split(r"#", fl)[0]))
                 link_sources.setdefault(norm_fl, name)

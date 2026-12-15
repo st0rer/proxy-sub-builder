@@ -60,7 +60,7 @@ curl -s -o /dev/null --max-time 6 https://api.github.com/rate_limit && gh_ok=1
     timeout 600 python3 "$B/discover_channels.py" --search && touch "$DISC_STAMP" \
       || echo "discover_channels failed (не критично)"
   fi
-  TG_MAX_SEC=140 timeout 220 python3 "$B/tg_scrape.py" 220 \
+  TG_MAX_SEC=${TG_MAX_SEC:-300} timeout 380 python3 "$B/tg_scrape.py" ${TG_CHANNELS:-400} \
     || echo "tg_scrape failed (не критично)"
 
   python3 "$S/scan_any.py" collect   || echo "collect failed"
