@@ -68,6 +68,9 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
     fi
   fi
 
+  # пул: добавляем и домашние списки history/alive (раньше отключены: 7% живых, но с Google-гейтом
+  # на выходе это +20% кандидатов — 112 против 93)
+  PI_SKIP_HOME_LISTS=${PI_SKIP_HOME_LISTS:-0} \
   PI_MIN_SPEED=0.02 python3 "$B/mobile_push.py" || { echo "проверка на малинке не удалась"; exit 1; }
 
   SUB_FROM=$VPN_OUT/mobile_results.json \
@@ -84,6 +87,7 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
   SUB_NODES=nodes-yota.txt \
   SUB_V2RAY=yota.txt \
   SUB_REQUIRE_GEMINI=${SUB_REQUIRE_GEMINI:-0} \
+  SUB_REQUIRE_GOOGLE=${SUB_REQUIRE_GOOGLE:-1} \
   GATE_ENGINE=none \
   SINGBOX_TLS_FRAGMENT=1 \
   python3 "$B/publish_sub.py" || echo "публикация yota не удалась"
