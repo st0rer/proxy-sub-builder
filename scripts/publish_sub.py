@@ -393,7 +393,9 @@ def main():
         # Оставляем ноды, у которых stage=gstatic (Google 204) или gemini=ok.
         if os.environ.get("SUB_REQUIRE_GOOGLE") == "1":
             before_g = len(links)
-            links = [l for l in links if row_stage.get(l) == "gstatic" or row_gemini.get(l) == "ok"]
+            _stg = {r["link"]: r.get("stage") for r in rows if isinstance(r, dict) and r.get("link")}
+            _gem = {r["link"]: r.get("gemini") for r in rows if isinstance(r, dict) and r.get("link")}
+            links = [l for l in links if _stg.get(l) == "gstatic" or _gem.get(l) == "ok"]
             print(f"фильтр Google (gstatic/gemini): {before_g} -> {len(links)} нод")
         # скорость 0.0 = «не мерили»: ключ None, иначе MIN_SPEED выбросит живую ноду
         # 0.0 при speed_measured=True — «мерили и не поехало»: такую ноду выбрасываем.

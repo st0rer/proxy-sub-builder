@@ -36,8 +36,10 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
   # (alias pi-comfast в ~/.ssh/config: ProxyJump root@10.242.160.153 -> 192.168.1.98)
   if ! timeout 12 sshpass -p "${PI_PASS:?не задан PI_PASS}" ssh -o StrictHostKeyChecking=no \
         -o PubkeyAuthentication=no -o ConnectTimeout=8 $PI_HOST true 2>/dev/null; then
-    if [ "$PI_HOST" != "root@pi-comfast" ] && timeout 25 sshpass -p "${PI_PASS:?}" ssh -o StrictHostKeyChecking=no \
-          -o PubkeyAuthentication=no -o ConnectTimeout=8 root@pi-comfast true 2>/dev/null; then
+    if [ "$PI_HOST" != "root@pi-comfast" ] && { timeout 25 sshpass -p "${PI_PASS:?}" ssh -o StrictHostKeyChecking=no \
+          -o PubkeyAuthentication=no -o ConnectTimeout=8 root@pi-comfast true 2>/dev/null || \
+        timeout 25 sshpass -p "${PI_PASS:?}" ssh -o StrictHostKeyChecking=no \
+          -o PubkeyAuthentication=no -o ConnectTimeout=8 root@pi-comfast true 2>/dev/null; }; then
       echo "прямой ZT до малинки мёртв — прыгаю через Comfast"
       PI_HOST=root@pi-comfast
       export PI_HOST
