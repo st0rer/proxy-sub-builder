@@ -1374,10 +1374,13 @@ def latency(n_vless=1400):
                 if idx_b < len(b) and b[idx_b] not in sib_set:
                     tcp_raw.append(b[idx_b])
         # Не рубим /24 жёстко до TCP+TLS, чтобы мёртвые конфиги не вытесняли живые из той же подсети
-        tcp_raw = diverse_cap(tcp_raw, per_addr=1, per_net=int(os.environ.get("SCAN_RAW_NET", "12")))[:max(14000, eff_vless * 2) if use_native_probe else 3500]
+        raw_addr = int(os.environ.get("SCAN_RAW_ADDR", "1"))
+        raw_net = int(os.environ.get("SCAN_RAW_NET", "12"))
+        raw_cap = int(os.environ.get("SCAN_RAW_CAP", str(max(14000, eff_vless * 2) if use_native_probe else 3500)))
+        tcp_raw = diverse_cap(tcp_raw, per_addr=raw_addr, per_net=raw_net)[:raw_cap]
         precheck_pool = list(tcp_raw)
         tls_live = _fast_precheck(tcp_raw)
-        cand = diverse_cap(hy2 + rare + tls_live, per_addr=1, per_net=4)[:max(eff_vless, 6000 if use_native_probe else 1400)]
+        cand = diverse_cap(hy2 + rare + tls_live, per_addr=1, per_net=int(os.environ.get("SCAN_FINAL_NET", "4")))[:max(eff_vless, 6000 if use_native_probe else 1400)]
     else:
         cand = hy2 + rare + bx[:per] + bg[:per] + bw[:per] + br[:per] + bo[:per] + tjs
     print(f"RAM {RAM_MB} МБ -> чанк {CHUNK}, верификация {VERIFY_BATCH} нод "
