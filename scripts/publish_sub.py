@@ -356,13 +356,14 @@ def main():
                     with open(mh_path, encoding="utf-8") as fp:
                         mh_all = json.load(fp)
                     have = {r.get("link") for r in rows}
-                    age_h = float(os.environ.get("SUB_MERGE_AGE_H", "24")) * 3600
+                    age_h = float(os.environ.get("SUB_MERGE_AGE_H", "48")) * 3600
+                    max_fails = int(os.environ.get("SUB_MERGE_MAX_FAILS", "1"))
                     now_m = time.time()
                     added_m = 0
                     for l, info in mh_all.items():
                         if l in have or not isinstance(info, dict):
                             continue
-                        if int(info.get("consecutive_fails") or 0) > 0:
+                        if int(info.get("consecutive_fails") or 0) > max_fails:
                             continue
                         if now_m - float(info.get("ts") or 0) > age_h:
                             continue
