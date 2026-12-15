@@ -192,6 +192,9 @@ SOURCES = {
     "amir_mix":           "amirkma/proxykma/main/mix.txt",
     "namira_res":         "NamiraNet/V2Configs/main/results.txt",
     "andrejewild_sub":    "Andrejewild/hiddify-singbox-configs-ru/main/sub.txt",
+    # topic-находки (github.com/topics/v2ray-config, /vless, /clash-subscription) 15.12
+    "bahemmat_all":       "MohammadBahemmat/V2ray-Collector/main/all_servers.txt",   # 1019 ссылок
+    "pawdroid_sub":       "Pawdroid/Free-servers/main/sub",                          # base64, 14 ссылок
 }
 # Крупным источникам — свой кап вместо общего bloater_cap (350), иначе от 14.7k ссылок
 # берётся 350 случайных и весь смысл источника теряется.
