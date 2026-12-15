@@ -58,7 +58,9 @@ def main():
     ordered = sorted(entries.values(),
                      key=lambda e: (0 if e["gem"] == "ok" else 1, 0 if e["src"] == "yota" else 1, -float(e["speed"] or 0)))
     links = [e["link"] for e in ordered]
-    cfg, n, skipped = xg.build(links, listen=listen, port=port, use_balancing=False)
+    cfg, n, skipped = xg.build(links, listen=listen, port=port, use_balancing=False, redirect_port=12345)
+    if os.environ.get("XRAY_MAX_NODES"):
+        cfg["outbounds"] = cfg["outbounds"][: int(os.environ["XRAY_MAX_NODES"])] + [{"tag": "direct", "protocol": "freedom"}]
     pin_link = ordered[0]["link"]
     pin_tag = f"node-{links.index(pin_link) + 1}"
     # если pin не поддержан xray_gen (anytls/hy2) — берём первую поддержанную ноду
