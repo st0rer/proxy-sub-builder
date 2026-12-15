@@ -59,7 +59,11 @@ SEARCH_QUERIES = [
     "site:t.me vless", 'site:t.me "security=reality"', "site:t.me reality vless",
     'site:t.me vless "pbk="', "site:t.me vless storage.yandex.net",
     "site:t.me anytls", "site:t.me tuic", "site:t.me hysteria2",
-    "site:t.me конфиги vpn", "site:t.me vmess trojan", "site:t.me xray reality"
+    "site:t.me конфиги vpn", "site:t.me vmess trojan", "site:t.me xray reality",
+    # добавлено 15.12: свежие посты и русские формулировки (СНГ-каналы дают больше живых на Yota)
+    'site:t.me/s "vless://"', "site:t.me бесплатные ключи vless", "site:t.me vless ключи без регистрации",
+    'site:t.me "hysteria2://"', 'site:t.me "ss://" shadowsocks', "site:t.me trojan reality",
+    "site:t.me подписка clash vless", "site:t.me vless 2026", "site:t.me vpn подписка",
 ]
 UNAME = re.compile(r"^@?([A-Za-z0-9_]{4,32})$")
 STOP = ("vless", "vmess", "trojan", "http", "config", "json", "shadowsocks",
