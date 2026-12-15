@@ -385,6 +385,20 @@ def pick_candidates():
         except Exception:
             pass
 
+    # Проверенные ноды (runs_ok>=3, без подряд идущих сбоев) — держим их в кандидатах первыми,
+    # даже если семье досталась маленькая квота. Замер 15.12: ядро из 13 рабочих ss-нод с
+    # runs_ok 8-16 не попадало в квоту ss (14 при запасе 68) и через 24ч выпадало из подписки.
+    proven = set()
+    try:
+        _mh_proven = json.load(open(mobile_history_path(), encoding="utf-8"))
+        if isinstance(_mh_proven, dict):
+            for _lk, _hv in _mh_proven.items():
+                if isinstance(_hv, dict) and int(_hv.get("runs_ok") or 0) >= 3 \
+                        and int(_hv.get("consecutive_fails") or 0) == 0:
+                    proven.add(_lk)
+    except Exception:
+        proven = set()
+
     # Добираем свежие быстрые не-RU ноды из history.json N100 (< 24ч, speed >= 0.05 МБ/с)
     hist_home_f = os.path.join(CACHE, "history.json")
     now_home = time.time()
@@ -467,6 +481,7 @@ def pick_candidates():
         elif is_global_sni: pri += 20
         if is_reality: pri += 25
         if non_std_port: pri += 10
+        if link in proven: pri += 30
         return (-pri, -sp, delay)
 
     def hy2_pri(item):
@@ -481,12 +496,13 @@ def pick_candidates():
         if non_std_port: pri += 5
         if has_obfs: pri += 4
         if not non_std_port and not has_obfs: pri -= 10
+        if link in proven: pri += 10
         return (-pri, -sp, delay)
 
     groups["vless"].sort(key=vless_pri)
     groups["hy2"].sort(key=hy2_pri)
     for _fam in ("anytls", "tuic", "ss", "trojan"):
-        groups[_fam].sort(key=lambda item: (-item[2], item[1]))
+        groups[_fam].sort(key=lambda item: (0 if item[0] in proven else 1, -item[2], item[1]))
 
     picked, per_addr = [], {}
     # Первыми берём протоколы с максимальной конверсией на Yota: anytls, tuic, ss, non-443 hy2, затем vless и trojan
