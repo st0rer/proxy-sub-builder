@@ -310,6 +310,7 @@ def run_native_probe(cfg_path, nodes, out_f, avail):
             "udp": alive,
             "stage": "tls_mitm" if (alive and tls_mitm) else (r.get("stage") or ""),
             "gemini": (r.get("gemini") or ("skip" if skip_gemini else "err")) if (alive and not tls_mitm) else "skip",
+            "ag": (str(r.get("ag") or "") if (alive and not tls_mitm) else ""),
             "tg_ok": bool(r.get("tg_ok")) if (alive and not tls_mitm) else False,
             "rt_ok": bool(r.get("rt_ok")) if (alive and not tls_mitm) else False,
             "tls_mitm": tls_mitm,
@@ -320,10 +321,11 @@ def run_native_probe(cfg_path, nodes, out_f, avail):
     live0 = [r for r in rows if r["delay"]]
     mitm_cnt = sum(1 for r in rows if r.get("tls_mitm"))
     gem_ok = sum(1 for r in live0 if r.get("gemini") == "ok")
+    ag_ok = sum(1 for r in live0 if str(r.get("ag") or "") in ("200", "401", "ok"))
     tgrt_ok = sum(1 for r in live0 if r.get("tg_ok") and r.get("rt_ok"))
     ru_cnt = sum(1 for r in live0 if r.get("cc") == "RU")
     print(f"  sb-probe фаза 1: {len(live0)} живых за {time.time()-t0:.1f} c, "
-          f"Gemini ok: {gem_ok}, TG+RT ok: {tgrt_ok}, TLS-MITM: {mitm_cnt}, RU: {ru_cnt}", flush=True)
+          f"Gemini ok: {gem_ok}, AG ok: {ag_ok}, TG+RT ok: {tgrt_ok}, TLS-MITM: {mitm_cnt}, RU: {ru_cnt}", flush=True)
 
     if not allow_ru:
         rows = [r for r in rows if r.get("cc") != "RU"]

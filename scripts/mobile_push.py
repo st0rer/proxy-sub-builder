@@ -1127,7 +1127,7 @@ def main():
         if is_live:
             hist[link] = {
                 "ts": now, "speed": sp, "delay": x.get("delay"),
-                "gemini": gem, "cc": x.get("cc", ""), "ip": x.get("ip", ""),
+                "gemini": gem, "ag": (x.get("ag") or prev.get("ag") or ""), "cc": x.get("cc", ""), "ip": x.get("ip", ""),
                 "runs_ok": runs_ok, "runs_total": runs_total,
                 "consecutive_fails": 0, "score": sc
             }
