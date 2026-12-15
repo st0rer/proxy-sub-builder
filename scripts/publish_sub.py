@@ -345,6 +345,45 @@ def main():
                     added_other += 1
                 if added_other:
                     print(f"добор живых быстрых нод для квоты {min_nodes_req}: +{added_other} нод -> всего {len(rows)}")
+        # Слияние с недавно живыми нодами из mobile_history (fails==0): подписка = живые
+        # этого прогона + живые за последние SUB_MERGE_AGE_H часов. Для Yota слияние раньше
+        # не работало (extra_links искал nodes.txt, а файл — nodes-yota.txt), поэтому
+        # каждый флап/прогон сжимал подписку до горстки нод (27 -> 24 при 30 живых).
+        if os.environ.get("SUB_MERGE_HISTORY", "1") == "1" and os.environ.get("NO_MERGE") != "1":
+            mh_path = os.path.join(CACHE, "mobile_history.json")
+            if os.path.exists(mh_path):
+                try:
+                    with open(mh_path, encoding="utf-8") as fp:
+                        mh_all = json.load(fp)
+                    have = {r.get("link") for r in rows}
+                    age_h = float(os.environ.get("SUB_MERGE_AGE_H", "24")) * 3600
+                    now_m = time.time()
+                    added_m = 0
+                    for l, info in mh_all.items():
+                        if l in have or not isinstance(info, dict):
+                            continue
+                        if int(info.get("consecutive_fails") or 0) > 0:
+                            continue
+                        if now_m - float(info.get("ts") or 0) > age_h:
+                            continue
+                        if str(info.get("cc") or "").upper() == "RU":
+                            continue
+                        if req_gemini and info.get("gemini") != "ok":
+                            continue
+                        rows.append({
+                            "link": l,
+                            "delay": info.get("delay") or 100,
+                            "speed": info.get("speed"),
+                            "speed_measured": True,
+                            "gemini": info.get("gemini"),
+                            "ag": info.get("ag"),
+                        })
+                        have.add(l)
+                        added_m += 1
+                    if added_m:
+                        print(f"слияние с mobile_history (живые <{age_h/3600:.0f}ч): +{added_m} -> всего {len(rows)}")
+                except Exception:
+                    pass
         links = [r["link"] for r in rows if r.get("delay")]
         links = [l for l in links if re.match(r"^(vless|vmess|hy2|hysteria2|hysteria|trojan|ss|ssr|tuic|anytls|juicity)://", l)]
         # скорость 0.0 = «не мерили»: ключ None, иначе MIN_SPEED выбросит живую ноду
