@@ -378,6 +378,7 @@ def main():
                             "speed_measured": True,
                             "gemini": info.get("gemini"),
                             "ag": info.get("ag"),
+                            "stage": info.get("stage") or "",
                         })
                         have.add(l)
                         added_m += 1
@@ -387,6 +388,13 @@ def main():
                     pass
         links = [r["link"] for r in rows if r.get("delay")]
         links = [l for l in links if re.match(r"^(vless|vmess|hy2|hysteria2|hysteria|trojan|ss|ssr|tuic|anytls|juicity)://", l)]
+        # Google-гейт (замер 15.12: клиент Hiddify на МТС показывает «работает 3», потому что
+        # часть живых нод достукивается только до cp.cloudflare, а до gstatic/Google — нет).
+        # Оставляем ноды, у которых stage=gstatic (Google 204) или gemini=ok.
+        if os.environ.get("SUB_REQUIRE_GOOGLE") == "1":
+            before_g = len(links)
+            links = [l for l in links if row_stage.get(l) == "gstatic" or row_gemini.get(l) == "ok"]
+            print(f"фильтр Google (gstatic/gemini): {before_g} -> {len(links)} нод")
         # скорость 0.0 = «не мерили»: ключ None, иначе MIN_SPEED выбросит живую ноду
         # 0.0 при speed_measured=True — «мерили и не поехало»: такую ноду выбрасываем.
         # Раньше 0.0 превращался в None («не мерили») и мёртвая нода попадала в подписку.
@@ -444,6 +452,7 @@ def main():
     # Расчёт Reliability Score (байесовская надёжность + затухание истории + скорость + Gemini)
     is_mobile_src = bool(src) and ("mobile" in os.path.basename(src).lower() or "yota" in (os.environ.get("SUB_OUT") or "").lower())
     row_gemini = {r["link"]: r.get("gemini") for r in rows if isinstance(r, dict) and r.get("link")} if src else {}
+    row_stage = {r["link"]: r.get("stage") for r in rows if isinstance(r, dict) and r.get("link")} if src else {}
     row_tgrt = {r["link"]: bool(r.get("tg_ok") and r.get("rt_ok")) for r in rows if isinstance(r, dict) and r.get("link")} if src else {}
     hist_f = os.path.join(CACHE, "mobile_history.json" if is_mobile_src else "history.json")
     hist_data = {}

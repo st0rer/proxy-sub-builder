@@ -54,8 +54,10 @@ VALID_UTLS_FPS = {"chrome", "firefox", "edge", "safari", "360", "qq", "ios", "an
 
 def tls_block(p, quic=False, enable_fragment=True, enable_tcp_fragment=None):
     srv = p.get("server", "")
-    is_ip = bool(re.match(r"^\d+\.\d+\.\d+\.\d+$", srv))
-    insecure = bool(p.get("skip-cert-verify") or is_ip or quic)
+    # Тестируем соединение ТАК ЖЕ, как клиент (Hiddify/ray2sing): insecure только если
+    # в ссылке стоит insecure=1/allowInsecure=1. Раньше IP-хост и QUIC безусловно шли
+    # с insecure=True — пробер пропускал ноды, которые у клиента падают на сертификате.
+    insecure = bool(p.get("skip-cert-verify"))
     tls = {"enabled": True,
            "server_name": p.get("sni") or p.get("servername") or srv or "",
            "insecure": insecure}

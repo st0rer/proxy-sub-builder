@@ -607,6 +607,7 @@ def parse_vless(url):
         'sid': sid, 'serviceName': g('serviceName', ''),
         'path': g('path', ''), 'hosthdr': g('host', ''),
         'alpn': g('alpn', ''), 'mode': g('mode', ''),
+        'insecure': g('insecure', '') or g('allowInsecure', '') or g('allow_insecure', ''),
         'ed': g('ed', ''), 'eh': g('eh', ''),
         'packetEncoding': g('packetEncoding', '') or g('packet_encoding', ''),
         'remark': remark.strip(),
@@ -943,7 +944,11 @@ def link_to_proxy(link, name):
             proxy["client-fingerprint"] = p['fp'] or 'chrome'
         elif p['security'] == 'tls':
             proxy["servername"] = p['sni'] or p['host']
-            proxy["skip-cert-verify"] = True
+            # Раньше тут стоял безусловный True: наш пробер не проверял сертификат, а
+            # клиенты (Hiddify/ray2sing) проверяют, если в ссылке нет insecure=1 —
+            # тест пропускал ноды, которые у клиента не поднимаются. Теперь как клиент.
+            if str(p.get('insecure') or '').strip().lower() in ('1', 'true'):
+                proxy["skip-cert-verify"] = True
             proxy["client-fingerprint"] = p['fp'] or 'chrome'
         if p.get('alpn'):
             proxy["alpn"] = [a for a in p['alpn'].split(',') if a]
