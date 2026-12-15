@@ -385,6 +385,31 @@ def run_native_probe(cfg_path, nodes, out_f, avail):
                     t_zero += 1
             print(f"  добор замера скорости ({tail_bytes // 1024} КБ) для {len(tail_cands)} нод: едут {t_ok}, встали {t_zero}", flush=True)
 
+    # Повторный замер для «нулевых»: живая нода, у которой замер сорвался на конгестии/таймауте,
+    # иначе вылетает из подписки как «живая без скорости» (15.12 таких было 9 из 40).
+    zc = [r for r in live if r.get("speed_measured") and float(r.get("speed") or 0) < 0.02]
+    if zc and os.environ.get("PI_RETRY_ZERO_SPEED", "1") == "1":
+        zb = int(os.environ.get("PI_ZERO_SPEED_BYTES", "131072"))
+        z_nodes = [probe_by_tag[r["name"]] for r in zc if r["name"] in probe_by_tag]
+        p4 = _invoke_sb_probe(
+            z_nodes, mode="speed", par=min(max(len(z_nodes), 2), 4), timeout=25,
+            tries=1, check_16k=False, ip=False, gemini=False,
+            speed_top=len(z_nodes), speed_par=3, speed_bytes=zb, speed_timeout=22,
+        )
+        if p4 is not None:
+            z_map = {r.get("tag", ""): r for r in p4}
+            traffic += sum(int(r.get("bytes_used") or 0) for r in p4) / 1e6
+            z_ok = 0
+            for r in zc:
+                sr = z_map.get(r["name"], {})
+                sp2 = round(float(sr.get("speed_MBps") or 0.0), 2)
+                if sp2 > float(r.get("speed") or 0):
+                    r["speed"] = sp2
+                    r["speed_measured"] = bool(sr.get("speed_measured", False))
+                    if sp2 > 0:
+                        z_ok += 1
+            print(f"  повторный замер для {len(zc)} нулевых: поехали {z_ok}", flush=True)
+
     live_final = [r for r in rows if r["delay"]]
     json.dump(rows, open(out_f, "w"))
     print(f"итог: {len(live_final)} из {len(nodes)} живых, трафик ≈ {traffic:.1f} МБ", flush=True)

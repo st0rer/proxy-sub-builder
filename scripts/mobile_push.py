@@ -49,7 +49,8 @@ N_TUIC = int(os.environ.get("PI_N_TUIC", "30"))
 N_TROJAN = int(os.environ.get("PI_N_TROJAN", "25"))
 N_POOL = int(os.environ.get("PI_N_POOL", "90"))   # добор из web_links
 N_SIB = int(os.environ.get("PI_N_SIB", "100"))    # адреса рабочих панелей
-PER_ADDR = 2
+PER_ADDR = int(os.environ.get("PI_PER_ADDR", "4"))
+MH_MAX_FAILS = int(os.environ.get("PI_MH_MAX_FAILS", "9"))
 PER_NET = int(os.environ.get("PI_PER_NET", "5"))  # нод с одной /24: Yota режет диапазонами целиком
 API_PORT = 9099
 BASE_PORT = 21000
@@ -367,7 +368,7 @@ def pick_candidates():
                         continue
                     ts = float(hv.get("ts") or 0.0)
                     fails = int(hv.get("consecutive_fails") or 0)
-                    if now_mhist - ts > 48 * 3600 or fails > 1:
+                    if now_mhist - ts > 7 * 86400 or fails > MH_MAX_FAILS:
                         continue
                     a = sa._host_of(lk)
                     if a and _host_blocked(a[0]):
@@ -387,7 +388,11 @@ def pick_candidates():
     # Добираем свежие быстрые не-RU ноды из history.json N100 (< 24ч, speed >= 0.05 МБ/с)
     hist_home_f = os.path.join(CACHE, "history.json")
     now_home = time.time()
-    if os.path.exists(hist_home_f):
+    # Замер 15.12: history.json/alive.json с N100 дают на Yota 7% живых (4 из 59) и занимают
+    # 40% слотов кандидатов, тогда как verified — 66%, mobile_history — 24-89%.
+    # По умолчанию для Yota их не берём (PI_SKIP_HOME_LISTS=0 возвращает старое поведение).
+    _skip_home_lists = os.environ.get("PI_SKIP_HOME_LISTS", "1") == "1"
+    if os.path.exists(hist_home_f) and not _skip_home_lists:
         try:
             hh = json.load(open(hist_home_f, encoding="utf-8"))
             if isinstance(hh, dict):
@@ -417,7 +422,7 @@ def pick_candidates():
 
     # Затем добавляем ноды из alive.json (если их ещё нет в groups)
     seen_in_groups = {item[0] for g in groups.values() for item in g}
-    for link, delay in sorted(alive.items(), key=lambda kv: kv[1]):
+    for link, delay in ([] if _skip_home_lists else sorted(alive.items(), key=lambda kv: kv[1])):
         if link in known_ru or link in seen_in_groups:
             continue
         a = sa._host_of(link)
@@ -427,6 +432,23 @@ def pick_candidates():
         if f in groups:
             groups[f].append((link, delay, 0.0))
             seen_in_groups.add(link)
+
+    # Квоты по фактическому запасу (замер 15.12.2026): адаптивные квоты держали
+    # anytls=100 при 17 доступных, trojan=100 при 27, hy2=50 при 7, а vless стоял на полу 45
+    # при 171 доступной ноде — на Pi уходило 99 кандидатов вместо ~230. Остаток отдан семьям
+    # с реальным запасом (ss не трогаем: у него отдача 3%, ему хватает пола 10).
+    _supply = {f: len(groups[f]) for f in groups}
+    _bud = {"hy2": b_hy2, "vless": b_vless, "ss": b_ss, "anytls": b_any, "tuic": b_tuic, "trojan": b_tr}
+    _leftover = sum(max(0, _bud[f] - _supply[f]) for f in _bud if f != "ss")
+    for f in ("anytls", "tuic", "hy2", "trojan", "vless"):
+        room = _supply[f] - _bud[f]
+        if room > 0 and _leftover > 0:
+            add = min(room, _leftover)
+            _bud[f] += add
+            _leftover -= add
+    b_hy2, b_vless, b_ss, b_any, b_tuic, b_tr = (
+        _bud["hy2"], _bud["vless"], _bud["ss"], _bud["anytls"], _bud["tuic"], _bud["trojan"])
+    print(f"  запас по семьям: {_supply} -> квоты {_bud}", flush=True)
 
     def vless_pri(item):
         link, delay, sp = item
@@ -730,7 +752,7 @@ def pick_candidates():
         cred = str(pr.get("uuid") or pr.get("password") or "") if pr else ""
         if len(cred) >= 10:
             good_keys.add((pr.get("type"), cred))
-    if good_keys and pool:
+    if good_keys and pool and not skip_raw_pool:
         sib_cands = []
         for l in pool:
             if l in picked_set or l in known_ru:
@@ -1039,7 +1061,9 @@ def main():
     r = ssh(f"BUDGET_MB={pi_budget_mb} SPEED_URL='https://speed.cloudflare.com/__down?bytes={pi_sp_bytes}' SPEED_TOP={pi_sp_top} "
             f"python3 /opt/vpntest/pi_sb_verify.py {WORK}/sb.json {WORK}/sb_nodes.json "
             f"{WORK}/out.json", timeout=int(os.environ.get("PI_TIMEOUT", "4200")))
-    print((r.stdout.decode(errors="ignore") or "")[-1500:])
+    _pi_out = r.stdout.decode(errors="ignore") or ""
+    _pi_lines = [ln for ln in _pi_out.splitlines() if not ln.strip().startswith("скорость")]
+    print("\n".join(_pi_lines)[-2500:])
     if r.returncode:
         print("ошибка на малинке:", r.stderr.decode(errors="ignore")[-400:])
         return 3
