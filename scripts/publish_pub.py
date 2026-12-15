@@ -102,7 +102,8 @@ def payload(include_countries=True):
     yota = os.path.join(os.path.dirname(SUB.rstrip("/")), "sub-yota")
     for src, dst in (("nodes-yota.txt", "yota-nodes.txt"), ("yota.txt", "yota.txt"),
                      ("clash.yaml", "yota-clash.yaml"), ("singbox.json", "yota-singbox.json"),
-                     ("xray.json", "yota-xray.json"), ("xhttp.txt", "yota-xhttp.txt")):
+                     ("xray.json", "yota-xray.json"), ("xhttp.txt", "yota-xhttp.txt"),
+                     ("sbx.json", "yota-sbx.json")):
         p = os.path.join(yota, src)
         if os.path.exists(p):
             out[dst] = open(p, encoding="utf-8").read()

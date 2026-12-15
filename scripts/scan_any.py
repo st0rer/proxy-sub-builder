@@ -195,10 +195,31 @@ SOURCES = {
     # topic-находки (github.com/topics/v2ray-config, /vless, /clash-subscription) 15.12
     "bahemmat_all":       "MohammadBahemmat/V2ray-Collector/main/all_servers.txt",   # 1019 ссылок
     "pawdroid_sub":       "Pawdroid/Free-servers/main/sub",                          # base64, 14 ссылок
+    # Найдено GitHub API 16.12.2026 (pushed в тот же день), проверено живьём curl:
+    #   pattn_all   — 65 561 ссылок, 3 772 xhttp (огромный агрегатор, обновляется 2×/день)
+    #   ariyan_all  — 8 578 ссылок, 588 xhttp
+    #   kofuku_*    — уже провалидированные рабочие (ALIVE/*, 2 583 ссылки, 173 xhttp)
+    #   terik_white*— RU-whitelist vless-ключи (316 ссылок, 83 xhttp; второй — 455/16)
+    #   trojankill  — RU whitelist-bypass (610 ссылок, 57 xhttp)
+    #   vestranet_* — 1 045 vless / 8 785 mix (16 xhttp)
+    #   yawstar_*   — 204 протестированных (4 xhttp)
+    "pattn_all":          "mani-moh/pattn/master/subs/all.txt",
+    "ariyan_all":         "AriyanMLZM/github-v2ray-configs/main/All/All_Configs_Sub.txt",
+    "kofuku_working":     "kofukuDESU/cautious-memory/main/ALIVE/working.txt",
+    "kofuku_vless":       "kofukuDESU/cautious-memory/main/ALIVE/enriched_vless.txt",
+    "terik_white":        "terik21/HiddifySubs-VlessKeys/main/WhiteKeys",
+    "terik_white2":       "terik21/HiddifySubs-VlessKeys/main/WhiteKeys2",
+    "trojankill_all":     "Trojankill/Safe-server-lists-for-bypassing-whitelists/main/githubmirror/ALL.txt",
+    "vestranet_vless":    "MustafaBaqer/VestraNet-Nodes/main/protocols/vless.txt",
+    "yawstar_tested":     "YawStar/Proxy-Hunter/main/configs/proxy_configs_tested.txt",
 }
 # Крупным источникам — свой кап вместо общего bloater_cap (350), иначе от 14.7k ссылок
 # берётся 350 случайных и весь смысл источника теряется.
-BIG_SOURCE_CAPS = {"mirror_vless": 5000, "daily_free_vpn_z": 1500}
+BIG_SOURCE_CAPS = {"mirror_vless": 5000, "daily_free_vpn_z": 1500,
+                   "pattn_all": 12000, "ariyan_all": 4000,
+                   "kofuku_working": 2000, "kofuku_vless": 1200,
+                   "terik_white": 500, "terik_white2": 600,
+                   "trojankill_all": 800, "vestranet_vless": 1500, "yawstar_tested": 300}
 def daily_sources():
     """Свежие файлы каталогов-зеркал: node.<домен>/uploads/YYYY/MM/YYYYMMDD.txt.
 
