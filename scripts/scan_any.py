@@ -1277,21 +1277,23 @@ def latency(n_vless=1400):
         return (non_443, has_obfs)
     default_hy2_cap = "450" if only else ("60" if use_native_probe else "120")
     max_hy2 = int(os.environ.get("SCAN_MAX_HY2", default_hy2_cap))
+    fam_addr = int(os.environ.get("SCAN_FAM_ADDR", "2"))
+    fam_net = int(os.environ.get("SCAN_FAM_NET", "6"))
     hy2 = diverse_cap(sorted(sort_untested_first(hy2), key=_hy2_sort_key, reverse=True), per_addr=1, per_net=4)[:max_hy2]
-    rare = diverse_cap(sort_untested_first(rare), per_addr=2, per_net=6)
+    rare = diverse_cap(sort_untested_first(rare), per_addr=fam_addr, per_net=fam_net)
     vless = sort_untested_first(vless)
     def has(l, *needles):
         return any(n in l for n in needles)
     bx = [l for l in vless if has(l, "type=xhttp")]
-    bg = diverse_cap([l for l in vless if has(l, "type=grpc")], per_addr=2, per_net=6)
-    bw = diverse_cap([l for l in vless if has(l, "type=ws", "type=httpupgrade")], per_addr=2, per_net=6)
+    bg = diverse_cap([l for l in vless if has(l, "type=grpc")], per_addr=fam_addr, per_net=fam_net)
+    bw = diverse_cap([l for l in vless if has(l, "type=ws", "type=httpupgrade")], per_addr=fam_addr, per_net=fam_net)
     br = diverse_cap([l for l in vless if ("security=reality" in l and has(l, "type=tcp", "type=raw")) or
-                      ("security=reality" in l and "type=" not in l)], per_addr=2, per_net=6)
-    bo = diverse_cap([l for l in vless if l not in bx and l not in bg and l not in bw and l not in br], per_addr=2, per_net=6)
+                      ("security=reality" in l and "type=" not in l)], per_addr=fam_addr, per_net=fam_net)
+    bo = diverse_cap([l for l in vless if l not in bx and l not in bg and l not in bw and l not in br], per_addr=fam_addr, per_net=fam_net)
     per = max(150, n_vless // 5)
-    t_ss = diverse_cap(sort_untested_first([l for l in links if l.startswith("ss://")]), per_addr=2, per_net=6)
-    t_tr = diverse_cap(sort_untested_first([l for l in links if l.startswith("trojan://")]), per_addr=2, per_net=6)
-    t_vm = diverse_cap(sort_untested_first([l for l in links if l.startswith("vmess://")]), per_addr=2, per_net=6)
+    t_ss = diverse_cap(sort_untested_first([l for l in links if l.startswith("ss://")]), per_addr=fam_addr, per_net=fam_net)
+    t_tr = diverse_cap(sort_untested_first([l for l in links if l.startswith("trojan://")]), per_addr=fam_addr, per_net=fam_net)
+    t_vm = diverse_cap(sort_untested_first([l for l in links if l.startswith("vmess://")]), per_addr=fam_addr, per_net=fam_net)
     per2 = max(80, n_vless // 8)
     tjs = t_ss[:per2] + t_tr[:per2] + t_vm[:max(40, per2 // 2)]
 
@@ -1355,6 +1357,7 @@ def latency(n_vless=1400):
         # Замер 14.12: при per_tcp=3600 срезы давали 9.8k из 11.7k доступных по IP,
         # т.е. четверть пула не тестировали.
         per_tcp = max(8000 if use_native_probe else 800, int(eff_vless * (1.0 if use_native_probe else 0.45)))
+        per_tcp = int(os.environ.get("SCAN_PER_TCP", str(per_tcp)))
         sibs = _live_sibling_boost(links, recently_tested, limit=300)
         if sibs:
             print(f"усиление пула: +{len(sibs)} непроверенных родственников живых панелей (<24ч)", flush=True)
@@ -1368,7 +1371,7 @@ def latency(n_vless=1400):
                 if idx_b < len(b) and b[idx_b] not in sib_set:
                     tcp_raw.append(b[idx_b])
         # Не рубим /24 жёстко до TCP+TLS, чтобы мёртвые конфиги не вытесняли живые из той же подсети
-        tcp_raw = diverse_cap(tcp_raw, per_addr=1, per_net=12)[:max(14000, eff_vless * 2) if use_native_probe else 3500]
+        tcp_raw = diverse_cap(tcp_raw, per_addr=1, per_net=int(os.environ.get("SCAN_RAW_NET", "12")))[:max(14000, eff_vless * 2) if use_native_probe else 3500]
         precheck_pool = list(tcp_raw)
         tls_live = _fast_precheck(tcp_raw)
         cand = diverse_cap(hy2 + rare + tls_live, per_addr=1, per_net=4)[:max(eff_vless, 6000 if use_native_probe else 1400)]
