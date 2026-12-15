@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""make_sbx_sub.py — собрать sub-yota/sbx.json для sing-box-lx (XHTTP-ноды + my-wireguard endpoint).
+
+Отличия от xray-конфига:
+  * transport xhttp ("type": "xhttp") — поддержка в sing-box-lx (тег with_xhttp);
+  * my-wireguard — endpoint (wireguard) из SECRETS/singbox_wg_endpoint.json, а не socks-обёртка;
+  * пул нод через urltest "auto", выбор — selector "proxy" (default auto, переключается watchdog
+    через Clash API PUT /proxies/proxy без перезапуска ядра);
+  * inbound wgprobe (socks 127.0.0.1:10809) -> my-wireguard для health-check WG.
+
+Запуск: python3 make_sbx_sub.py
+"""
+import json, os, sys, urllib.parse as up
+from collections import Counter
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import paths  # noqa: E402
+import sbgen  # noqa: E402
+
+OUT = paths.OUT
+SUB = os.path.join(OUT, "sub-yota")
+SEC = os.environ.get("VPN_SECRETS", os.path.expanduser("~/.hermes/secrets"))
+
+
+def load_meta():
+    meta = {}
+    for fn in ("mobile_history.json", "mobile_results.json"):
+        p = os.path.join(OUT, fn)
+        if not os.path.exists(p):
+            continue
+        try:
+            for r in json.load(open(p)):
+                if isinstance(r, dict) and r.get("link"):
+                    cur = meta.get(r["link"], {})
+                    cur.update({k: v for k, v in r.items() if v is not None})
+                    meta[r["link"]] = cur
+        except Exception:
+            pass
+    return meta
+
+
+def conv(link, tag):
+    """vless/trojan-ссылка -> sing-box outbound (с xhttp-транспортом)."""
+    low = link.lower()
+    if low.startswith("vless://"):
+        ob = sbgen.parse_vless(link)
+    elif low.startswith("trojan://"):
+        ob = sbgen.parse_trojan(link)
+    else:
+        return None
+    if not ob or not ob.get("server"):
+        return None
+    q = dict(up.parse_qsl(up.urlparse(link).query))
+    t = (q.get("type") or "tcp").lower()
+    if t in ("xhttp", "splithttp"):
+        tr = {"type": "xhttp",
+              "path": up.unquote(q.get("path", "/")) or "/",
+              "mode": (q.get("mode") or "auto")}
+        if q.get("host"):
+            tr["host"] = q["host"]
+        ob["transport"] = tr
+        ob.pop("flow", None)  # XTLS-Vision несовместим с xhttp
+    ob["tag"] = tag
+    return ob
+
+
+def main():
+    meta = load_meta()
+    entries = {}
+    ny = os.path.join(SUB, "nodes-yota.txt")
+    if os.path.exists(ny):
+        for l in (x.strip() for x in open(ny) if x.strip()):
+            m = meta.get(l, {})
+            entries[l] = {"link": l, "gem": m.get("gemini"), "speed": m.get("speed") or 0.0, "src": "yota"}
+    xf = os.path.join(OUT, "xhttp_scan.json")
+    if os.path.exists(xf):
+        for x in json.load(open(xf)):
+            if x.get("code") in ("204", "200") and x.get("link") not in entries:
+                entries[x["link"]] = {"link": x["link"], "gem": x.get("gemini"),
+                                      "speed": x.get("speed_MBps") or 0.0, "src": "xhttp"}
+    if not entries:
+        raise SystemExit("нет нод: пусто nodes-yota.txt и xhttp_scan.json")
+    ordered = sorted(entries.values(),
+                     key=lambda e: (0 if e["gem"] == "ok" else 1, 0 if e["src"] == "yota" else 1, -float(e["speed"] or 0)))
+
+    out, tags, cnt, skipped = [], [], Counter(), 0
+    for i, e in enumerate(ordered):
+        tag = f"node-{i + 1}"
+        ob = conv(e["link"], tag)
+        if not ob:
+            skipped += 1
+            continue
+        out.append(ob)
+        tags.append(tag)
+        cnt[(ob.get("transport") or {}).get("type", "raw") + "/" + ("reality" if (ob.get("tls") or {}).get("reality") else ("tls" if (ob.get("tls") or {}).get("enabled") else "none"))] += 1
+
+    wg_path = os.path.join(SEC, "singbox_wg_endpoint.json")
+    endpoints = []
+    if os.path.exists(wg_path):
+        endpoints = [json.load(open(wg_path))]
+
+    cfg = {
+        "log": {"level": "warn", "timestamp": True},
+        "dns": {
+            "servers": [
+                {"tag": "dns-direct", "type": "local"},
+                {"tag": "dns-proxy", "type": "udp", "server": "1.1.1.1", "detour": "proxy"},
+            ],
+            "rules": [{"domain_suffix": [".ru", ".su", ".xn--p1ai"], "server": "dns-direct"}],
+            "final": "dns-proxy",
+        },
+        "inbounds": [
+            {"type": "redirect", "tag": "redirect-in", "listen": "0.0.0.0", "listen_port": 12345},
+            {"type": "socks", "tag": "socks-in", "listen": "192.168.1.1", "listen_port": 10808},
+            {"type": "socks", "tag": "wgprobe", "listen": "127.0.0.1", "listen_port": 10809},
+        ],
+        "endpoints": endpoints,
+        "outbounds": out + [
+            {"type": "urltest", "tag": "auto", "outbounds": tags or ["direct"],
+             "url": "https://www.gstatic.com/generate_204",
+             "interval": "3m", "tolerance": 60, "idle_timeout": "30m",
+             "interrupt_exist_connections": False},
+            {"type": "selector", "tag": "proxy",
+             "outbounds": (["my-wireguard"] if endpoints else []) + ["auto"],
+             "default": "auto"},
+            {"type": "direct", "tag": "direct"},
+        ],
+        "route": {
+            "rules": [
+                {"inbound": ["wgprobe"], "outbound": "my-wireguard"},
+                {"inbound": ["socks-in", "redirect-in"], "action": "sniff"},
+                {"protocol": "dns", "action": "hijack-dns"},
+                {"network": "udp", "port": 443, "action": "reject", "method": "default"},
+                {"ip_is_private": True, "outbound": "direct"},
+                {"domain_suffix": [".ru", ".su", ".xn--p1ai", ".local"], "outbound": "direct"},
+            ],
+            "final": "proxy",
+            "default_domain_resolver": "dns-direct",
+            "auto_detect_interface": True,
+        },
+        "experimental": {"clash_api": {"external_controller": "127.0.0.1:9090"}},
+    }
+    outp = os.path.join(SUB, "sbx.json")
+    json.dump(cfg, open(outp, "w"), indent=1, ensure_ascii=False)
+    print(f"sbx.json: {len(out)} нод (пропущено {skipped}) -> {outp}")
+    print("по транспорту:", dict(cnt))
+
+
+if __name__ == "__main__":
+    main()

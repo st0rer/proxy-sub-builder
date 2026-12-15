@@ -30,6 +30,15 @@ mkdir -p "$OUT"
 exec 9>"$LOCK"
 if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт другой мобильный прогон ===" >> "$LOG"; exit 0; fi
 
+# Сборка Xray- и sing-box-lx-конфигов из живых XHTTP-нод пула (all_links.json -> xhttp_scan.json).
+# Без этого шага Кенетик оставался на старом yota-xray.json, даже когда пул пополнился.
+build_xray() {
+  echo "--- xray: xhttp-скан пула и пересборка конфигов"
+  timeout 900 python3 "$B/xray_scan.py" || echo "xray_scan: ошибка/таймаут"
+  python3 "$B/make_xray_sub.py" || echo "make_xray_sub: ошибка"
+  python3 "$B/make_sbx_sub.py" || echo "make_sbx_sub: ошибка"
+}
+
 {
   echo "=== $(date -Is) start yota ==="
   # жива ли малинка по Zerotier; если прямой ZT пропал — прыжок через Comfast
@@ -63,6 +72,7 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
     GATE_ENGINE=none \
     SINGBOX_TLS_FRAGMENT=1 \
     python3 "$B/publish_sub.py" || { echo "fallback: публикация не собралась"; exit 1; }
+    build_xray
     python3 "$B/publish_pub.py"        || echo "repo publish yota (fallback) failed"
     python3 "$B/publish_pub.py" --gist || echo "gist publish yota (fallback) failed"
     echo "=== $(date -Is) done yota (fallback) ==="
@@ -93,6 +103,7 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
   GATE_ENGINE=none \
   SINGBOX_TLS_FRAGMENT=1 \
   python3 "$B/publish_sub.py" || echo "публикация yota не удалась"
+  build_xray
 
   # публикация в repo и gist: без этого шага клиент продолжает тянуть старый файл,
   # а локальные 13 нод остаются на диске (так и получилось 16.11 — в gist висели
