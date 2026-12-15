@@ -89,7 +89,7 @@ def stream(u, q, force_tls=False):
     return ss
 
 
-def build(links, listen="192.168.1.1", port=10808, use_balancing=True):
+def build(links, listen="192.168.1.1", port=10808, use_balancing=True, redirect_port=None):
     outbounds = []
     tags = []
     skipped = 0
@@ -109,10 +109,13 @@ def build(links, listen="192.168.1.1", port=10808, use_balancing=True):
             continue
         outbounds.append(ob)
         tags.append(tag)
-    cfg = {"log": {"loglevel": "warning"},
-           "inbounds": [{"tag": "socks-in", "listen": listen, "port": port, "protocol": "socks",
-                         "settings": {"auth": "noauth", "udp": True}}],
-           "outbounds": [], "routing": {"rules": []}}
+    inbounds = [{"tag": "socks-in", "listen": listen, "port": port, "protocol": "socks",
+                 "settings": {"auth": "noauth", "udp": True}}]
+    if redirect_port:
+        inbounds.append({"tag": "redirect-in", "listen": "0.0.0.0", "port": int(redirect_port),
+                         "protocol": "dokodemo-door",
+                         "settings": {"network": "tcp", "followRedirect": True}})
+    cfg = {"log": {"loglevel": "warning"}, "inbounds": inbounds, "outbounds": [], "routing": {"rules": []}}
     if not outbounds:
         raise SystemExit("нет совместимых нод (vless/trojan)")
     if use_balancing and len(tags) > 0:
@@ -123,7 +126,8 @@ def build(links, listen="192.168.1.1", port=10808, use_balancing=True):
     cfg["outbounds"] += outbounds
     cfg["outbounds"].append({"tag": "direct", "protocol": "freedom"})
     pick = "proxy" if use_balancing else tags[0]
-    cfg["routing"]["rules"].append({"type": "field", "inboundTag": ["socks-in"], "outboundTag": pick})
+    in_tags = ["socks-in"] + (["redirect-in"] if redirect_port else [])
+    cfg["routing"]["rules"].append({"type": "field", "inboundTag": in_tags, "outboundTag": pick})
     return cfg, len(outbounds), skipped
 
 
