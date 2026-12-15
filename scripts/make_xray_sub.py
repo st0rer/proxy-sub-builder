@@ -74,6 +74,14 @@ def main():
                 cfg["routing"]["rules"][0]["outboundTag"] = f"node-{i + 1}"
                 pin_link = l
                 break
+    # ручной пин: XRAY_PIN=<подстрока link> — поставить эту ноду в routing outboundTag
+    pin_sub = os.environ.get("XRAY_PIN", "").strip()
+    if pin_sub:
+        for i, l in enumerate(links):
+            if pin_sub in l and f"node-{i + 1}" in tags:
+                cfg["routing"]["rules"][0]["outboundTag"] = f"node-{i + 1}"
+                pin_link = l
+                break
     json.dump(cfg, open(os.path.join(SUB, "xray.json"), "w"), indent=1, ensure_ascii=False)
     xh = [l for l in links if "xhttp" in l.lower() or "splithttp" in l.lower()]
     with open(os.path.join(SUB, "xhttp.txt"), "w") as f:
