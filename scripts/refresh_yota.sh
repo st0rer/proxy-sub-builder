@@ -32,9 +32,16 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
 
 {
   echo "=== $(date -Is) start yota ==="
-  # жива ли малинка по Zerotier
+  # жива ли малинка по Zerotier; если прямой ZT пропал — прыжок через Comfast
+  # (alias pi-comfast в ~/.ssh/config: ProxyJump root@10.242.160.153 -> 192.168.1.98)
   if ! timeout 12 sshpass -p "${PI_PASS:?не задан PI_PASS}" ssh -o StrictHostKeyChecking=no \
         -o PubkeyAuthentication=no -o ConnectTimeout=8 $PI_HOST true 2>/dev/null; then
+    if [ "$PI_HOST" != "root@pi-comfast" ] && timeout 25 sshpass -p "${PI_PASS:?}" ssh -o StrictHostKeyChecking=no \
+          -o PubkeyAuthentication=no -o ConnectTimeout=8 root@pi-comfast true 2>/dev/null; then
+      echo "прямой ZT до малинки мёртв — прыгаю через Comfast"
+      PI_HOST=root@pi-comfast
+      export PI_HOST
+    else
     # ВРЕМЕННЫЙ режим: пока малинка мертва, не оставляем клиентов со старым
     # yota.txt. Ссылка должна жить, поэтому собираем подписку из живых нод,
     # проверенных на N100 и отсеянных из домашней (потолки/дедуп/скорость).
@@ -58,6 +65,7 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
     python3 "$B/publish_pub.py" --gist || echo "gist publish yota (fallback) failed"
     echo "=== $(date -Is) done yota (fallback) ==="
     exit 0
+    fi
   fi
 
   PI_MIN_SPEED=0.02 python3 "$B/mobile_push.py" || { echo "проверка на малинке не удалась"; exit 1; }
@@ -65,10 +73,10 @@ if ! flock -n 9; then echo "=== $(date -Is) пропуск: идёт друго�
   SUB_FROM=$VPN_OUT/mobile_results.json \
   SUB_OUT="$OUT" \
   SUB_CAPS="anytls=100,tuic=35,ss=60,hy2=45,vless=180,trojan=100,vmess=0" \
-  SUB_MAX_PER_PANEL=6 \
+  SUB_MAX_PER_PANEL=8 \
   SUB_PANEL_ADAPTIVE_MIN=25 \
   SUB_NO_SEC_NONE=1 \
-  SUB_MAX_CF=12 \
+  SUB_MAX_CF=24 \
   SUB_ORDER=tcp \
   SUB_MIN_SPEED=0.02 \
   SUB_MIN_NODES=${SUB_MIN_NODES:-3} \
