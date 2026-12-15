@@ -435,8 +435,9 @@ def main():
         def tcp_rank(l):
             has_sp = 0 if (speeds.get(l) or 0.0) >= 0.03 else 1
             has_tgrt = 0 if row_tgrt.get(l) else 1
+            has_gem = 0 if row_gemini.get(l) == "ok" else 1
             pr_r = 0 if l.startswith("vless") else 1 if l.startswith(("anytls", "trojan")) else 2 if l.startswith("ss") else 3
-            return (has_sp, has_tgrt, pr_r, -scores.get(l, 0.0), -(speeds.get(l) or 0))
+            return (has_sp, has_tgrt, has_gem, pr_r, -scores.get(l, 0.0), -(speeds.get(l) or 0))
         links.sort(key=tcp_rank)
     else:
         def proto_priority(l):
