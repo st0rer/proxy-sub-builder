@@ -991,10 +991,10 @@ def build_config(links):
     return "\n".join(out) + "\n", nodes, list(zip(proxies, nodes))
 
 
-# sing-box не умеет ssr, juicity и транспорт xhttp — такие ноды в него не кладём,
-# иначе он проверит не то соединение, что в ссылке, и пометит ноду мёртвой
+# sing-box не умеет ssr/juicity; xhttp раньше тоже пропускали — теперь у него есть поддержка
+# в sing-box-lx (sb-probe-lx, тег with_xhttp), поэтому xhttp-ноды проверяем наравне с ws.
 SB_SKIP_TYPES = {"ssr", "juicity"}
-SB_SKIP_NETS = {"xhttp", "splithttp", "kcp", "mkcp"}
+SB_SKIP_NETS = {"kcp", "mkcp"}
 
 
 def build_sb_config(pairs):
