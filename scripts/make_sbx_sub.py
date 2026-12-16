@@ -83,7 +83,7 @@ def main():
     ordered = sorted(entries.values(),
                      key=lambda e: (0 if e["gem"] == "ok" else 1, 0 if e["src"] == "yota" else 1, -float(e["speed"] or 0)))
 
-    out, tags, cnt, skipped = [], [], Counter(), 0
+    out, tags, tags_ok, cnt, skipped = [], [], [], Counter(), 0
     for i, e in enumerate(ordered):
         tag = f"node-{i + 1}"
         ob = conv(e["link"], tag)
@@ -92,7 +92,18 @@ def main():
             continue
         out.append(ob)
         tags.append(tag)
+        if e["gem"] == "ok":
+            tags_ok.append(tag)
         cnt[(ob.get("transport") or {}).get("type", "raw") + "/" + ("reality" if (ob.get("tls") or {}).get("reality") else ("tls" if (ob.get("tls") or {}).get("enabled") else "none"))] += 1
+
+    # Переключение нод: у urltest нет понятия «качество для Gemini» — он выберет
+    # самую быструю по gstatic, а это может оказаться нода с геоблоком Gemini
+    # (в пуле ~половина не проверена/не ок). Поэтому основной urltest "auto"
+    # собираем только из gemini-ok нод, а все ноды — во второй "auto-all"
+    # (резерв, включается watchdog'ом, если все gem-ok легли).
+    use_ok = len(tags_ok) >= 5
+    auto_nodes = tags_ok if use_ok else tags
+    has_all = use_ok and len(tags_ok) < len(tags)
 
     wg_path = os.path.join(SEC, "singbox_wg_endpoint.json")
     endpoints = []
@@ -116,12 +127,16 @@ def main():
         ],
         "endpoints": endpoints,
         "outbounds": out + [
-            {"type": "urltest", "tag": "auto", "outbounds": tags or ["direct"],
+            {"type": "urltest", "tag": "auto", "outbounds": auto_nodes or tags or ["direct"],
              "url": "https://www.gstatic.com/generate_204",
-             "interval": "3m", "tolerance": 60, "idle_timeout": "30m",
+             "interval": "2m", "tolerance": 50, "idle_timeout": "30m",
              "interrupt_exist_connections": False},
+            *([{"type": "urltest", "tag": "auto-all", "outbounds": tags,
+                "url": "https://www.gstatic.com/generate_204",
+                "interval": "3m", "tolerance": 60, "idle_timeout": "30m",
+                "interrupt_exist_connections": False}] if has_all else []),
             {"type": "selector", "tag": "proxy",
-             "outbounds": (["my-wireguard"] if endpoints else []) + ["auto"],
+             "outbounds": (["my-wireguard"] if endpoints else []) + ["auto"] + (["auto-all"] if has_all else []),
              "default": "auto"},
             {"type": "direct", "tag": "direct"},
         ],
@@ -143,6 +158,7 @@ def main():
     outp = os.path.join(SUB, "sbx.json")
     json.dump(cfg, open(outp, "w"), indent=1, ensure_ascii=False)
     print(f"sbx.json: {len(out)} нод (пропущено {skipped}) -> {outp}")
+    print(f"urltest auto: {len(auto_nodes)} нод (gemini-ok {len(tags_ok)} из {len(tags)}), auto-all: {'да' if has_all else 'нет'}")
     print("по транспорту:", dict(cnt))
 
 
