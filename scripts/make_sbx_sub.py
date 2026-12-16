@@ -167,7 +167,7 @@ def main():
              "outbounds": (["my-wireguard"] if endpoints else []) + ["auto"] + (["auto-all"] if has_all else []),
              "default": "auto"},
             *([{"type": "selector", "tag": "media",
-                "outbounds": ["fast"] + (["auto-all"] if has_all else []),
+                "outbounds": (["my-wireguard"] if endpoints else []) + ["fast"] + (["auto-all"] if has_all else []),
                 "default": "fast"}] if has_media else []),
             {"type": "direct", "tag": "direct"},
         ],
