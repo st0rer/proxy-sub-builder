@@ -83,7 +83,7 @@ def main():
     ordered = sorted(entries.values(),
                      key=lambda e: (0 if e["gem"] == "ok" else 1, 0 if e["src"] == "yota" else 1, -float(e["speed"] or 0)))
 
-    out, tags, tags_ok, cnt, skipped = [], [], [], Counter(), 0
+    out, tags, tags_ok, spd, cnt, skipped = [], [], [], [], Counter(), 0
     for i, e in enumerate(ordered):
         tag = f"node-{i + 1}"
         ob = conv(e["link"], tag)
@@ -92,6 +92,7 @@ def main():
             continue
         out.append(ob)
         tags.append(tag)
+        spd.append(float(e.get("speed") or 0.0))
         if e["gem"] == "ok":
             tags_ok.append(tag)
         cnt[(ob.get("transport") or {}).get("type", "raw") + "/" + ("reality" if (ob.get("tls") or {}).get("reality") else ("tls" if (ob.get("tls") or {}).get("enabled") else "none"))] += 1
@@ -102,8 +103,20 @@ def main():
     # собираем только из gemini-ok нод, а все ноды — во второй "auto-all"
     # (резерв, включается watchdog'ом, если все gem-ok легли).
     use_ok = len(tags_ok) >= 5
-    auto_nodes = tags_ok if use_ok else tags
-    has_all = use_ok and len(tags_ok) < len(tags)
+    # Скорость важнее задержки: urltest выбирает по пингу на gstatic (крошечный
+    # запрос), а медленная нода с низкой задержкой даст 100 КБ/с. Поэтому если
+    # есть gemini-ok ноды с замеренной скоростью >= 0.8 МБ/с — берём только их.
+    spd_ok = {}
+    for t, s in zip(tags, spd):
+        spd_ok[t] = s
+    tags_fast = [t for t in tags_ok if (spd_ok.get(t) or 0) >= 0.8]
+    if len(tags_fast) >= 4:
+        auto_nodes = tags_fast
+    elif use_ok:
+        auto_nodes = tags_ok
+    else:
+        auto_nodes = tags
+    has_all = len(auto_nodes) < len(tags)
 
     wg_path = os.path.join(SEC, "singbox_wg_endpoint.json")
     endpoints = []
