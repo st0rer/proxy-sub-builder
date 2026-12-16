@@ -73,8 +73,27 @@ def main():
     for x in out:
         x["ts"] = ts
 
+    # Слияние с прошлым xhttp_scan.json: предохранитель от «плохого» прогона
+    # (предфильтр на нестабильной сети может отсечь 75-90% — так 06:10 дал 3 живых
+    #  против 24 в 02:45 и затёр список). Ранее живые ноды (<24ч) доливаем с пометкой stale.
+    if os.path.exists(OUT_JSON):
+        try:
+            prev = json.load(open(OUT_JSON))
+            new_links = {x["link"] for x in out}
+            fresh_alive = sum(1 for x in out if x.get("code") in ("204", "200"))
+            prev_alive = [x for x in prev if x.get("link") not in new_links
+                          and x.get("code") in ("204", "200")
+                          and ts - int(x.get("ts") or 0) < 24 * 3600]
+            if prev_alive:
+                for x in prev_alive:
+                    x["stale"] = True
+                out.extend(prev_alive)
+                print(f"merge: +{len(prev_alive)} живых из прошлого прогона (<24ч; свежих {fresh_alive})")
+        except Exception as e:
+            print("merge prev failed:", e)
+
     # сохраняем: лучшие сверху (gemini=ok, потом скорость, потом ms)
-    out.sort(key=lambda x: (x.get("gemini") != "ok", -(x.get("speed_MBps") or 0), x.get("ms") or 99999))
+    out.sort(key=lambda x: (x.get("stale", False), x.get("gemini") != "ok", -(x.get("speed_MBps") or 0), x.get("ms") or 99999))
     json.dump(out, open(OUT_JSON, "w"), indent=1, ensure_ascii=False)
     with open(OUT_TXT, "w") as f:
         for x in out:

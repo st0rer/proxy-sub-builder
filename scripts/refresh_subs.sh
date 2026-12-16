@@ -68,12 +68,6 @@ curl -s -o /dev/null --max-time 6 https://api.github.com/rate_limit && gh_ok=1
   python3 "$S/scan_any.py" verify 800 || echo "verify failed"
   python3 "$S/scan_any.py" clean     || echo "clean failed"
 
-  # Кенетик (Радищево) тянет yota-xray.json / yota-sbx.json с GitHub: пересобираем их
-  # из свежего пула (xhttp-ноды) на каждом прогоне, иначе новые источники не доедут.
-  timeout 900 python3 "$B/xray_scan.py"   || echo "xray_scan failed (не критично)"
-  python3 "$B/make_xray_sub.py"           || echo "make_xray_sub failed"
-  python3 "$B/make_sbx_sub.py"            || echo "make_sbx_sub failed"
-
   out=$(SUB_MIN_SPEED=${SUB_MIN_SPEED:-0.03} python3 "$B/publish_sub.py" 2>&1); rc=$?
   echo "$out"
 
