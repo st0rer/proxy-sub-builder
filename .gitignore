@@ -21,3 +21,7 @@ __pycache__/
 # прочее
 .DS_Store
 *.tmp
+# go-probe: локальный клон форка sing-box-lx (49 МБ, тянется build.sh) и бинари проб
+go-probe/sing-box-lx/
+go-probe/sb-probe*
+go-probe/sb-probe-arm64*

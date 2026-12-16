@@ -121,6 +121,13 @@ def transport_block(p):
         h2 = p.get("h2-opts") or {}
         return {"type": "http", "path": h2.get("path") or "/",
                 "host": h2.get("host") or []}
+    if net in ("xhttp", "splithttp"):
+        # XHTTP — только в sing-box-lx (тег with_xhttp), у upstream sing-box транспорта нет
+        xo = p.get("xhttp-opts") or {}
+        t = {"type": "xhttp", "path": xo.get("path") or "/", "mode": xo.get("mode") or "auto"}
+        if xo.get("host"):
+            t["host"] = xo["host"]
+        return t
     return None
 
 
