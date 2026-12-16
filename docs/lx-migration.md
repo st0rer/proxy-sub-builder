@@ -41,8 +41,10 @@ key share `X25519MLKEM768` (Xray ≥ v26.9.8), AmneziaWG, MASQUE/WARP, режи�
 6. **XHTTP в конфиге:** `"transport": {"type": "xhttp", "path": "...", "mode": "auto"}` (+ `host`);
    ALPN: HTTP/2 по умолчанию, `["h3"]` — HTTP/3, `["http/1.1"]` — 1.1; с XTLS-Vision несовместим.
 7. **`sb-probe` и xhttp:** upstream sing-box xhttp не умел — поэтому раньше xhttp ноды
-   отбрасывались (`SB_SKIP_NETS`). Теперь проверяем, но верно только для хостов с
-   `sb-probe-lx` (N100 — да; на малине старый sb-probe так делать нельзя до замены).
+   отбрасывались (`SB_SKIP_NETS`). N100 `sb-probe` пересобран на ядре lx (умеет xhttp),
+   но на малине до замены бинаря остаётся старый — поэтому в `mobile_push` xhttp
+   включается только флагом `SB_ALLOW_XHTTP=1` ПОСЛЕ обновления малины.
+   (проверено на N100: sb-probe-lx разобрал 33 xhttp-ноды, 1+ живая delay 382 мс)
 8. **Порядок выкатки:** сначала N100-проба (проверить, что xhttp-ноды проходят sb-probe-lx),
    потом роутеры; после замены следить память (`free`/`show system`), логи, socks-проверку 204.
 9. **Крон-обновление** на Радищево теперь тянет `yota-sbx.json` (не `yota-xray.json`) — при откатe
