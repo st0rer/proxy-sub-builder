@@ -80,6 +80,29 @@ def main():
                                       "speed": x.get("speed_MBps") or 0.0, "src": "xhttp"}
     if not entries:
         raise SystemExit("нет нод: пусто nodes-yota.txt и xhttp_scan.json")
+    # --- страна: Google AI («страна не поддерживается») ---
+    BAD = {"russia", "belarus", "iran", "north korea", "china", "hong kong", "macau",
+           "cuba", "syria", "yemen", "turkmenistan", "myanmar", "burma", "sudan",
+           "south sudan", "venezuela", "afghanistan", "libya", "nicaragua",
+           "ru", "by", "ir", "kp", "cn", "hk", "mo", "cu", "sy", "ye", "tm", "mm", "sd", "ss", "ve", "af", "ly", "ni"}
+    bad_ip = {}
+    geo_path = os.path.join(os.path.dirname(SUB.rstrip("/")), "router", "geo.json")
+    try:
+        for _k, _v in json.load(open(geo_path)).items():
+            _ip = _v.get("ip") or (_k.split("|")[1] if _k.count("|") >= 2 else "")
+            if not _ip:
+                continue
+            _gc = str(_v.get("gcountry") or "").strip().lower()
+            _cc = str(_v.get("cc") or "").strip().lower()
+            if _v.get("google_bad") or _gc in BAD or _cc in BAD:
+                bad_ip[_ip] = True
+    except Exception:
+        pass
+    for e in entries.values():
+        e["country_bad"] = bool(
+            bad_ip.get(str(e.get("ip") or "")) or
+            str(meta.get(e["link"], {}).get("cc") or "").strip().lower() in BAD
+        )
     ordered = sorted(entries.values(),
                      key=lambda e: (0 if e["gem"] == "ok" else 1, 0 if e["src"] == "yota" else 1, -float(e["speed"] or 0)))
 
@@ -93,8 +116,10 @@ def main():
         out.append(ob)
         tags.append(tag)
         spd.append(float(e.get("speed") or 0.0))
-        if e["gem"] == "ok":
+        if e["gem"] == "ok" and not e.get("country_bad"):
             tags_ok.append(tag)
+        if e["gem"] == "ok" and e.get("country_bad"):
+            print("geo-bad исключён из auto:", tag, e.get("ip"), (meta.get(e["link"], {}) or {}).get("cc"))
         cnt[(ob.get("transport") or {}).get("type", "raw") + "/" + ("reality" if (ob.get("tls") or {}).get("reality") else ("tls" if (ob.get("tls") or {}).get("enabled") else "none"))] += 1
 
     # Переключение нод: у urltest нет понятия «качество для Gemini» — он выберет
