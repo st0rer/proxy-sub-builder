@@ -133,6 +133,14 @@ Venezuela, Afghanistan, Libya, Nicaragua) выкидываются из `gcp`/п
 Hysteria2-ноды ротируют egress-IP (Google-страна у них плавает) → в `gcp` они после
 стабильных vless/anytls. Сторож проверяет текущий `gcp` тем же оракулом и ротирует при провале.
 
+**Свой VDS (`my-wireguard`) — первый приоритет для всего, включая `gcp`** (16.12.2026):
+проверено напрямую с VDSina — `Country version: Netherlands`, `loadCodeAssist` 401,
+`gemini.google.com/app` 200, и Antigravity через него работает (раньше «страна не
+поддерживается» на Тургенева давали hyst-12/… с вердиктом Google Iran/Russia, а не VDS).
+Поэтому `sbgen.py` кладёт `own_tags` первыми в `gcp` и ставит `default_gcp = my-wireguard`,
+`watchdog.sh` при живом своём узле держит `gcp` на нём, `apply_prepared.sh` — `gcp=OWN`,
+`update_from_github.sh` — `own_gcp_bad = False`.
+
 ## Отдельная подписка Antigravity
 
 `scripts/make_antigravity.py` (вызывается из `router_refresh.py` после выбора пина) собирает
