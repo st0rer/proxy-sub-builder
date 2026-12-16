@@ -12,6 +12,39 @@ import base64, json, os, re, sys, urllib.parse as up
 DEFAULT_EXCLUDE = {"RU"}
 
 
+def pbr_dest_entries():
+    """Домены и IP-сети из таблицы PBR (policy blocked: pbr.blocked.dest_addr) —
+    то, что ведётся/подтягивается в PBR для заворота трафика в tun.
+    Источник: env SINGBOX_PBR_DEST_FILE (файл со списком, кладёт router_refresh с роутера),
+    иначе локально на роутере `uci -q get pbr.blocked.dest_addr`. На N100 без файла — пусто.
+    Возвращает (domains, cidrs)."""
+    raw = ""
+    fp = os.environ.get("SINGBOX_PBR_DEST_FILE", "")
+    if fp and os.path.exists(fp):
+        try:
+            raw = open(fp, encoding="utf-8", errors="ignore").read()
+        except Exception:
+            raw = ""
+    if not raw.strip():
+        try:
+            import subprocess
+            r = subprocess.run(["sh", "-c", "uci -q get pbr.blocked.dest_addr 2>/dev/null || true"],
+                               capture_output=True, text=True, timeout=5)
+            raw = r.stdout or ""
+        except Exception:
+            raw = ""
+    doms, cidrs = [], []
+    for tok in raw.split():
+        t = tok.strip().lower()
+        if not t:
+            continue
+        if "/" in t or re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", t):
+            cidrs.append(t)
+        elif "." in t and re.match(r"^[a-z0-9_.*-]+$", t):
+            doms.append(t)
+    return doms, cidrs
+
+
 def supports_record_fragment():
     if os.environ.get("SINGBOX_NO_FRAGMENT") == "1":
         return False
@@ -537,6 +570,18 @@ def main():
         "update.googleapis.com", "playstoregatewayadapter-pa.googleapis.com",
         "ssl.gstatic.com",
     ]
+    # Таблица PBR (policy blocked) как живой источник: домены и IP-сети, которые
+    # пользователь/крон подтягивает в PBR, добавляем в gcp-правило (домены) и
+    # отдельным ip_cidr-правилом (сети Google Cloud и пр., ходящие без SNI) —
+    # иначе они падают в final=proxy (свой VDS, который Google режет «страна не
+    # поддерживается»), хотя PBR их уже завернул в tun.
+    pbr_domains, pbr_cidrs = pbr_dest_entries()
+    _gcp_have = set(GCP_DOMAINS)
+    for _d in pbr_domains:
+        if _d not in _gcp_have and _d not in VIDEO_DOMAINS:
+            GCP_DOMAINS.append(_d)
+            _gcp_have.add(_d)
+    print(f"PBR-таблица: доменов {len(pbr_domains)}, IP-сетей {len(pbr_cidrs)} -> gcp")
 
     tun_dev = os.environ.get("SINGBOX_TUN_DEV", "sb0")
     tun_addr = os.environ.get("SINGBOX_TUN_ADDR", "172.19.0.1/30")
@@ -695,6 +740,7 @@ def main():
                     {"domain_suffix": VIDEO_DOMAINS, "outbound": "video"},
                     {"domain_suffix": GCP_BYPASS, "outbound": "proxy"},
                     {"domain_suffix": GCP_DOMAINS, "outbound": "gcp"},
+                    *([{"ip_cidr": pbr_cidrs, "outbound": "gcp"}] if pbr_cidrs else []),
                 ]),
             ],
             "final": "proxy",
