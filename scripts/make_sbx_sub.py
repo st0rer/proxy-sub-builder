@@ -118,6 +118,17 @@ def main():
         auto_nodes = tags
     has_all = len(auto_nodes) < len(tags)
 
+    # Медиа-группа (YouTube/Instagram/WhatsApp/Meta): гео-ограничения Gemini не
+    # важны, поэтому берём самые быстрые по замеру ноды независимо от gem-флага
+    # (скорость >= 1.0 МБ/с, иначе >= 0.8, иначе все). Отдельный urltest "fast"
+    # + selector "media"; резерв — auto-all.
+    media_nodes = [t for t, s in zip(tags, spd) if s >= 1.0]
+    if len(media_nodes) < 4:
+        media_nodes = [t for t, s in zip(tags, spd) if s >= 0.8]
+    if len(media_nodes) < 4:
+        media_nodes = tags
+    has_media = len(media_nodes) < len(tags)
+
     wg_path = os.path.join(SEC, "singbox_wg_endpoint.json")
     endpoints = []
     if os.path.exists(wg_path):
@@ -148,9 +159,16 @@ def main():
                 "url": "https://www.gstatic.com/generate_204",
                 "interval": "3m", "tolerance": 60, "idle_timeout": "30m",
                 "interrupt_exist_connections": False}] if has_all else []),
+            *([{"type": "urltest", "tag": "fast", "outbounds": media_nodes,
+                "url": "https://www.gstatic.com/generate_204",
+                "interval": "2m", "tolerance": 50, "idle_timeout": "30m",
+                "interrupt_exist_connections": False}] if has_media else []),
             {"type": "selector", "tag": "proxy",
              "outbounds": (["my-wireguard"] if endpoints else []) + ["auto"] + (["auto-all"] if has_all else []),
              "default": "auto"},
+            *([{"type": "selector", "tag": "media",
+                "outbounds": ["fast"] + (["auto-all"] if has_all else []),
+                "default": "fast"}] if has_media else []),
             {"type": "direct", "tag": "direct"},
         ],
         "route": {
@@ -161,6 +179,23 @@ def main():
                 {"network": "udp", "port": 443, "action": "reject", "method": "default"},
                 {"ip_is_private": True, "outbound": "direct"},
                 {"domain_suffix": [".ru", ".su", ".xn--p1ai", ".local"], "outbound": "direct"},
+                # Gemini / Antigravity -> "proxy" (gemini-ok urltest auto)
+                {"domain_suffix": ["gemini.google.com", "gemini.google", "aistudio.google.com", "ai.google.dev",
+                                   "ai.google", "generativelanguage.googleapis.com", "cloudcode-pa.googleapis.com",
+                                   "daily-cloudcode-pa.googleapis.com", "alkalimakersuite-pa.clients6.google.com",
+                                   "cloudaicompanion.googleapis.com", "codeassist.googleapis.com",
+                                   "antigravity.google", "antigravity-pa.googleapis.com", "antigravity.googleapis.com",
+                                   "deepmind.google", "deepmind.com", "labs.google", "notebooklm.google",
+                                   "jules.google", "gemini.googleapis.com", "aicode.googleapis.com",
+                                   "geller-pa.googleapis.com", "makersuite.google.com", "generativeai.google"],
+                 "outbound": "proxy"},
+                # YouTube / Instagram / WhatsApp / Meta -> "media" (быстрые ноды fast, без gem-фильтра)
+                {"domain_suffix": ["youtube.com", "youtu.be", "youtube-nocookie.com", "youtubekids.com",
+                                   "googlevideo.com", "ytimg.com", "ggpht.com", "yt3.googleusercontent.com",
+                                   "youtubei.googleapis.com", "instagram.com", "cdninstagram.com",
+                                   "facebook.com", "fbcdn.net", "fb.com", "fbsbx.com", "messenger.com",
+                                   "threads.net", "threads.com", "whatsapp.com", "whatsapp.net", "wa.me", "meta.com"],
+                 "outbound": "media"},
             ],
             "final": "proxy",
             "default_domain_resolver": "dns-direct",
@@ -171,7 +206,7 @@ def main():
     outp = os.path.join(SUB, "sbx.json")
     json.dump(cfg, open(outp, "w"), indent=1, ensure_ascii=False)
     print(f"sbx.json: {len(out)} нод (пропущено {skipped}) -> {outp}")
-    print(f"urltest auto: {len(auto_nodes)} нод (gemini-ok {len(tags_ok)} из {len(tags)}), auto-all: {'да' if has_all else 'нет'}")
+    print(f"urltest auto: {len(auto_nodes)} нод (gemini-ok {len(tags_ok)} из {len(tags)}), auto-all: {'да' if has_all else 'нет'}, fast(media): {len(media_nodes) if has_media else 'нет'}")
     print("по транспорту:", dict(cnt))
 
 
