@@ -4,7 +4,8 @@
 set -eu
 
 SRC="${1:-$HOME/vpn_results/router}"
-HOST="root@192.0.2.1"
+HOST=$(grep -oP '(?<=SCAN_ROUTER=).*' "$HOME/.hermes/secrets/scan.env" 2>/dev/null || true)
+[ -n "$HOST" ] || HOST="root@192.168.1.1"
 PASS=$(grep -oP '(?<=SCAN_ROUTER_PASS=).*' "$HOME/.hermes/secrets/scan.env")
 NOW=$(date -u +%FT%TZ)
 

@@ -20,6 +20,12 @@ DEFAULT_PIN = "/etc/sing-box/pinned_node"
 GOOGLE_BAD = ("google.com.hk", "google.cn", "google.ru", "google.co.ir", "google.co.kp")
 NOT_GCP_CC = {"RU", "BY", "HK", "CN", "IR", "KP"}
 NOT_GCP_HOST = ("m247", "my-fade")
+# Вердикт Google о стране (gcountry с policies.google.com/terms): страны без Gemini/Antigravity.
+GCOUNTRY_BLOCKED = {
+    "russia", "belarus", "iran", "north korea", "china", "hong kong", "macau",
+    "cuba", "syria", "yemen", "turkmenistan", "myanmar", "burma", "sudan",
+    "south sudan", "venezuela", "afghanistan", "libya", "nicaragua",
+}
 
 
 def node_key(ob):
@@ -36,6 +42,8 @@ def is_gcp_safe(ob, entry):
     if any(ghost.endswith(b) for b in GOOGLE_BAD):
         return False
     if str(entry.get("ag") or "") in ("400", "403", "geoblock"):
+        return False
+    if (entry.get("gcountry") or "").strip().lower() in GCOUNTRY_BLOCKED:
         return False
     if (entry.get("cc") or "").upper() in NOT_GCP_CC:
         return False
@@ -169,7 +177,10 @@ def pick(geo, cfg, min_score=4, prev=""):
         # Внутри одной корзины решает пропускная способность, а не случайный джиттер 100 мс.
         yt_tier = 0 if (0 < yt <= 2000) else (1 if (0 < yt <= 5000) else 2)
         gate = 1 if scores[t] >= 8 else 0
-        return (-gate, yt_tier, -(sp if sp is not None else -1), -scores[t], yt or 9999, _msof(t), tags.index(t))
+        # hysteria2 ротирует egress-IP: Google-страна плавает (hyst-12: DE/FR/Iran),
+        # поэтому для Antigravity-пина стабильные протоколы впереди.
+        hy = 1 if (by_tag[t].get("type") == "hysteria2") else 0
+        return (-gate, hy, yt_tier, -(sp if sp is not None else -1), -scores[t], yt or 9999, _msof(t), tags.index(t))
 
     best = sorted(pool, key=_sortkey)[0]
     # Прежний пин держим, только если он не хуже лучшего более чем на балл и не тормоз
@@ -183,10 +194,16 @@ def pick(geo, cfg, min_score=4, prev=""):
 
 
 def apply(cfg, tag):
-    """Прописывает tag дефолтом во все селекторы, где он есть в группе."""
+    """Прописывает tag дефолтом во все селекторы, где он есть в группе.
+
+    Исключение — `gcp`: если в группе есть свой VDS (`my-*`), он приоритетнее
+    пина (16.12.2026: Google AI принимает свой VDS, он быстрее free-нод).
+    """
     changed = []
     for ob in cfg.get("outbounds", []):
         if ob.get("type") == "selector" and tag in (ob.get("outbounds") or []):
+            if ob.get("tag") == "gcp" and any(str(m).startswith("my-") for m in ob.get("outbounds") or []):
+                continue
             ob["default"] = tag
             changed.append(ob.get("tag"))
     return changed

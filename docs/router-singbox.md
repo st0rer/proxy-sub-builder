@@ -120,6 +120,32 @@ cf_usage.sh     */6
 нод: это признак того, что на роутере лежит не тот конфиг, а не того, что ноды мертвы.
 Иначе в публикацию уезжает мусорный список.
 
+## Вердикт Google о стране: gcountry (16.12.2026)
+
+Слабые пробы (`loadCodeAssist=401`, `gemini.google.com/app=200`) страну **не различают**:
+`hyst-12` проходил их, а Google для его выхода отдавал «User location is not supported» —
+по `policies.google.com/terms` Google считал его Ираном, хотя ip-api показывал DE.
+Поэтому в замер добавлен честный оракул — `gcountry`: поле `Country version` со страницы
+`https://policies.google.com/terms?hl=en`, запрошенной через выход ноды (sb-probe `-gemini`,
+geo-замер на роутере). Страны из `GCOUNTRY_BLOCKED` (Russia, Belarus, Iran, North Korea,
+China, Hong Kong, Macau, Cuba, Syria, Yemen, Turkmenistan, Myanmar, Sudan, South Sudan,
+Venezuela, Afghanistan, Libya, Nicaragua) выкидываются из `gcp`/пина, как и `ag=400/403`.
+Hysteria2-ноды ротируют egress-IP (Google-страна у них плавает) → в `gcp` они после
+стабильных vless/anytls. Сторож проверяет текущий `gcp` тем же оракулом и ротирует при провале.
+
+## Отдельная подписка Antigravity
+
+`scripts/make_antigravity.py` (вызывается из `router_refresh.py` после выбора пина) собирает
+файлы только из нод, прошедших Antigravity-гейт: `gemini == ok`, `ag ∈ 200/401/ok`,
+cc не в RU/BY/HK/CN/IR/KP, `gcountry` не в списке стран без Gemini, скорость ≥ 0.2 МБ/с:
+
+- `antigravity.txt` — ссылки отобранных нод (по скорости);
+- `antigravity-sbx.json` — sing-box конфиг только из этих нод (проверен `sing-box check`).
+
+Публикуются `publish_pub.py` в `st0rer/proxy-sub`:
+`https://raw.githubusercontent.com/st0rer/proxy-sub/main/antigravity.txt` и
+`.../antigravity-sbx.json`.
+
 ## Почему своя Cloudflare-нода не спасает
 
 Долгое время считалось, что выход через Cloudflare (AS13335) обходит гео-возражения

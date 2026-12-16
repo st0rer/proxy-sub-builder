@@ -378,15 +378,36 @@ GOOGLE_BAD_SUFFIX = ("google.com.hk", "google.cn", "google.ru", "google.co.ir", 
 
 
 def google_bad(entry):
-    """True, если Google локализует выход ноды в CN/HK/RU/IR или loadCodeAssist дал 400/403."""
+    """True, если Google своим вердиктом сажает выход в страну без Gemini/Antigravity."""
     if not isinstance(entry, dict):
         return False
     if entry.get("google_bad") is True:
         return True
     if str(entry.get("ag") or "") in ("400", "403", "geoblock"):
         return True
+    if gcountry_bad(entry):
+        return True
     host = (entry.get("google_host") or "").strip().lower().rstrip("/")
     return any(host.endswith(b) for b in GOOGLE_BAD_SUFFIX)
+
+
+# Страны, где Gemini/Antigravity недоступны. Вердикт берём у самого Google
+# (gcountry = «Country version» с policies.google.com/terms через выход ноды),
+# а не у ip-api: hyst-12 по ip-api был DE, а Google считал его Iran и отдавал
+# «User location is not supported for the API use».
+GCOUNTRY_BLOCKED = {
+    "russia", "belarus", "iran", "north korea", "china", "hong kong", "macau",
+    "cuba", "syria", "yemen", "turkmenistan", "myanmar", "burma", "sudan",
+    "south sudan", "venezuela", "afghanistan", "libya", "nicaragua",
+}
+
+
+def gcountry_bad(entry):
+    """True, если Google считает страну выхода ноды неподдерживаемой."""
+    if not isinstance(entry, dict):
+        return False
+    gc = (entry.get("gcountry") or "").strip().lower()
+    return bool(gc) and gc in GCOUNTRY_BLOCKED
 
 
 def pick_pin(pin_path, tags):
@@ -565,13 +586,23 @@ def main():
         "alkalimakersuite-pa.googleapis.com", "maker-suite.google.com",
         "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com",
         "aicode.googleapis.com", "deepmind.google", "deepmind.com",
+        "labs.google", "gemini.google", "ai.google", "aistudio.google", "generativeai.google",
     ]
-    # видео-стриминг YouTube: выделенный скоростной пул европейских кэшей GGC
-    # с принудительным сбросом QUIC (UDP 443) на стабильный TCP
+    # видео-стриминг YouTube + Instagram/Meta (быстрый пул): выделенный скоростной
+    # пул европейских кэшей GGC с принудительным сбросом QUIC (UDP 443) на TCP
     VIDEO_DOMAINS = [
         "googlevideo.com", "youtube.com", "ytimg.com", "youtubei.googleapis.com",
         "yt.be", "gvt1.com", "youtu.be", "yt3.ggpht.com", "redirector.googlevideo.com",
         "wide-youtube.l.google.com", "jnn-pa.googleapis.com",
+        "youtube-nocookie.com", "youtubekids.com", "youtube.tv", "youtubegaming.com",
+        "youtubego.com", "youtubefanfest.com", "youtube-ui.l.google.com",
+        "yt-video-upload.l.google.com", "youtube.googleapis.com", "gvt2.com", "gvt3.com",
+        "ggpht.com", "yt3.googleusercontent.com",
+        "instagram.com", "instagram.net", "cdninstagram.com", "cdn-instagram.com", "igcdn.com", "ig.me",
+        "facebook.com", "facebook.net", "facebook.co", "fbcdn.net", "fb.com", "fb.me", "fb.gg",
+        "fb.watch", "fburl.com", "facebookmail.com", "fbsbx.com", "messenger.com", "m.me",
+        "threads.net", "threads.com", "whatsapp.com", "whatsapp.net", "whatsappcdn.net",
+        "cdn.whatsapp.net", "wa.me", "meta.com", "meta.ai", "metanetwork.com",
     ]
     EU_GEO = {"FI", "SE", "EE", "LV", "LT", "DE", "NL", "PL", "FR", "GB", "CZ", "AT"}
     # фоновые опросы устройств и Chrome: через воркер им не нужно, Gemini они не обслуживают,
@@ -636,10 +667,14 @@ def main():
         # gemini=ok: страну и хостера фильтруем отдельно.
         NOT_GCP_CC = {"RU", "BY", "HK", "CN", "IR", "KP"}
         NOT_GCP_HOST = ("m247", "my-fade")
+        _geo_has_gc = any(isinstance(v, dict) and "gcountry" in v for v in geo.values())
         gcp_ag_ok, gcp_fallback = [], []
         for ob in out:
             g = geo.get(key_of(ob), {})
             if g.get("gemini") != "ok":
+                continue
+            # без вердикта Google о стране (gcountry) нода для Antigravity не подтверждена
+            if _geo_has_gc and not (g.get("gcountry") or "").strip():
                 continue
             if (g.get("cc") or "").upper() in NOT_GCP_CC:
                 continue
@@ -659,10 +694,28 @@ def main():
     if not gcp_pool:
         gcp_pool = [t for t in tags if t != "cf"]
 
-    hy_nodes = [t for t in gcp_pool if t.startswith("hyst") and t not in own_tags]
-    other_nodes = [t for t in gcp_pool if not t.startswith("hyst") and t not in own_tags]
-    gcp_sorted = own_tags + hy_nodes + other_nodes
-    gcp_candidates = gcp_sorted[:10]
+    # Пригодные (Gemini+Antigravity-гейт) — по скорости; свои VDS-ноды в конец:
+    # Google AI на IP VDS отвечает «страна не поддерживается».
+    _gcp_key = {ob["tag"]: key_of(ob) for ob in out}
+    _gcp_type = {ob["tag"]: ob.get("type") for ob in out}
+
+    def _gcp_speed(t):
+        try:
+            return float((geo.get(_gcp_key.get(t, ""), {}) or {}).get("speed") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    # Hysteria2-ноды ротируют egress-IP между сессиями: Google-страна у них плавает
+    # (hyst-12: DE/FR/Iran), поэтому в gcp они после стабильных vless/anytls.
+    free_sorted = sorted(
+        [t for t in gcp_pool if t not in own_tags],
+        key=lambda t: (1 if _gcp_type.get(t) == "hysteria2" else 0, -_gcp_speed(t)),
+    )
+    # Свой VDS (own_tags) — ПЕРВЫЙ приоритет для Gemini/Antigravity и всего остального:
+    # быстрый и, как проверено 16.12.2026, Google AI его принимает (страна NL).
+    # Дальше — свободные, прошедшие гейт (стабильные протоколы впереди hysteria2).
+    gcp_sorted = [t for t in own_tags] + free_sorted
+    gcp_candidates = gcp_sorted[:12]
     if not gcp_candidates:
         gcp_candidates = ["direct"]
     elif "auto" not in gcp_candidates:
@@ -670,12 +723,14 @@ def main():
     pin_path = os.environ.get("SINGBOX_PIN", "/etc/sing-box/pinned_node")
     pinned = pick_pin(pin_path, own_tags + tags)
     gcp_safe = [t for t in gcp_candidates if t not in own_tags and t != "auto"]
-    default_gcp = own_tags[0] if own_tags else gcp_candidates[0]
-    if pinned:
-        if pinned in gcp_candidates:
-            default_gcp = pinned
-        elif gcp_safe:
-            default_gcp = gcp_safe[0]
+    if own_tags:
+        default_gcp = own_tags[0]
+    elif pinned and pinned in gcp_candidates:
+        default_gcp = pinned
+    elif gcp_safe:
+        default_gcp = gcp_safe[0]
+    else:
+        default_gcp = gcp_candidates[0]
 
     # Пул для YouTube / видео-стриминга (video):
     # Приоритет: 1) замер скорости (speed_mbps), 2) близость к кэшам Google Video в Европе (EU_GEO),
