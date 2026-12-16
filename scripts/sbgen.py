@@ -12,6 +12,16 @@ import base64, json, os, re, sys, urllib.parse as up
 DEFAULT_EXCLUDE = {"RU"}
 
 
+_KNOWN_FP = {"chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized"}
+
+
+def sanitize_fp(fp, default="chrome"):
+    """uTLS-отпечаток: неизвестные значения (напр. fp=unsafe из чужих ссылок) валят
+    sing-box при старте (unknown uTLS fingerprint) — заменяем на chrome."""
+    fp = (fp or "").strip().lower()
+    return fp if fp in _KNOWN_FP else default
+
+
 def pbr_dest_entries():
     """Домены и IP-сети из таблицы PBR (policy blocked: pbr.blocked.dest_addr) —
     то, что ведётся/подтягивается в PBR для заворота трафика в tun.
@@ -150,6 +160,8 @@ def parse_vless(u):
         if q.get("alpn"):
             tls["alpn"] = q["alpn"].split(",")
         fp = (q.get("fp") or "").strip().lower()
+        if fp and fp not in _KNOWN_FP:
+            fp = "chrome"
         if sec == "reality" and fp in ("", "random", "randomized"):
             fp = "chrome"
         if fp:
@@ -250,7 +262,7 @@ def parse_trojan(u):
     ob = {"type": "trojan", "server": p.hostname, "server_port": p.port,
           "password": up.unquote(p.username or "")}
     tls = {"enabled": True,
-           "utls": {"enabled": True, "fingerprint": q.get("fp") or "chrome"}}
+           "utls": {"enabled": True, "fingerprint": sanitize_fp(q.get("fp"))}}
     if q.get("sni"):
         tls["server_name"] = q["sni"]
     if q.get("allowInsecure") in ("1", "true") or q.get("insecure") in ("1", "true"):
@@ -278,7 +290,7 @@ def parse_anytls(u):
           "idle_session_timeout": "30s",
           "min_idle_session": 0 if os.environ.get("SINGBOX_MOBILE") == "1" else int(os.environ.get("ANYTLS_MIN_IDLE", "1"))}
     tls = {"enabled": True,
-           "utls": {"enabled": True, "fingerprint": q.get("fp") or "chrome"}}
+           "utls": {"enabled": True, "fingerprint": sanitize_fp(q.get("fp"))}}
     if q.get("sni"):
         tls["server_name"] = q["sni"]
     if q.get("allowInsecure") in ("1", "true") or q.get("insecure") in ("1", "true"):
