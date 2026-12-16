@@ -723,10 +723,14 @@ def main():
     pin_path = os.environ.get("SINGBOX_PIN", "/etc/sing-box/pinned_node")
     pinned = pick_pin(pin_path, own_tags + tags)
     gcp_safe = [t for t in gcp_candidates if t not in own_tags and t != "auto"]
-    if own_tags:
-        default_gcp = own_tags[0]
-    elif pinned and pinned in gcp_candidates:
-        default_gcp = pinned
+    # Дефолты селекторов не должны указывать на свой VDS/пин: при рестарте
+    # sing-box (OOM/procd respawn) селекторы сбрасываются на default из конфига,
+    # и если VDS в этот момент недоступен — Gemini/Antigravity/YouTube уходят
+    # в мёртвый туннель до ручного вмешательства. Дефолт "auto" (free_sorted,
+    # т.е. только gemini-ok + gcountry-годные) работает всегда; когда туннель
+    # жив, watchdog поднимет my-wireguard на все селекторы за ~30-40 с.
+    if "auto" in gcp_candidates:
+        default_gcp = "auto"
     elif gcp_safe:
         default_gcp = gcp_safe[0]
     else:
@@ -744,7 +748,13 @@ def main():
         is_fast_proto = 1 if ob["type"] in ("vless", "hysteria2") else 0
         return (speed, is_eu, is_fast_proto)
 
-    video_sorted = sorted(out, key=video_rank, reverse=True)
+    # Для видео — ТОЛЬКО ноды, прошедшие гейт страны/gemini (тот же gcp_pool):
+    # раньше в video-auto попадали RU/HK/google_bad, и YouTube шёл через
+    # российский выход (Google видел страну Russia).
+    _vp = set(gcp_pool)
+    _vpool = [ob for ob in out if ob["tag"] in _vp and ob["tag"] not in ["cf"] + own_tags] \
+             or [ob for ob in out if ob["tag"] not in ["cf"] + own_tags]
+    video_sorted = sorted(_vpool, key=video_rank, reverse=True)
     video_candidates = [ob["tag"] for ob in video_sorted[:8] if ob["tag"] not in ["cf"] + own_tags]
     if not video_candidates:
         video_candidates = [t for t in tags[:8] if t not in ["cf"] + own_tags]
@@ -782,13 +792,12 @@ def main():
              "interrupt_exist_connections": False},
             {"type": "selector", "tag": "video",
              "outbounds": own_tags + ["video-auto"] + video_candidates,
-             "default": pinned if pinned in (own_tags + ["video-auto"] + video_candidates)
-             else (own_tags[0] if own_tags else "video-auto")},
+             "default": "video-auto"},
             {"type": "selector", "tag": "gcp",
              "outbounds": gcp_candidates,
              "default": default_gcp},
             {"type": "selector", "tag": "proxy", "outbounds": proxy_outbounds,
-             "default": pinned if pinned else (own_tags[0] if own_tags else "auto")},
+             "default": "auto"},
             {"type": "direct", "tag": "direct"},
         ],
         "route": {
