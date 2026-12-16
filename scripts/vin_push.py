@@ -115,7 +115,7 @@ def main():
         c["outbounds"] = [o for o in c.get("outbounds", []) if o.get("tag") != "my-wireguard"]
     # стартовые селекторы = рабочий urltest-режим (пин здесь не проверяется с роутера,
     # а мёртвый pin в default = «нет выхода» сразу после рестарта)
-    prefs = {"proxy": "auto", "gcp": "auto", "video": "video-auto"}
+    prefs = {"proxy": "auto", "gcp": "auto", "video": "video-auto", "media": "video-auto"}
     for o in c.get("outbounds", []):
         if o.get("type") == "selector":
             mem = o.get("outbounds") or []
@@ -123,6 +123,13 @@ def main():
             if want and want in mem:
                 o["default"] = want
     json.dump(c, open(cfg, "w", encoding="utf-8"), ensure_ascii=False, indent=4)
+    # публичная копия без секретов (endpoints=[]) — запасной fallback для роутера с GitHub
+    try:
+        pub = os.path.join(HOME, "vpn_results", "sub-yota", "vin-sbx.json")
+        os.makedirs(os.path.dirname(pub), exist_ok=True)
+        json.dump(c, open(pub, "w", encoding="utf-8"), ensure_ascii=False, indent=4)
+    except Exception as e:
+        log("не смог сохранить публичную копию vin-sbx.json: %s" % e)
 
     r = sh([SINGBOX, "check", "-c", cfg])
     if r.returncode != 0:

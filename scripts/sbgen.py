@@ -671,6 +671,10 @@ def main():
         gcp_ag_ok, gcp_fallback = [], []
         for ob in out:
             g = geo.get(key_of(ob), {})
+            # Hysteria2 ротирует egress-IP между сессиями (страна «плавает»: FR/DE/IR)
+            # → Gemini/Antigravity получают «User location is not supported». В gcp/auto не берём.
+            if ob.get("type") == "hysteria2":
+                continue
             if g.get("gemini") != "ok":
                 continue
             # без вердикта Google о стране (gcountry) нода для Antigravity не подтверждена
