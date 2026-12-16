@@ -38,6 +38,7 @@ PARSERS = {
     "vmess": sbgen.parse_vmess,
 }
 NOT_GCP_CC = {"RU", "BY", "HK", "CN", "IR", "KP"}
+PRIVATE_HOST_PARTS = ("antonstorer",)
 MIN_SPEED = 0.2
 
 
@@ -85,6 +86,9 @@ def main():
             line = line.strip()
             if "://" not in line:
                 continue
+            # личные домены (собственный CF-воркер) не публикуем в подписках
+            if any(h in line.lower() for h in PRIVATE_HOST_PARTS):
+                continue
             scheme = line.split("://", 1)[0].lower()
             fn = PARSERS.get(scheme)
             if fn is None:
@@ -126,7 +130,9 @@ def main():
     src = os.path.join(tmp, "links.txt")
     open(src, "w", encoding="utf-8").write("\n".join(links) + "\n")
     env = {**os.environ, "SINGBOX_SOURCE": src, "SINGBOX_CONFIG": sbx_path,
-           "SINGBOX_MODE": "socks", "SINGBOX_NO_OWN": "1"}
+           "SINGBOX_MODE": "socks", "SINGBOX_NO_OWN": "1",
+           # без собственного CF-воркера: его домен личный и в публичную подписку не идёт
+           "SINGBOX_CF_NODE": "/nonexistent/cf_node.json"}
     r = subprocess.run([sys.executable, sbgen.__file__, "--geo", args.geo,
                         "--strict", "--require-gemini"], env=env,
                        capture_output=True, text=True)
