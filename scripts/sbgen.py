@@ -793,6 +793,9 @@ def main():
             {"type": "selector", "tag": "video",
              "outbounds": own_tags + ["video-auto"] + video_candidates,
              "default": "video-auto"},
+            {"type": "selector", "tag": "media",
+             "outbounds": own_tags + ["video-auto"] + video_candidates,
+             "default": "video-auto"},
             {"type": "selector", "tag": "gcp",
              "outbounds": gcp_candidates,
              "default": default_gcp},
@@ -816,7 +819,7 @@ def main():
                 {"ip_is_private": True, "outbound": "direct"},
                 {"domain_suffix": [".ru", ".su", ".xn--p1ai", ".local"], "outbound": "direct"},
                 *([] if os.environ.get("SINGBOX_BENCH") == "1" else [
-                    {"domain_suffix": VIDEO_DOMAINS, "outbound": "video"},
+                    {"domain_suffix": VIDEO_DOMAINS, "outbound": "media"},
                     {"domain_suffix": GCP_BYPASS, "outbound": "proxy"},
                     {"domain_suffix": GCP_DOMAINS, "outbound": "gcp"},
                     *([{"ip_cidr": pbr_cidrs, "outbound": "gcp"}] if pbr_cidrs else []),
