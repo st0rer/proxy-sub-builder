@@ -147,7 +147,7 @@ def main():
         "inbounds": [
             {"type": "redirect", "tag": "redirect-in", "listen": "0.0.0.0", "listen_port": 12345},
             {"type": "socks", "tag": "socks-in", "listen": "192.168.1.1", "listen_port": 10808},
-            {"type": "socks", "tag": "wgprobe", "listen": "127.0.0.1", "listen_port": 10809},
+            *([{"type": "socks", "tag": "wgprobe", "listen": "127.0.0.1", "listen_port": 10809}] if endpoints else []),
         ],
         "endpoints": endpoints,
         "outbounds": out + [
@@ -173,7 +173,7 @@ def main():
         ],
         "route": {
             "rules": [
-                {"inbound": ["wgprobe"], "outbound": "my-wireguard"},
+                *([{"inbound": ["wgprobe"], "outbound": "my-wireguard"}] if endpoints else []),
                 {"inbound": ["socks-in", "redirect-in"], "action": "sniff"},
                 {"protocol": "dns", "action": "hijack-dns"},
                 {"network": "udp", "port": 443, "action": "reject", "method": "default"},
@@ -210,6 +210,20 @@ def main():
     }
     outp = os.path.join(SUB, "sbx.json")
     json.dump(cfg, open(outp, "w"), indent=1, ensure_ascii=False)
+    # отдельный конфиг для второго Keenetic-клиента: свой WG-ключ и IPv6-endpoint VDS
+    # (IPv4-адрес VDS у него режется DPI — ходит только по IPv6)
+    art_p = os.path.join(SEC, "keenetic_wg_endpoint.json")
+    if os.path.exists(art_p):
+        art = json.load(open(art_p))
+        cfg2 = dict(cfg)
+        cfg2["endpoints"] = [art]
+        # wgprobe нужен только в keenetic-варианте (проверка WG-туннеля с роутера)
+        cfg2["inbounds"] = list(cfg["inbounds"]) + [
+            {"type": "socks", "tag": "wgprobe", "listen": "127.0.0.1", "listen_port": 10809}]
+        cfg2["route"] = dict(cfg["route"])
+        cfg2["route"]["rules"] = [{"inbound": ["wgprobe"], "outbound": "my-wireguard"}] + list(cfg["route"]["rules"])
+        json.dump(cfg2, open(os.path.join(SUB, "keenetic-sbx.json"), "w"), indent=1, ensure_ascii=False)
+        print("keenetic-sbx.json: отдельный endpoint", art.get("address"), "->", (art.get("peers") or [{}])[0].get("address"))
     print(f"sbx.json: {len(out)} нод (пропущено {skipped}) -> {outp}")
     print(f"urltest auto: {len(auto_nodes)} нод (gemini-ok {len(tags_ok)} из {len(tags)}), auto-all: {'да' if has_all else 'нет'}, fast(media): {len(media_nodes) if has_media else 'нет'}")
     print("по транспорту:", dict(cnt))
