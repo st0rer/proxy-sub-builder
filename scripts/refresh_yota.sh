@@ -42,7 +42,7 @@ build_xray() {
 {
   echo "=== $(date -Is) start yota ==="
   # жива ли малинка по Zerotier; если прямой ZT пропал — прыжок через Comfast
-  # (alias pi-comfast в ~/.ssh/config: ProxyJump root@10.242.160.153 -> 192.168.1.98)
+  # (alias pi-comfast в ~/.ssh/config: ProxyJump через промежуточный узел)
   if ! timeout 12 sshpass -p "${PI_PASS:?не задан PI_PASS}" ssh -o StrictHostKeyChecking=no \
         -o PubkeyAuthentication=no -o ConnectTimeout=8 $PI_HOST true 2>/dev/null; then
     if [ "$PI_HOST" != "root@pi-comfast" ] && { timeout 25 sshpass -p "${PI_PASS:?}" ssh -o StrictHostKeyChecking=no \

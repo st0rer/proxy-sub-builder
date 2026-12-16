@@ -751,7 +751,10 @@ def main():
     if not video_candidates:
         video_candidates = ["direct"]
 
-    auto_outbounds = tags if tags else ["direct"]
+    # auto (urltest) = только ноды, прошедшие гейт Gemini+Antigravity (gcountry):
+    # gcp в Tier3/авторежиме уходит в auto — там не должно быть нод с «не той» страной
+    # Google (Iran/Russia), иначе снова «страна не поддерживается». Нет гейта — все tags.
+    auto_outbounds = free_sorted if free_sorted else (tags if tags else ["direct"])
     proxy_outbounds = own_tags + ["auto"] + [t for t in tags if t not in own_tags]
 
     cfg = {
