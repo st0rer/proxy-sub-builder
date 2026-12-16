@@ -142,6 +142,26 @@ def collect_extra_candidates(
     return extra[:max_extra]
 
 
+def fetch_pbr_dest(dst=None):
+    """Таблица PBR (policy blocked) с роутера Тургенева: `uci -q get pbr.blocked.dest_addr`.
+    Кладём в файл — sbgen добавит её домены/IP-сети в gcp-правила (env SINGBOX_PBR_DEST_FILE).
+    Роутер доступен по ssh root@192.168.1.1 (ключ). Не получилось — не критично."""
+    dst = dst or os.path.join(OUT_DIR, "pbr_dest.txt")
+    try:
+        r = sh(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
+                "root@192.168.1.1", "uci -q get pbr.blocked.dest_addr"])
+    except Exception as exc:
+        log(f"PBR-таблица не получена: {exc}")
+        return ""
+    if r.returncode != 0 or not (r.stdout or "").strip():
+        log(f"PBR-таблица не получена (rc={r.returncode}) — sbgen без неё")
+        return ""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    open(dst, "w", encoding="utf-8").write(r.stdout.strip() + "\n")
+    log(f"PBR-таблица с роутера: {len(r.stdout.split())} записей -> {dst}")
+    return dst
+
+
 def fetch_nodes(dst):
     # Сначала берём свежий локальный файл N100 (не зависим от кратковременного обрыва GitHub)
     if os.path.exists(LOCAL_NODES) and os.path.getsize(LOCAL_NODES) > 0:
@@ -171,6 +191,7 @@ def main():
     args = ap.parse_args()
 
     os.makedirs(args.publish_dir, exist_ok=True)
+    pbr_file = fetch_pbr_dest()
     tmp = tempfile.mkdtemp(prefix="rr_")
     src = os.path.join(tmp, "nodes.txt")
     full = os.path.join(tmp, "config.full.json")
@@ -190,6 +211,8 @@ def main():
 
     env = {**os.environ, "SINGBOX_SOURCE": src, "SINGBOX_CONFIG": full,
            "SINGBOX_MODE": "socks", "SINGBOX_NO_OWN": "1", "SINGBOX_BENCH": "1"}
+    if pbr_file:
+        env["SINGBOX_PBR_DEST_FILE"] = pbr_file
     r = sh([sys.executable, SBGEN], env=env)
     if r.returncode != 0:
         log(f"ОШИБКА: sbgen (полный конфиг): {r.stderr.strip()[:300]}")
@@ -261,6 +284,8 @@ def main():
         pass
 
     env2 = {**os.environ, "SINGBOX_SOURCE": src, "SINGBOX_CONFIG": filt}
+    if pbr_file:
+        env2["SINGBOX_PBR_DEST_FILE"] = pbr_file
     if os.path.exists(OWN_NODES):
         env2["SINGBOX_OWN_NODES"] = OWN_NODES
 
