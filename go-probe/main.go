@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -53,6 +54,7 @@ type ProbeResult struct {
 	CC            string  `json:"cc,omitempty"`
 	Gemini        string  `json:"gemini,omitempty"`
 	AG            string  `json:"ag,omitempty"`
+	GCountry      string  `json:"gcountry,omitempty"`
 	YtMs          int     `json:"yt_ms,omitempty"`
 	TgOK          bool    `json:"tg_ok,omitempty"`
 	RtOK          bool    `json:"rt_ok,omitempty"`
@@ -462,6 +464,53 @@ func checkGeminiAndAG(ctx context.Context, client *http.Client, timeout time.Dur
 	return fmt.Sprintf("http-%d", gresp.StatusCode), ag
 }
 
+// checkGoogleCountry — честный оракул страны egress по версии Google.
+// policies.google.com/terms отдаёт "Country version: <страна>" по IP клиента.
+// Слабые пробы (loadCodeAssist=401, gemini.google.com/app=200) страну НЕ различают:
+// hyst-12 (ip-api: DE) получал от Google "Iran" -> «User location is not supported».
+func checkGoogleCountry(ctx context.Context, base *http.Client, timeout time.Duration) string {
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	hc := &http.Client{Transport: base.Transport, Timeout: timeout}
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, "https://policies.google.com/terms?hl=en", nil)
+	if err != nil {
+		return ""
+	}
+	setBrowserHeaders(req)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return ""
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return ""
+	}
+	s := string(body)
+	i := strings.Index(s, "Country version")
+	if i < 0 {
+		return ""
+	}
+	rest := s[i:]
+	j := strings.IndexByte(rest, '>')
+	if j < 0 {
+		return ""
+	}
+	rest = rest[j+1:]
+	k := strings.IndexByte(rest, '<')
+	if k < 0 {
+		return ""
+	}
+	v := strings.TrimSpace(html.UnescapeString(rest[:k]))
+	if v == "" || strings.Contains(v, "Country") || len(v) > 60 {
+		return ""
+	}
+	return v
+}
+
 func isTLSValidationErr(err error) bool {
 	if err == nil {
 		return false
@@ -749,6 +798,7 @@ func main() {
 							gem, ag := checkGeminiAndAG(baseCtx, client, passTmo+2*time.Second)
 							results[i].Gemini = gem
 							results[i].AG = ag
+							results[i].GCountry = checkGoogleCountry(baseCtx, client, passTmo+2*time.Second)
 						}()
 					}
 					if *tlsCheck {

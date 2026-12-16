@@ -15,7 +15,9 @@ SUB = os.path.join(paths.OUT, "sub")
 STATE = os.path.join(paths.SECRETS, "pub_target.json")
 FILES = ["v2ray.txt", "clash.yaml", "nodes.txt", "hy2.txt", "hy2_nodes.txt",
          "vless.txt", "vless_nodes.txt", "reality.txt", "reality_nodes.txt",
-         "ss.txt", "ss_nodes.txt", "singbox.json", "index.json"]
+         "ss.txt", "ss_nodes.txt", "singbox.json", "index.json",
+         # отдельная подписка: только ноды, прошедшие Google-гейт Gemini/Antigravity
+         "antigravity.txt", "antigravity-sbx.json"]
 
 
 GH_TOKEN_FILE = os.path.join(paths.SECRETS, "gh_token")

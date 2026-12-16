@@ -37,6 +37,13 @@ URL_NODES = "https://raw.githubusercontent.com/st0rer/proxy-sub/main/nodes.txt"
 URL_V2RAY = "https://raw.githubusercontent.com/st0rer/proxy-sub/main/v2ray.txt"
 URL_RELIABLE = "https://raw.githubusercontent.com/st0rer/proxy-sub/main/reliable.txt"
 
+# Страны, где Gemini/Antigravity недоступны по вердикту Google (gcountry).
+GCOUNTRY_BLOCKED = {
+    "russia", "belarus", "iran", "north korea", "china", "hong kong", "macau",
+    "cuba", "syria", "yemen", "turkmenistan", "myanmar", "burma", "sudan",
+    "south sudan", "venezuela", "afghanistan", "libya", "nicaragua",
+}
+
 
 def log(msg):
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [router_refresh] {msg}", flush=True)
@@ -272,7 +279,9 @@ def main():
             "speed_measured": bool(res.get("speed_measured", False)),
             "yt_ms": int(res.get("yt_ms") or 0),
             "google_host": "",
-            "google_bad": (res.get("gemini") == "geoblock"),
+            "gcountry": (res.get("gcountry") or "").strip(),
+            "google_bad": (res.get("gemini") == "geoblock"
+                           or (res.get("gcountry") or "").strip().lower() in GCOUNTRY_BLOCKED),
         }
         if res.get("alive"):
             alive += 1
@@ -398,15 +407,17 @@ def main():
                     g = geo.get(node_key(ob), {})
                     if str(g.get("cc") or "").upper() in NOT_GCP_CC:
                         continue
+                    if (g.get("gcountry") or "").strip().lower() in GCOUNTRY_BLOCKED:
+                        continue
                     try:
                         sp = float(g.get("speed") or 0)
                     except (TypeError, ValueError):
                         sp = 0.0
                     if sp < args.min_speed:
                         continue
-                    # gemini == "ok" (200) вперёд; "sorry" (анти-абуз капча Google)
-                    # и прочие — только если ok-нод не хватает
-                    ok_rank = 1 if g.get("gemini") == "ok" else 0
+                    # gemini == "ok" + подтверждённый gcountry вперёд; "sorry"/прочие — в конце
+                    ok_rank = 2 if (g.get("gemini") == "ok" and (g.get("gcountry") or "").strip()) \
+                        else (1 if g.get("gemini") == "ok" else 0)
                     cand.append((ok_rank, sp, t))
                 cand.sort(reverse=True)
                 add = [t for _, _, t in cand[:3 - len(good)]]
@@ -442,6 +453,17 @@ def main():
     r = sh([sys.executable, PICK_PIN, "--geo", geo_p, "--config", filt,
             "--pin-file", pin_file])
     log((r.stdout or r.stderr).strip()[:300])
+
+    # --- отдельная Antigravity-подписка: только ноды, у которых Google-страна ок ---
+    ag_script = os.path.join(SCRIPTS, "make_antigravity.py")
+    ag_out = os.path.join(HOME, "vpn_results", "sub")
+    if os.path.exists(ag_script):
+        ra = sh([sys.executable, ag_script, "--geo", geo_p, "--source", src,
+                 "--out-dir", ag_out])
+        for ln in ((ra.stdout or "") + "\n" + (ra.stderr or "")).strip().splitlines()[-4:]:
+            log(f"antigravity: {ln}")
+    else:
+        log("make_antigravity.py не найден — antigravity-файл не собран")
 
     pub = json.load(open(filt, encoding="utf-8"))
     groups = {o["tag"]: o.get("default") for o in pub.get("outbounds", [])
