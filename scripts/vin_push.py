@@ -115,7 +115,10 @@ def main():
         c["outbounds"] = [o for o in c.get("outbounds", []) if o.get("tag") != "my-wireguard"]
     # стартовые селекторы = рабочий urltest-режим (пин здесь не проверяется с роутера,
     # а мёртвый pin в default = «нет выхода» сразу после рестарта)
-    prefs = {"proxy": "auto", "gcp": "auto", "video": "video-auto", "media": "video-auto"}
+    _gdef = next((o.get("default") for o in c["outbounds"] if o.get("tag") == "gcp" and o.get("type") == "selector"), None)
+    prefs = {"proxy": "auto", "video": "video-auto", "media": "video-auto"}
+    if _gdef:
+        prefs["gcp"] = _gdef
     for o in c.get("outbounds", []):
         if o.get("type") == "selector":
             mem = o.get("outbounds") or []
