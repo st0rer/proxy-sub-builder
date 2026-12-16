@@ -991,10 +991,11 @@ def build_config(links):
     return "\n".join(out) + "\n", nodes, list(zip(proxies, nodes))
 
 
-# sing-box не умеет ssr/juicity; xhttp раньше тоже пропускали — теперь у него есть поддержка
-# в sing-box-lx (sb-probe-lx, тег with_xhttp), поэтому xhttp-ноды проверяем наравне с ws.
+# sing-box не умеет ssr/juicity. XHTTP есть только в sing-box-lx: N100 sb-probe уже lx,
+# но на малине до замены бинаря старый sb-probe — поэтому xhttp включаем флагом
+# SB_ALLOW_XHTTP=1 ТОЛЬКО после обновления малины (иначе старый пробер не распарсит транспорт).
 SB_SKIP_TYPES = {"ssr", "juicity"}
-SB_SKIP_NETS = {"kcp", "mkcp"}
+SB_SKIP_NETS = {"kcp", "mkcp"} if os.environ.get("SB_ALLOW_XHTTP", "0") == "1" else {"xhttp", "splithttp", "kcp", "mkcp"}
 
 
 def build_sb_config(pairs):
