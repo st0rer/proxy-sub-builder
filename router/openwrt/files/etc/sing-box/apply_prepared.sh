@@ -16,7 +16,7 @@ TARGET="/etc/sing-box/config.json"
 PIN_FILE="/etc/sing-box/pinned_node"
 APPLIED_FILE="/etc/sing-box/applied_at"
 CLASH="http://127.0.0.1:9090"
-MAX_AGE_MIN=1560   # 26 часов: если N100 не отдал свежий конфиг, меряем сами
+MAX_AGE_MIN=200    # 3ч20м: refresh N100 идёт каждые 3ч; старый prepared не применяем — остаёмся на текущем (watchdog)
 FORCE=0
 [ "${1:-}" = "--force" ] && FORCE=1
 
@@ -44,7 +44,16 @@ put_gcp_auto() {
     _code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X PUT -H "Content-Type: application/json" \
         -d '{"name":"gcp-auto"}' "$CLASH/proxies/gcp" 2>/dev/null)
     case "$_code" in 200|204) return 0;; esac
-    put_sel gcp auto
+    # gcp в urltest auto НЕЛЬЗЯ: там ноды без gemini-гейта -> «страна не
+    # поддерживается». Пробуем пин, иначе оставляем как есть (дефолт конфига = пин).
+    _p=$(cat "$PIN_FILE" 2>/dev/null)
+    if [ -n "$_p" ] && [ "$_p" != "auto" ]; then
+        _c2=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X PUT -H "Content-Type: application/json" \
+            -d "{\"name\":\"$_p\"}" "$CLASH/proxies/gcp" 2>/dev/null)
+        case "$_c2" in 200|204) log "gcp-auto нет -> gcp на пин $_p"; return 0;; esac
+    fi
+    log "gcp-auto нет, пин недоступен — gcp оставляю как есть (не auto)"
+    return 1
 }
 to_urltest() {
     put_sel proxy auto; put_gcp_auto; put_sel video video-auto
@@ -69,6 +78,7 @@ log "применяю конфиг с N100 ($(wc -c < "$PCFG") байт, prepare
 /etc/init.d/singbox-watchdog stop >/dev/null 2>&1 || true
 cp "$TARGET" "$TARGET.bak-apply" 2>/dev/null || true
 cp "$PCFG" "$TARGET" && sync
+cp "$PIN_FILE" "$TARGET.bak-pin" 2>/dev/null || true
 [ -s "$PPIN" ] && cp "$PPIN" "$PIN_FILE"
 
 /etc/init.d/sing-box restart >/dev/null 2>&1
@@ -79,11 +89,16 @@ for _ in $(seq 1 20); do
 done
 ip route replace default dev sb0 table pbr_sbtun 2>/dev/null || true
 
+rollback_prev() {
+    cp "$TARGET.bak-apply" "$TARGET" 2>/dev/null && sync
+    [ -f "$TARGET.bak-pin" ] && cp "$TARGET.bak-pin" "$PIN_FILE" 2>/dev/null || true
+    /etc/init.d/sing-box restart >/dev/null 2>&1
+    for _i in $(seq 1 15); do curl -sf -m 2 "$CLASH/proxies" >/dev/null 2>&1 && break; sleep 1; done
+    /etc/init.d/singbox-watchdog start >/dev/null 2>&1 || true
+}
 if [ "$OK" -ne 1 ]; then
     log "ОШИБКА: sing-box не поднялся — откат на прежний конфиг"
-    cp "$TARGET.bak-apply" "$TARGET" 2>/dev/null && sync
-    /etc/init.d/sing-box restart >/dev/null 2>&1
-    /etc/init.d/singbox-watchdog start >/dev/null 2>&1 || true
+    rollback_prev
     exit 1
 fi
 
@@ -107,29 +122,10 @@ if [ -n "$OWN" ]; then
         my-hysteria2) _sport=1082 ;;
         *) _sport=1080 ;;
     esac
-    _ag=$(curl -4 -s -m 8 --socks5 "127.0.0.1:$_sport" -X POST \
-          -H "Content-Type: application/json" -d '{}' -o /dev/null -w "%{http_code}" \
-          https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist 2>/dev/null)
-    case "$_ag" in
-        400|403|000|"")
-            if [ -n "$PIN" ] && [ "$PIN" != "auto" ] && [ "$PIN" != "$OWN" ]; then
-                _dp=$(pin_delay "$PIN")
-                if [ -n "$_dp" ] && [ "$_dp" -gt 0 ] && [ "$_dp" -le 2500 ]; then
-                    put_sel gcp "$PIN"
-                    log "свой узел ag=$_ag -> gcp переведён на проверенный пин $PIN (${_dp}ms)"
-                else
-                    put_gcp_auto
-                    log "свой узел ag=$_ag, пин $PIN недоступен -> gcp остаётся на gcp-auto"
-                fi
-            else
-                put_gcp_auto
-                log "свой узел ag=$_ag -> gcp остаётся на free-пуле"
-            fi
-            ;;
-        *) put_sel gcp "$OWN"; log "свой узел ag=$_ag -> gcp на $OWN" ;;
-    esac
-    echo "$OWN" > "$PIN_FILE"
-    log "свой узел жив -> селекторы на $OWN (пин из подписки не используется)"
+    # Свой VDS приоритетен для ВСЕГО, включая gcp (Gemini/Antigravity):
+    # 16.12.2026 подтверждено — Google AI его принимает (страна NL), и он быстрый.
+    put_sel gcp "$OWN"
+    log "свой узел жив -> gcp/proxy/video на $OWN"
 elif [ -z "$PIN" ] || [ "$PIN" = "auto" ]; then
     to_urltest
     log "селекторы: urltest (auto/gcp-auto/video-auto)"
@@ -150,6 +146,19 @@ else
     fi
 fi
 
+# Health-check: трафик реально пошёл через новый конфиг? (socks-in 127.0.0.1:1080)
+HEALTH=0; _hc=000
+for _i in 1 2 3 4 5 6 7 8 9 10; do
+    _hc=$(curl -s -m 6 -o /dev/null -w '%{http_code}' --socks5-hostname 127.0.0.1:1080 https://www.gstatic.com/generate_204 2>/dev/null)
+    [ "$_hc" = "204" ] && { HEALTH=1; break; }
+    sleep 3
+done
+if [ "$HEALTH" -ne 1 ]; then
+    log "ОШИБКА: новый конфиг не повёз трафик (gstatic=$_hc) — откат на прежний конфиг"
+    rollback_prev
+    exit 1
+fi
+log "health-check OK: gstatic 204"
 [ -n "$P_AT" ] && printf '%s
 ' "$P_AT" > "$APPLIED_FILE"
 /etc/init.d/singbox-watchdog start >/dev/null 2>&1 || true

@@ -668,7 +668,7 @@ def main():
         NOT_GCP_CC = {"RU", "BY", "HK", "CN", "IR", "KP"}
         NOT_GCP_HOST = ("m247", "my-fade")
         _geo_has_gc = any(isinstance(v, dict) and "gcountry" in v for v in geo.values())
-        gcp_ag_ok, gcp_fallback = [], []
+        gcp_ag_ok, gcp_fallback, gcp_soft = [], [], []
         for ob in out:
             g = geo.get(key_of(ob), {})
             # Hysteria2 ротирует egress-IP между сессиями (страна «плавает»: FR/DE/IR)
@@ -676,9 +676,6 @@ def main():
             if ob.get("type") == "hysteria2":
                 continue
             if g.get("gemini") != "ok":
-                continue
-            # без вердикта Google о стране (gcountry) нода для Antigravity не подтверждена
-            if _geo_has_gc and not (g.get("gcountry") or "").strip():
                 continue
             if (g.get("cc") or "").upper() in NOT_GCP_CC:
                 continue
@@ -690,11 +687,27 @@ def main():
             if google_bad(g):
                 dropped["google"] = dropped.get("google", 0) + 1
                 continue
+            if _geo_has_gc and not (g.get("gcountry") or "").strip():
+                # страна Google не подтверждена (таймаут страницы), но gemini=ok и cc безопасный:
+                # только в мягкий резерв — чтобы auto не оставался с одной нодой
+                gcp_soft.append(ob["tag"])
+                continue
             if str(g.get("ag") or "") in ("200", "401", "ok"):
                 gcp_ag_ok.append(ob["tag"])
             else:
                 gcp_fallback.append(ob["tag"])
-        gcp_pool = gcp_ag_ok or gcp_fallback
+        # Пул: строгие (страна+Antigravity подтверждены) → резерв (ag не 200/401) → мягкие.
+        # Если строгих < 6, добираем до 6: одна нода в auto = единственная точка отказа
+        # (17.12: apply_prepared применил конфиг с пулом из 1 мёртвой ноды → таймауты).
+        gcp_pool = list(gcp_ag_ok)
+        if len(gcp_pool) < 6:
+            for t in gcp_fallback + gcp_soft:
+                if t not in gcp_pool:
+                    gcp_pool.append(t)
+                if len(gcp_pool) >= 6:
+                    break
+        if not gcp_pool:
+            gcp_pool = gcp_ag_ok or gcp_fallback or gcp_soft
     if not gcp_pool:
         gcp_pool = [t for t in tags if t != "cf"]
 
