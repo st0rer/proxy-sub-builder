@@ -157,6 +157,11 @@ SOURCES = {
     "nyeinkoko_vl":     "nyeinkokoaung404/V2ray-Configs/main/Splitted-By-Protocol/vless.txt",
     "ermaozi_v2":       "ermaozi/get_subscribe/main/subscribe/v2ray.txt",
     "ermaozi_clash":    "https://raw.githubusercontent.com/ermaozi/get_subscribe/main/subscribe/clash.yml",
+    # Clash-подписки (YAML), найдены/проверены 17.12.2026: anaer — 2446 ссылок (2264 новых хоста),
+    # chengaopan — 230, ripaojiedian — 19 (anytls); остальные «clash»-репо оказались битыми/не-YAML.
+    "anaer_clash":      "https://raw.githubusercontent.com/anaer/Sub/main/clash.yaml",
+    "chengaopan_clash": "https://raw.githubusercontent.com/chengaopan/AutoMergePublicNodes/master/list.yml",
+    "ripaojiedian_clash":"https://raw.githubusercontent.com/ripaojiedian/freenode/main/clash",
     # Свежие проверенные компактные фиды (декабрь 2026: AnyTLS, RU mobile WL, pre-verified)
     "radikal_top100":     "0xRadikal/Free-v2ray-Configs/main/top100.txt",
     "fastnodes_verified": "rtwo2/FastNodes/outputs/sub/verified.txt",
