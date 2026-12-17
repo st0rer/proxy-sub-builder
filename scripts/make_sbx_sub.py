@@ -235,46 +235,37 @@ def main():
     }
     outp = os.path.join(SUB, "sbx.json")
     json.dump(cfg, open(outp, "w"), indent=1, ensure_ascii=False)
-    # отдельный конфиг для второго Keenetic-клиента: свой WG-ключ и IPv6-endpoint VDS
-    # (IPv4-адрес VDS у него режется DPI — ходит только по IPv6)
-    art_p = os.path.join(SEC, "keenetic_wg_endpoint.json")
-    if os.path.exists(art_p):
-        art = json.load(open(art_p))
-        cfg2 = dict(cfg)
-        cfg2["endpoints"] = [art]
-        # wgprobe нужен только в keenetic-варианте (проверка WG-туннеля с роутера)
-        cfg2["inbounds"] = list(cfg["inbounds"]) + [
-            {"type": "socks", "tag": "wgprobe", "listen": "127.0.0.1", "listen_port": 10809}]
-        cfg2["route"] = dict(cfg["route"])
-        cfg2["route"]["rules"] = [{"inbound": ["wgprobe"], "outbound": "my-wireguard"}] + list(cfg["route"]["rules"])
-        # Приватная «пробивная» xhttp-нода: ТОЛЬКО в keenetic-варианте (доставка по ZT-ssh через
-        # keenetic_push.py); в публичный sbx.json/yota-sbx.json она не попадает.
-        xtag = None
-        sec_p = os.path.join(SEC, "extra_node.json")
-        xnode = None
-        if os.path.exists(sec_p):
-            try:
-                xnode = json.load(open(sec_p))
-                xtag = xnode.get("tag")
-            except Exception as e:
-                print("extra_node.json не прочитан:", e)
-        if xtag:
-            cfg2["inbounds"] = list(cfg2["inbounds"]) + [
-                {"type": "socks", "tag": "xprobe", "listen": "127.0.0.1", "listen_port": 10810}]
-            cfg2["route"]["rules"] = [{"inbound": ["xprobe"], "outbound": xtag}] + list(cfg2["route"]["rules"])
-        _outs2 = []
-        for _o in list(cfg2.get("outbounds", [])) + ([xnode] if xtag else []):
-            _o = dict(_o)
-            if _o.get("tag") in ("proxy", "media") and _o.get("type") == "selector":
-                _m = list(_o.get("outbounds") or [])
-                _pre = ["my-wireguard"] + ([xtag] if xtag else [])
-                _m = _pre + [x for x in _m if x not in _pre]
-                _o["outbounds"] = _m
-                _o["default"] = "my-wireguard"
-            _outs2.append(_o)
-        cfg2["outbounds"] = _outs2
-        json.dump(cfg2, open(os.path.join(SUB, "keenetic-sbx.json"), "w"), indent=1, ensure_ascii=False)
-        print("keenetic-sbx.json: отдельный endpoint", art.get("address"), "->", (art.get("peers") or [{}])[0].get("address"))
+    # отдельный конфиг для второго Keenetic-клиента (Артём): приватная «пробивная» xhttp-нода,
+    # WireGuard/enpoint my-wireguard и wgprobe полностью убраны (удалён 18.12.2026).
+    cfg2 = dict(cfg)
+    cfg2["endpoints"] = []
+    cfg2["inbounds"] = list(cfg.get("inbounds", []))
+    cfg2["route"] = dict(cfg.get("route", {}))
+    cfg2["route"]["rules"] = list((cfg.get("route") or {}).get("rules", []))
+    xtag = None
+    xnode = None
+    sec_p = os.path.join(SEC, "extra_node.json")
+    if os.path.exists(sec_p):
+        try:
+            xnode = json.load(open(sec_p))
+            xtag = xnode.get("tag")
+        except Exception as e:
+            print("extra_node.json не прочитан:", e)
+    if xtag:
+        cfg2["inbounds"].append({"type": "socks", "tag": "xprobe", "listen": "127.0.0.1", "listen_port": 10810})
+        cfg2["route"]["rules"] = [{"inbound": ["xprobe"], "outbound": xtag}] + cfg2["route"]["rules"]
+    _outs2 = []
+    for _o in list(cfg2.get("outbounds", [])) + ([xnode] if xtag else []):
+        _o = dict(_o)
+        if _o.get("tag") in ("proxy", "media") and _o.get("type") == "selector":
+            _m = list(_o.get("outbounds") or [])
+            _pre = [xtag] if xtag else []
+            _m = _pre + [x for x in _m if x not in _pre]
+            _o["outbounds"] = _m
+        _outs2.append(_o)
+    cfg2["outbounds"] = _outs2
+    json.dump(cfg2, open(os.path.join(SUB, "keenetic-sbx.json"), "w"), indent=1, ensure_ascii=False)
+    print("keenetic-sbx.json: без WG, приватный xhttp:", xtag)
     print(f"sbx.json: {len(out)} нод (пропущено {skipped}) -> {outp}")
     print(f"urltest auto: {len(auto_nodes)} нод (gemini-ok {len(tags_ok)} из {len(tags)}), auto-all: {'да' if has_all else 'нет'}, fast(media): {len(media_nodes) if has_media else 'нет'}")
     print("по транспорту:", dict(cnt))
