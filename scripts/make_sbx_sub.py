@@ -254,18 +254,47 @@ def main():
     if xtag:
         cfg2["inbounds"].append({"type": "socks", "tag": "xprobe", "listen": "127.0.0.1", "listen_port": 10810})
         cfg2["route"]["rules"] = [{"inbound": ["xprobe"], "outbound": xtag}] + cfg2["route"]["rules"]
+    # NaiveProxy (my-naive) первым приоритетом на Кинетик-клиенте (Артём):
+    # IPv4 VDS из домашних сетей недоступен, а IPv6 работает — конфиг идёт на
+    # IPv6-литерал VDS с SNI=домен; локальный пробный inbound 127.0.0.1:10811.
+    ntag = None
+    nout = None
+    naive_p = os.path.join(SEC, "storervpn_naive.json")
+    if os.path.exists(naive_p):
+        try:
+            nd = json.load(open(naive_p))
+            ntag = "my-naive"
+            nserver = nd.get("ipv6") or os.environ.get("NAIVE_SERVER")
+            if not nserver:
+                raise RuntimeError("в storervpn_naive.json нет ipv6 (или NAIVE_SERVER)")
+            ndomain = nd.get("domain") or "vds.storervpn.dpdns.org"
+            nport = int(nd.get("port", 8444))
+            nout = {
+                "type": "naive", "tag": ntag,
+                "server": nserver, "server_port": nport,
+                "username": nd["username"], "password": nd["password"],
+                "tls": {"enabled": True, "server_name": ndomain},
+            }
+            cfg2["inbounds"].append({"type": "socks", "tag": "naiveprobe", "listen": "127.0.0.1", "listen_port": 10811})
+            cfg2["route"]["rules"] = [{"inbound": ["naiveprobe"], "outbound": ntag}] + cfg2["route"]["rules"]
+        except Exception as e:
+            print("storervpn_naive.json не прочитан:", e)
+            ntag = None; nout = None
     _outs2 = []
-    for _o in list(cfg2.get("outbounds", [])) + ([xnode] if xtag else []):
+    _src = ([nout] if nout else []) + list(cfg2.get("outbounds", [])) + ([xnode] if xtag else [])
+    for _o in _src:
         _o = dict(_o)
         if _o.get("tag") in ("proxy", "media") and _o.get("type") == "selector":
             _m = list(_o.get("outbounds") or [])
-            _pre = [xtag] if xtag else []
+            _pre = ([ntag] if ntag else []) + ([xtag] if xtag else [])
             _m = _pre + [x for x in _m if x not in _pre]
             _o["outbounds"] = _m
+            if ntag:
+                _o["default"] = ntag
         _outs2.append(_o)
     cfg2["outbounds"] = _outs2
     json.dump(cfg2, open(os.path.join(SUB, "keenetic-sbx.json"), "w"), indent=1, ensure_ascii=False)
-    print("keenetic-sbx.json: без WG, приватный xhttp:", xtag)
+    print("keenetic-sbx.json: без WG, первым naive:", ntag, "server:", (nout or {}).get("server"), "приватный xhttp:", xtag)
     print(f"sbx.json: {len(out)} нод (пропущено {skipped}) -> {outp}")
     print(f"urltest auto: {len(auto_nodes)} нод (gemini-ok {len(tags_ok)} из {len(tags)}), auto-all: {'да' if has_all else 'нет'}, fast(media): {len(media_nodes) if has_media else 'нет'}")
     print("по транспорту:", dict(cnt))
