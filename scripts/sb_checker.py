@@ -17,10 +17,20 @@ import threading
 import time
 import urllib.request
 
-SUB_URL = os.environ.get(
-    "SB_SUB_URL",
-    "https://gist.githubusercontent.com/st0rer/52759ee3f68c3d4b2f2d53c307867471/raw/yota-singbox.json",
-)
+SUB_URL = os.environ.get("SB_SUB_URL", "")
+if not SUB_URL:
+    _GID = os.environ.get("SB_GIST_ID", os.environ.get("GIST_ID", ""))
+    if not _GID:
+        for _gp in (os.path.expanduser("~/.hermes/secrets/gist_id"), "/etc/sb-checker-gist-id"):
+            try:
+                _GID = open(_gp, encoding="utf-8").read().strip()
+                if _GID:
+                    break
+            except OSError:
+                pass
+    if _GID:
+        _GU = os.environ.get("SB_GIST_USER", "st0rer")
+        SUB_URL = f"https://gist.githubusercontent.com/{_GU}/{_GID}/raw/yota-singbox.json"
 SB_BIN = os.environ.get("SB_BIN", "/opt/vpntest/sing-box")
 CHECK_URL = os.environ.get("SB_CHECK_URL", "https://speed.cloudflare.com/__down?bytes=16384")
 MIN_BYTES = int(os.environ.get("SB_MIN_BYTES", "12000"))
