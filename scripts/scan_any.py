@@ -2062,10 +2062,32 @@ def verify_batch(top, base_port=20000, api_port=9097):
 
 def verify(n=45):
     alive = json.load(open(ALIVE_F))
+    try:
+        hist = json.load(open(HIST_F))
+    except Exception:
+        hist = {}
+    now = time.time()
+
+    def _hist_ts(v):
+        if isinstance(v, dict):
+            return float(v.get("ts", 0) or 0)
+        try:
+            return float(v or 0)
+        except Exception:
+            return 0.0
+
+    # Кулдаун: порции verify идут каждые 2 ч; только что проверенные не гоняем
+    # повторно, бюджет уходит на ещё не проверенные/просроченные ноды (ротация).
+    _cool_h = float(os.environ.get("VERIFY_COOLDOWN_H", "2"))
+    recently = {l for l, v in hist.items() if now - _hist_ts(v) < _cool_h * 3600}
     # квота по протоколам: балансируем hy2 и TCP-протоколы (vless/ss/trojan/anytls/tuic)
     is_h2 = lambda l: l.startswith(("hy2://", "hysteria2://", "hysteria://"))
-    h2 = sorted([kv for kv in alive.items() if is_h2(kv[0])], key=lambda kv: kv[1])
-    rest = sorted([kv for kv in alive.items() if not is_h2(kv[0])], key=lambda kv: kv[1])
+    h2 = sorted([kv for kv in alive.items() if is_h2(kv[0]) and kv[0] not in recently], key=lambda kv: kv[1])
+    rest = sorted([kv for kv in alive.items() if not is_h2(kv[0]) and kv[0] not in recently], key=lambda kv: kv[1])
+    if not h2 and not rest:
+        # всё в кулдауне (ручной повторный запуск) — работаем без фильтра
+        h2 = sorted([kv for kv in alive.items() if is_h2(kv[0])], key=lambda kv: kv[1])
+        rest = sorted([kv for kv in alive.items() if not is_h2(kv[0])], key=lambda kv: kv[1])
     quota = n if not rest else max(n // 2, int(n * 0.5))
 
     def _net_of(link):
@@ -2110,16 +2132,8 @@ def verify(n=45):
     # Ротация: часть бюджета уходит на перепроверку уже опубликованных нод,
     # иначе однажды проверенная нода висит в подписке вечно, даже если умерла.
     # Берём самые «просроченные» по времени последней успешной проверки.
-    try:
-        hist = json.load(open(HIST_F))
-    except Exception:
-        hist = {}
-    now = time.time()
     STALE_H = float(os.environ.get("VERIFY_STALE_H", "4"))
     chosen = {l for l, _ in top}
-
-    def _hist_ts(v):
-        return float(v.get("ts", 0)) if isinstance(v, dict) else float(v or 0)
 
     # В первую очередь перепроверяем быстрые ноды; фермы с speed=0.00 больше не крутим по кругу
     stale = sorted(
@@ -2139,6 +2153,7 @@ def verify(n=45):
             for l, v in hist.items()
             if isinstance(v, dict)
             and l not in chosen
+            and l not in recently
             and int(v.get("consecutive_fails") or 0) == 0
             and float(v.get("speed") or 0.0) >= 0.5
         ),
