@@ -276,7 +276,22 @@ def main():
         return to_gist() if use_gist else to_repo(repo)
 
     try:
-        urls = publish_once()
+        urls = None
+        _last = None
+        for _att in range(3):
+            try:
+                urls = publish_once()
+                _last = None
+                break
+            except Exception as _e:
+                _last = _e
+                _m = str(_e)
+                if _att < 2 and any(t in _m for t in ("422", "Tree SHA", "IncompleteRead", "timed out", "timeout", "502", "503", "500", "Connection reset", "RemoteDisconnected", "Connection aborted")):
+                    time.sleep(3 * (_att + 1))
+                    continue
+                raise
+        if _last is not None:
+            raise _last
     except Exception as e:
         msg = str(e)
         # GitHub отдаёт 401 «Bad credentials» на валидный токен пачками. Второй
