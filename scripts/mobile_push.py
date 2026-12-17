@@ -877,6 +877,8 @@ def pick_candidates():
     # --- Расширение пула для Yota ротацией бэклога all_links (8ч-бакет).
     # Приоритет — родственные хосты/подсети уже живых на Yota (mobile_history, verified);
     # только TCP-семейства (vless/trojan/ss/anytls/vmess), без недавно проверенных (<48ч).
+    # Умный отбор: пропускаем те же host:port и /24, что уже набраны (иначе половина
+    # добора схлопывалась в dedupe/diverse_by_net: 300 бэклога давали лишь +17 нод).
     try:
         _bl_n = int(os.environ.get("PI_BACKLOG", "300"))
     except Exception:
@@ -905,6 +907,15 @@ def pick_candidates():
                             _good_hosts.add(_h)
             except Exception:
                 pass
+            # что уже набрано: аккаунты host:port и заполненность /24
+            _seen_hp, _net_seen = set(), {}
+            for _pl in picked:
+                _a = sa._host_of(_pl)
+                if not _a:
+                    continue
+                _seen_hp.add((fam(_pl), str(_a[0]).lower(), _a[1]))
+                _nk = _net24(_a[0])
+                _net_seen[_nk] = _net_seen.get(_nk, 0) + 1
             _bucket = str(int(time.time() // 28800))
             _now = time.time()
             _sib, _rot = [], []
@@ -921,24 +932,32 @@ def pick_candidates():
                     _ts = _tested.get(_l) or _tested.get(_l.split("#", 1)[0]) or 0
                     if _ts and _now - float(_ts) < 48 * 3600:
                         continue
-                    try:
-                        _h = (urllib.parse.urlsplit(_l).hostname or "").lower()
-                    except Exception:
+                    _a = sa._host_of(_l)
+                    if not _a:
                         continue
-                    if not _h:
+                    _h = str(_a[0]).lower()
+                    if (fam(_l), _h, _a[1]) in _seen_hp:
+                        continue
+                    _nk = _net24(_h)
+                    if _net_seen.get(_nk, 0) >= PER_NET:
                         continue
                     _key = hashlib.md5((_l + _bucket).encode("utf-8")).hexdigest()
                     _is_sib = _h in _good_hosts or (".".join(_h.split(".")[:3]) in _good_nets if (_h.count(".") == 3 and _h.replace(".", "").isdigit()) else False)
-                    (_sib if _is_sib else _rot).append((_key, _l))
+                    (_sib if _is_sib else _rot).append((_key, _nk, _l))
             _sib.sort()
             _rot.sort()
-            _nsib = min(len(_sib), max(1, _bl_n // 2))
-            _add = [x[1] for x in _sib[:_nsib]] + [x[1] for x in _rot[:_bl_n - _nsib]]
+            _add, _sib_added = [], 0
+            for _arr, _isf in ((_sib, True), (_rot, False)):
+                for _k, _nk, _l in _arr:
+                    if len(_add) >= _bl_n:
+                        break
+                    if _net_seen.get(_nk, 0) >= PER_NET:
+                        continue
+                    _net_seen[_nk] = _net_seen.get(_nk, 0) + 1
+                    _add.append(_l)
+                    if _isf:
+                        _sib_added += 1
             if _add:
-                try:
-                    _add = sa.batch_dns_alive(_add)
-                except Exception:
-                    pass
                 _cnt = 0
                 for _l in _add:
                     if _l not in picked_set:
@@ -946,7 +965,7 @@ def pick_candidates():
                         picked_set.add(_l)
                         _cnt += 1
                 if _cnt:
-                    print(f"  бэклог all_links -> Yota: +{_cnt} кандидатов (родственные хосты {_nsib}, ротация {_bl_n - _nsib})", flush=True)
+                    print(f"  бэклог all_links -> Yota: +{_cnt} уникальных сетей (родственные {_sib_added}, ротация {_cnt - _sib_added})", flush=True)
         except Exception as _e:
             print(f"  бэклог all_links пропущен: {_e}", flush=True)
 
