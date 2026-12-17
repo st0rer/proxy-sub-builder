@@ -5,7 +5,7 @@
 Приватный ключ WG не публикуется: конфиг живёт только на N100 и доставляется
 по приватной сети; на роутере — только check / бэкап / замена / рестарт.
 """
-import os, subprocess, sys, time
+import os, re, subprocess, sys, time
 
 HOME = os.path.expanduser("~")
 SCRIPTS = os.path.join(HOME, "proxy-sub-builder", "scripts")
@@ -90,13 +90,28 @@ def main():
         log("конфиг не изменился")
         return 0
     if "APPLIED" in out:
-        v = ssh("sleep 4; /opt/bin/curl -s -m 12 --socks5-hostname 192.168.1.1:10808 "
-                "-o /dev/null -w 'socks204=%{http_code} %{time_total}s\\n' "
-                "https://www.gstatic.com/generate_204; "
+        v = ssh("sleep 4; c=000; for i in 1 2 3; do "
+                "c=$(/opt/bin/curl -s -m 12 --socks5-hostname 192.168.1.1:10808 "
+                "-o /dev/null -w '%{http_code}' https://www.gstatic.com/generate_204); "
+                "[ \"$c\" = 204 ] && break; sleep 4; done; "
+                "echo socks204=$c; "
                 "/opt/bin/curl -s -m 10 --socks5 127.0.0.1:10809 -o /dev/null "
                 "-w 'wgprobe204=%{http_code} %{time_total}s\\n' "
                 "https://www.gstatic.com/generate_204")
-        log("применено: " + ((v.stdout or "") + (v.stderr or "")).strip())
+        res = (v.stdout or "") + (v.stderr or "")
+        m = re.search(r"socks204=(\d+)", res)
+        code = m.group(1) if m else ""
+        if code != "204":
+            rb = ssh("cp /opt/etc/sing-box/lx.json.bak-push /opt/etc/sing-box/lx.json; "
+                     "/opt/etc/init.d/S99sing-box restart >/dev/null 2>&1 || true; sleep 6; "
+                     "ps w | grep -q '[s]ing-box run' && echo ROLLBACK_APPLIED || echo ROLLBACK_FAIL; "
+                     "c=000; for i in 1 2 3; do c=$(/opt/bin/curl -s -m 12 --socks5-hostname 192.168.1.1:10808 "
+                     "-o /dev/null -w '%{http_code}' https://www.gstatic.com/generate_204); "
+                     "[ \"$c\" = 204 ] && break; sleep 4; done; echo rollback204=$c")
+            log("новый конфиг не тянет с сети роутера (socks204=%s) — ОТКАТ на предыдущий: " % code
+                + ((rb.stdout or "") + (rb.stderr or "")).strip())
+            return 1
+        log("применено: " + res.strip())
         return 0
     log("ОШИБКА применения: " + out[-300:])
     return 1

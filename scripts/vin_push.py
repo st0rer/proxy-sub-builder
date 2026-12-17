@@ -10,6 +10,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,16 @@ def rscp(local, remote, timeout=120):
     return sh(argv, timeout=timeout)
 
 
+def _save_public(c):
+    """Запасная публичная копия для fallback с GitHub — только для УСПЕШНО применённого конфига."""
+    try:
+        pub = os.path.join(HOME, "vpn_results", "sub-yota", "vin-sbx.json")
+        os.makedirs(os.path.dirname(pub), exist_ok=True)
+        json.dump(c, open(pub, "w", encoding="utf-8"), ensure_ascii=False, indent=4)
+    except Exception as e:
+        log("не смог сохранить публичную копию vin-sbx.json: %s" % e)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-apply", action="store_true", help="только собрать и проверить")
@@ -125,14 +136,39 @@ def main():
             want = prefs.get(o.get("tag"))
             if want and want in mem:
                 o["default"] = want
-    json.dump(c, open(cfg, "w", encoding="utf-8"), ensure_ascii=False, indent=4)
-    # публичная копия без секретов (endpoints=[]) — запасной fallback для роутера с GitHub
+    # Сохраняем рабочие ноды текущего конфига роутера в urltest-группах auto/video-auto:
+    # новый конфиг из N100-geo может не работать с сети Винокуровой (17.12 — полный
+    # аутэдж после пуша 12 нод vles-*), а старые живые ноды дадут fallback.
     try:
-        pub = os.path.join(HOME, "vpn_results", "sub-yota", "vin-sbx.json")
-        os.makedirs(os.path.dirname(pub), exist_ok=True)
-        json.dump(c, open(pub, "w", encoding="utf-8"), ensure_ascii=False, indent=4)
+        rr = rssh("cat /etc/sing-box/config.json")
+        old = json.loads(rr.stdout or "{}")
+        old_out = {o.get("tag"): o for o in old.get("outbounds", []) if o.get("tag")}
+        old_auto = []
+        for g in old.get("outbounds", []):
+            if g.get("type") == "urltest" and g.get("tag") in ("auto", "video-auto"):
+                old_auto += [m for m in (g.get("outbounds") or []) if m in old_out]
+        old_auto = list(dict.fromkeys(old_auto))
+        new_by_tag = {o.get("tag"): o for o in c.get("outbounds", []) if o.get("tag")}
+        keep = []
+        for tag in old_auto:
+            if tag.startswith(("my-", "storervpn", "auto", "video-", "gcp", "proxy", "media")):
+                continue
+            if tag not in new_by_tag:
+                c["outbounds"].append(old_out[tag])
+                new_by_tag[tag] = old_out[tag]
+            keep.append(tag)
+        for o in c.get("outbounds", []):
+            if o.get("type") == "urltest" and o.get("tag") in ("auto", "video-auto"):
+                cur = list(o.get("outbounds") or [])
+                for tag in keep:
+                    if tag not in cur:
+                        cur.append(tag)
+                o["outbounds"] = cur
+        if keep:
+            log("сохранены рабочие ноды прошлого конфига в auto: %s" % keep[:8])
     except Exception as e:
-        log("не смог сохранить публичную копию vin-sbx.json: %s" % e)
+        log("не смог перенести ноды прошлого конфига: %s" % e)
+    json.dump(c, open(cfg, "w", encoding="utf-8"), ensure_ascii=False, indent=4)
 
     r = sh([SINGBOX, "check", "-c", cfg])
     if r.returncode != 0:
@@ -181,9 +217,22 @@ def main():
                  "for x in proxy gcp video auto; do printf '%s ' $x; "
                  "curl -s -m 4 http://127.0.0.1:9090/proxies/$x | "
                  "sed 's/.*\"now\": \"\\([^\"]*\\)\".*/\\1/'; echo; done; "
-                 "curl -s -m 6 --socks5-hostname 127.0.0.1:1080 -o /dev/null "
-                 "-w 'socks204=%{http_code}\\n' https://www.gstatic.com/generate_204")
-        log("применено на роутере:\n" + ((v.stdout or "") + (v.stderr or "")).strip())
+                 "c=000; for i in 1 2 3; do c=$(curl -s -m 10 --socks5-hostname 127.0.0.1:1080 -o /dev/null "
+                 "-w '%{http_code}' https://www.gstatic.com/generate_204); [ \"$c\" = 204 ] && break; sleep 3; done; "
+                 "echo socks204=$c")
+        res = (v.stdout or "") + (v.stderr or "")
+        m = re.search(r"socks204=(\d+)", res)
+        code = m.group(1) if m else ""
+        if code != "204":
+            rb = rssh("cp /etc/sing-box/config.json.bak-vinpush /etc/sing-box/config.json; "
+                      "/etc/init.d/sing-box restart; sleep 5; /etc/init.d/sing-box status 2>&1 | head -1; "
+                      "curl -s -m 10 --socks5-hostname 127.0.0.1:1080 -o /dev/null "
+                      "-w 'rollback204=%{http_code}\\n' https://www.gstatic.com/generate_204")
+            log("новый конфиг не тянет с сети роутера (socks204=%s) — ОТКАТ на предыдущий:\n" % code
+                + ((rb.stdout or "") + (rb.stderr or "")).strip())
+            return 1
+        _save_public(c)
+        log("применено на роутере:\n" + res.strip())
         return 0
     log("ОШИБКА применения: %s" % out[-300:])
     return 1
