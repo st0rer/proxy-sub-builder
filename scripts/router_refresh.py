@@ -62,15 +62,17 @@ LOCAL_NODES = os.path.join(HOME, "vpn_results", "sub", "nodes.txt")
 LOCAL_RELIABLE = os.path.join(HOME, "vpn_results", "sub", "reliable.txt")
 LOCAL_VERIFIED = os.path.join(HOME, ".cache", "vpn-search", "verified.json")
 LOCAL_HISTORY = os.path.join(HOME, ".cache", "vpn-search", "history.json")
+LOCAL_ALIVE = os.path.join(HOME, ".cache", "vpn-search", "alive.json")
 
 
 def collect_extra_candidates(
     existing_links,
     min_speed=0.2,
-    max_extra=60,
+    max_extra=140,
     local_reliable=LOCAL_RELIABLE,
     local_verified=LOCAL_VERIFIED,
     local_history=LOCAL_HISTORY,
+    local_alive=LOCAL_ALIVE,
     fetch_remote_reliable=True,
     now=None,
 ):
@@ -117,7 +119,27 @@ def collect_extra_candidates(
         except Exception:
             pass
 
-    # 3. history.json (<48ч, consecutive_fails==0, не-RU, сортировка по скорости и стабильности)
+    # 2b. alive.json последнего latency-прохода сканера (ссылка -> задержка мс):
+    # живые ссылки, которых может не быть в опубликованных nodes.txt — самый дешёвый
+    # способ расширить пул для роутерного гейта (проверяет все на месте sb-probe).
+    if local_alive and os.path.exists(local_alive) and len(extra) < max_extra:
+        try:
+            av = json.load(open(local_alive, encoding="utf-8"))
+            aitems = []
+            if isinstance(av, dict):
+                for lk, val in av.items():
+                    if "://" in str(lk):
+                        d = val if isinstance(val, (int, float)) else 9999
+                        aitems.append((float(d or 9999), str(lk)))
+            aitems.sort()
+            for _d, lk in aitems:
+                if len(extra) >= max_extra:
+                    break
+                add_link(lk)
+        except Exception:
+            pass
+
+    # 3. history.json (<7 сут, consecutive_fails==0, не-RU, сортировка по скорости и стабильности)
     if local_history and os.path.exists(local_history) and len(extra) < max_extra:
         try:
             hist = json.load(open(local_history, encoding="utf-8"))
@@ -133,7 +155,7 @@ def collect_extra_candidates(
                     if cf > 0:
                         continue
                     ts = float(info.get("ts") or info.get("last_ok") or 0.0)
-                    if now - ts > 48 * 3600:
+                    if now - ts > 7 * 24 * 3600:
                         continue
                     sp = float(info.get("speed") or info.get("speed_MBps") or 0.0)
                     runs_ok = int(info.get("runs_ok") or 0)
@@ -188,12 +210,12 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="ограничить число нод (для теста)")
     ap.add_argument("--par", type=int, default=24, help="параллельных проб")
     ap.add_argument("--timeout", type=int, default=8)
-    ap.add_argument("--speed-top", type=int, default=80, help="мерить скорость у N лучших по задержке")
-    ap.add_argument("--speed-par", type=int, default=12, help="параллельных замеров скорости")
+    ap.add_argument("--speed-top", type=int, default=120, help="мерить скорость у N лучших по задержке")
+    ap.add_argument("--speed-par", type=int, default=8, help="параллельных замеров скорости (8: не душим канал N100)")
     ap.add_argument("--speed-bytes", type=int, default=1000000)
-    ap.add_argument("--speed-timeout", type=int, default=10)
+    ap.add_argument("--speed-timeout", type=int, default=12)
     ap.add_argument("--min-speed", type=float, default=0.2, help="МБ/с: ниже — нода выбрасывается из конфига")
-    ap.add_argument("--max-extra", type=int, default=60, help="макс. доп. кандидатов из reliable/verified/history")
+    ap.add_argument("--max-extra", type=int, default=140, help="макс. доп. кандидатов из reliable/verified/alive(сканера)/history")
     ap.add_argument("--publish-dir", default=OUT_DIR)
     args = ap.parse_args()
 
