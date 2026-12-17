@@ -21,6 +21,7 @@ import socket
 import subprocess
 import time
 import shutil
+import urllib.parse
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -872,6 +873,82 @@ def pick_candidates():
                 picked.append(l)
                 picked_set.add(l)
             print(f"  прямой канал RU-whitelist -> Pi (мимо N100): +{len(wl_direct)} кандидатов", flush=True)
+
+    # --- Расширение пула для Yota ротацией бэклога all_links (8ч-бакет).
+    # Приоритет — родственные хосты/подсети уже живых на Yota (mobile_history, verified);
+    # только TCP-семейства (vless/trojan/ss/anytls/vmess), без недавно проверенных (<48ч).
+    try:
+        _bl_n = int(os.environ.get("PI_BACKLOG", "180"))
+    except Exception:
+        _bl_n = 180
+    if _bl_n > 0:
+        try:
+            import hashlib
+            _allp = os.path.join(CACHE, "all_links.json")
+            _tested = json.load(open(os.path.join(CACHE, "mobile_tested.json"), encoding="utf-8")) if os.path.exists(os.path.join(CACHE, "mobile_tested.json")) else {}
+            _good_hosts, _good_nets = set(), set()
+            for _lk, _hv in (json.load(open(mobile_history_path(), encoding="utf-8")) if os.path.exists(mobile_history_path()) else {}).items():
+                if isinstance(_hv, dict) and int(_hv.get("runs_ok") or 0) > 0:
+                    try:
+                        _h = (urllib.parse.urlsplit(_lk).hostname or "").lower()
+                    except Exception:
+                        _h = ""
+                    if _h:
+                        _good_hosts.add(_h)
+                        if _h.count(".") == 3 and _h.replace(".", "").isdigit():
+                            _good_nets.add(".".join(_h.split(".")[:3]))
+            try:
+                for _v in json.load(open(os.path.join(CACHE, "verified.json"), encoding="utf-8")):
+                    if isinstance(_v, dict) and _v.get("link"):
+                        _h = (urllib.parse.urlsplit(_v["link"]).hostname or "").lower()
+                        if _h and (str(_v.get("gemini")) == "ok" or float(_v.get("speed_MBps") or 0) >= 0.1):
+                            _good_hosts.add(_h)
+            except Exception:
+                pass
+            _bucket = str(int(time.time() // 28800))
+            _now = time.time()
+            _sib, _rot = [], []
+            _have = set(picked) | set(picked_set)
+            if os.path.exists(_allp):
+                for _l in json.load(open(_allp, encoding="utf-8")):
+                    if not isinstance(_l, str):
+                        continue
+                    _l = _l.strip()
+                    if _l in _have or "://" not in _l:
+                        continue
+                    if not _l.startswith(("vless://", "trojan://", "ss://", "anytls://", "vmess://")):
+                        continue
+                    _ts = _tested.get(_l) or _tested.get(_l.split("#", 1)[0]) or 0
+                    if _ts and _now - float(_ts) < 48 * 3600:
+                        continue
+                    try:
+                        _h = (urllib.parse.urlsplit(_l).hostname or "").lower()
+                    except Exception:
+                        continue
+                    if not _h:
+                        continue
+                    _key = hashlib.md5((_l + _bucket).encode("utf-8")).hexdigest()
+                    _is_sib = _h in _good_hosts or (".".join(_h.split(".")[:3]) in _good_nets if (_h.count(".") == 3 and _h.replace(".", "").isdigit()) else False)
+                    (_sib if _is_sib else _rot).append((_key, _l))
+            _sib.sort()
+            _rot.sort()
+            _nsib = min(len(_sib), max(1, _bl_n // 2))
+            _add = [x[1] for x in _sib[:_nsib]] + [x[1] for x in _rot[:_bl_n - _nsib]]
+            if _add:
+                try:
+                    _add = sa.batch_dns_alive(_add)
+                except Exception:
+                    pass
+                _cnt = 0
+                for _l in _add:
+                    if _l not in picked_set:
+                        picked.append(_l)
+                        picked_set.add(_l)
+                        _cnt += 1
+                if _cnt:
+                    print(f"  бэклог all_links -> Yota: +{_cnt} кандидатов (родственные хосты {_nsib}, ротация {_bl_n - _nsib})", flush=True)
+        except Exception as _e:
+            print(f"  бэклог all_links пропущен: {_e}", flush=True)
 
     # Отсекаем открытый vless security=none (легко режется ТСПУ) и дубликаты аккаунтов до отправки на Pi
     dedup_picked, seen_conn = [], set()
