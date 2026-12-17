@@ -99,32 +99,58 @@ def _personal_needles():
 
 
 def _strip_personal(name, content):
-    """Последний рубеж: никогда не выкладывать личную xhttp-ноду в публичный GitHub."""
+    """Никогда не выкладывать личные узлы (my-*, storervpn-*) и пробные inbound в публичный GitHub."""
     NEEDLES = _personal_needles()
-    if not NEEDLES or not any(n.lower() in content.lower() for n in NEEDLES):
-        return content
     if name.endswith(".json"):
         try:
             c = json.loads(content)
             if isinstance(c, dict) and "outbounds" in c:
-                bad = [o.get("tag") for o in c["outbounds"]
-                       if any(n.lower() in json.dumps(o, ensure_ascii=False).lower() for n in NEEDLES)]
-                c["outbounds"] = [o for o in c["outbounds"] if o.get("tag") not in bad]
-                for o in c["outbounds"]:
-                    if o.get("type") in ("selector", "urltest"):
-                        m = [x for x in (o.get("outbounds") or []) if x not in bad]
-                        o["outbounds"] = m
-                        if o.get("default") in bad:
-                            o["default"] = "auto" if "auto" in m else ("video-auto" if "video-auto" in m else (m or ["direct"])[0])
-                c["inbounds"] = [i for i in c.get("inbounds", []) if i.get("tag") != "xprobe"]
+                changed = False
+                probes = {"xprobe", "naiveprobe", "wgprobe"}
+                bad = []
+                for o in c.get("outbounds", []):
+                    tag = o.get("tag") or ""
+                    blob = json.dumps(o, ensure_ascii=False).lower()
+                    if tag.startswith(("my-", "storervpn-")) or any(n.lower() in blob for n in NEEDLES):
+                        bad.append(tag)
+                if bad:
+                    changed = True
+                    c["outbounds"] = [o for o in c["outbounds"] if o.get("tag") not in bad]
+                    for o in c["outbounds"]:
+                        if o.get("type") in ("selector", "urltest"):
+                            m = [x for x in (o.get("outbounds") or []) if x not in bad]
+                            o["outbounds"] = m
+                            if o.get("default") in bad:
+                                o["default"] = ("auto" if "auto" in m else
+                                                "video-auto" if "video-auto" in m else
+                                                "fast" if "fast" in m else
+                                                "auto-all" if "auto-all" in m else
+                                                (m or ["direct"])[0])
+                inb0 = c.get("inbounds", [])
+                inb = [i for i in inb0 if i.get("tag") not in probes]
+                if len(inb) != len(inb0):
+                    changed = True
+                    c["inbounds"] = inb
                 if isinstance(c.get("route"), dict):
                     rules = c["route"].get("rules", [])
+                    nr = []
                     for r in rules:
+                        changed_r = False
                         for k in ("inbound", "inbounds"):
                             if isinstance(r.get(k), list):
-                                r[k] = [x for x in r[k] if x != "xprobe"]
-                    c["route"]["rules"] = [r for r in rules if r.get("inbound") != ["xprobe"] and r.get("inbounds") != ["xprobe"]]
-                return json.dumps(c, ensure_ascii=False, indent=1)
+                                nk = [x for x in r[k] if x not in probes]
+                                if nk != r[k]:
+                                    r[k] = nk
+                                    changed_r = True
+                                    changed = True
+                        if changed_r and not r.get("inbound") and not r.get("inbounds"):
+                            continue
+                        nr.append(r)
+                    if changed:
+                        c["route"]["rules"] = nr
+                if changed:
+                    return json.dumps(c, ensure_ascii=False, indent=1)
+                return content
         except Exception:
             pass
     lines = [l for l in content.splitlines() if not any(n.lower() in l.lower() for n in NEEDLES)]
