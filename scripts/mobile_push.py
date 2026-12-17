@@ -878,9 +878,9 @@ def pick_candidates():
     # Приоритет — родственные хосты/подсети уже живых на Yota (mobile_history, verified);
     # только TCP-семейства (vless/trojan/ss/anytls/vmess), без недавно проверенных (<48ч).
     try:
-        _bl_n = int(os.environ.get("PI_BACKLOG", "180"))
+        _bl_n = int(os.environ.get("PI_BACKLOG", "300"))
     except Exception:
-        _bl_n = 180
+        _bl_n = 300
     if _bl_n > 0:
         try:
             import hashlib
