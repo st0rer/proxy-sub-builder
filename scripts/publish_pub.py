@@ -84,6 +84,51 @@ def api(method, path, body=None, raw=False, kind="repo"):
     raise RuntimeError(last or "unknown")
 
 
+def _personal_needles():
+    """Личная xhttp-нода (домен/uuid/path) — значения только в секретах,
+    в коде публичного репозитория их нет."""
+    try:
+        d = json.load(open(os.path.join(paths.SECRETS, "extra_node.json"), encoding="utf-8"))
+        vals = [d.get("server"), d.get("uuid"),
+                ((d.get("transport") or {}).get("path") or "").lstrip("/")]
+        return [v for v in vals if isinstance(v, str) and len(v) > 3]
+    except Exception:
+        return []
+
+
+def _strip_personal(name, content):
+    """Последний рубеж: никогда не выкладывать личную xhttp-ноду в публичный GitHub."""
+    NEEDLES = _personal_needles()
+    if not NEEDLES or not any(n.lower() in content.lower() for n in NEEDLES):
+        return content
+    if name.endswith(".json"):
+        try:
+            c = json.loads(content)
+            if isinstance(c, dict) and "outbounds" in c:
+                bad = [o.get("tag") for o in c["outbounds"]
+                       if any(n.lower() in json.dumps(o, ensure_ascii=False).lower() for n in NEEDLES)]
+                c["outbounds"] = [o for o in c["outbounds"] if o.get("tag") not in bad]
+                for o in c["outbounds"]:
+                    if o.get("type") in ("selector", "urltest"):
+                        m = [x for x in (o.get("outbounds") or []) if x not in bad]
+                        o["outbounds"] = m
+                        if o.get("default") in bad:
+                            o["default"] = "auto" if "auto" in m else ("video-auto" if "video-auto" in m else (m or ["direct"])[0])
+                c["inbounds"] = [i for i in c.get("inbounds", []) if i.get("tag") != "xprobe"]
+                if isinstance(c.get("route"), dict):
+                    rules = c["route"].get("rules", [])
+                    for r in rules:
+                        for k in ("inbound", "inbounds"):
+                            if isinstance(r.get(k), list):
+                                r[k] = [x for x in r[k] if x != "xprobe"]
+                    c["route"]["rules"] = [r for r in rules if r.get("inbound") != ["xprobe"] and r.get("inbounds") != ["xprobe"]]
+                return json.dumps(c, ensure_ascii=False, indent=1)
+        except Exception:
+            pass
+    lines = [l for l in content.splitlines() if not any(n.lower() in l.lower() for n in NEEDLES)]
+    return "\n".join(lines) + ("\n" if content.endswith("\n") and lines else "")
+
+
 def payload(include_countries=True):
     out = {}
     for f in FILES:
@@ -109,7 +154,7 @@ def payload(include_countries=True):
         p = os.path.join(yota, src)
         if os.path.exists(p):
             out[dst] = open(p, encoding="utf-8").read()
-    return out
+    return {k: _strip_personal(k, v) for k, v in out.items()}
 
 
 def to_repo(repo, branch="main", readme=None):
