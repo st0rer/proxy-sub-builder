@@ -115,6 +115,12 @@ def score(entry, ob=None):
         s += 1
     if str(entry.get("p8443")) == "200":
         s += 1
+    # Стабильность: нода уже несколько раз проходила проверки (runs_ok из history.json)
+    try:
+        if int(entry.get("runs_ok") or 0) >= 3:
+            s += 1
+    except (TypeError, ValueError):
+        pass
     if ms > 900:
         s -= 1
     # Пропускная способность: нода с пингом 300 мс и 2 КБ/с мертва для видео.

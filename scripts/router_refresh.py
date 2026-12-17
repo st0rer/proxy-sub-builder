@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 
 HOME = os.path.expanduser("~")
 SCRIPTS = os.path.join(HOME, "proxy-sub-builder", "scripts")
@@ -308,6 +309,117 @@ def main():
         if res.get("alive"):
             alive += 1
     log(f"замер: живых {alive} из {len(nodes)} за {time.time() - t0:.0f} c")
+
+    # --- Retry-проход по транзиентным: живая (tls_ok), но gemini пустой/err —
+    # один быстрый повтор часто даёт вердикт (сеть/таймаут страницы Google).
+    tag_by_key = {node_key(o): o["tag"] for o in nodes}
+    retry_tags = []
+    for k, e in geo.items():
+        if e.get("tls_ok") and (e.get("gemini") not in ("ok", "sorry")) and k in tag_by_key:
+            retry_tags.append(tag_by_key[k])
+    if retry_tags:
+        rp = {"nodes": [{"tag": t, "link": "", "proto": by_tag[t].get("type"), "outbound": by_tag[t]} for t in retry_tags]}
+        try:
+            rr = subprocess.run([PROBE, "-input", "-", "-mode", "verify", "-gemini", "-ip",
+                                 "-tls-check", "-speed-top", "0",
+                                 "-par", str(min(args.par, 16)), "-timeout", str(args.timeout)],
+                                input=json.dumps(rp), capture_output=True, text=True, timeout=300)
+            improved = 0
+            for line in rr.stdout.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    res = json.loads(line)
+                except ValueError:
+                    continue
+                ob = by_tag.get(res.get("tag"))
+                if not ob:
+                    continue
+                k = node_key(ob)
+                e = geo.get(k)
+                if not isinstance(e, dict):
+                    continue
+                g2 = res.get("gemini") or ""
+                if g2 in ("ok", "sorry", "err") or (g2 and e.get("gemini") not in ("ok", "sorry")):
+                    e["gemini"] = "ok" if g2 == "ok" else g2
+                if res.get("ag"):
+                    e["ag"] = str(res.get("ag"))
+                if (res.get("gcountry") or "").strip():
+                    e["gcountry"] = res.get("gcountry").strip()
+                    e["google_bad"] = (res.get("gemini") == "geoblock" or e["gcountry"].lower() in GCOUNTRY_BLOCKED)
+                if res.get("ip") and not e.get("ip"):
+                    e["ip"] = res.get("ip")
+                improved += 1
+            log(f"retry-проход: {len(retry_tags)} нод, получено вердиктов {improved}")
+        except Exception as exc:
+            log(f"retry-проход не удался: {exc}")
+
+    # --- Кэш вердикта страны Google по IP (48ч): если у живой gemini-ok ноды
+    # страница не ответила (пусто), подставляем недавний вердикт того же IP.
+    ip_cache_p = os.path.join(HOME, ".cache", "vpn-search", "ip_gcountry.json")
+    ip_cache = {}
+    try:
+        if os.path.exists(ip_cache_p):
+            ip_cache = json.load(open(ip_cache_p, encoding="utf-8"))
+    except Exception:
+        ip_cache = {}
+    _now = time.time()
+    cached = 0
+    for k, e in geo.items():
+        ip = e.get("ip") or ""
+        if e.get("gemini") == "ok" and ip and not (e.get("gcountry") or "").strip():
+            c = ip_cache.get(ip)
+            if isinstance(c, dict) and c.get("gcountry") and _now - float(c.get("ts") or 0) < 48 * 3600:
+                e["gcountry"] = c["gcountry"]
+                e["google_bad"] = bool(c.get("google_bad")) or c["gcountry"].strip().lower() in GCOUNTRY_BLOCKED
+                e["gcountry_cached"] = True
+                cached += 1
+        if ip and (e.get("gcountry") or "").strip():
+            ip_cache[ip] = {"gcountry": e["gcountry"], "google_bad": bool(e.get("google_bad")), "ts": _now}
+    if cached:
+        log(f"ip-кэш gcountry: подставлено {cached} вердиктов")
+    try:
+        ip_cache = {k: v for k, v in ip_cache.items() if _now - float((v or {}).get("ts") or 0) < 7 * 24 * 3600}
+        os.makedirs(os.path.dirname(ip_cache_p), exist_ok=True)
+        json.dump(ip_cache, open(ip_cache_p, "w", encoding="utf-8"))
+    except Exception:
+        pass
+
+    # --- Стабильность из history.json: runs_ok (успешных проверок без серии фейлов)
+    # по ключу type|server|port -> geo[key]["runs_ok"] (pick_pin даёт +1 к score).
+    try:
+        hp = os.path.join(HOME, ".cache", "vpn-search", "history.json")
+        hist_runs = {}
+        if os.path.exists(hp):
+            h = json.load(open(hp, encoding="utf-8"))
+            for lk, info in h.items():
+                if "://" not in str(lk) or not isinstance(info, dict):
+                    continue
+                if int(info.get("consecutive_fails") or 0) > 0:
+                    continue
+                ro = int(info.get("runs_ok") or 0)
+                if ro <= 0:
+                    continue
+                try:
+                    u = urllib.parse.urlsplit(lk)
+                    host = u.hostname or ""
+                    port = u.port or 443
+                    proto = str(lk).split("://")[0].lower()
+                    proto = {"hy2": "hysteria2", "ss": "shadowsocks"}.get(proto, proto)
+                    hist_runs[f"{proto}|{host}|{port}"] = max(ro, hist_runs.get(f"{proto}|{host}|{port}", 0))
+                except Exception:
+                    pass
+        got = 0
+        for k, e in geo.items():
+            if k in hist_runs:
+                e["runs_ok"] = hist_runs[k]
+                got += 1
+        if hist_runs:
+            log(f"история: runs_ok проставлен для {got} нод")
+    except Exception as exc:
+        log(f"история runs_ok пропущена: {exc}")
+
     json.dump(geo, open(geo_p, "w", encoding="utf-8"), indent=1, ensure_ascii=False)
     try:
         json.dump(geo, open(os.path.join(args.publish_dir, "geo.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
