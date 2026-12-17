@@ -264,7 +264,7 @@ def main():
         try:
             nd = json.load(open(naive_p))
             ntag = "my-naive"
-            nserver = nd.get("ipv6") or os.environ.get("NAIVE_SERVER")
+            nserver = os.environ.get("NAIVE_SERVER") or nd.get("domain") or nd.get("ipv6")
             if not nserver:
                 raise RuntimeError("в storervpn_naive.json нет ipv6 (или NAIVE_SERVER)")
             ndomain = nd.get("domain") or "vds.storervpn.dpdns.org"
