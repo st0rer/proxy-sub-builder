@@ -13,7 +13,7 @@ CURRENT="my-wireguard"
 CLASH_API="http://127.0.0.1:9090"
 INIT_DONE=0
 # Пин-нода: /etc/sing-box/pinned_node пишет update_from_github.sh после замера.
-# Свои узлы (VDS 77.105.142.188) у МТС бывают недоступны, поэтому старт идёт
+# Свои узлы (свой VDS) у МТС бывают недоступны, поэтому старт идёт
 # не в my-wireguard, а в пин/urltest, иначе первые ~40 c трафик в мёртвый туннель.
 PIN_FILE="/etc/sing-box/pinned_node"
 USE_PIN=1
