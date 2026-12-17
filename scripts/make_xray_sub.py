@@ -82,20 +82,7 @@ def main():
                 cfg["routing"]["rules"][0]["outboundTag"] = f"node-{i + 1}"
                 pin_link = l
                 break
-    # приоритетный WireGuard outbound (my-wireguard) + пробный inbound wgprobe (socks 127.0.0.1:10809)
-    # параметры берутся из SECRETS/wg_outbound.json (XRAY_WG_OUTBOUND может переопределить)
-    wg_path = os.environ.get("XRAY_WG_OUTBOUND") or os.path.join(paths.SECRETS, "wg_outbound.json")
-    if os.path.exists(wg_path):
-        try:
-            wg = json.load(open(wg_path))
-            wg_tag = wg.get("tag", "my-wireguard")
-            cfg["outbounds"].insert(0, wg)
-            cfg["inbounds"].append({"tag": "wgprobe", "listen": "127.0.0.1", "port": 10809,
-                                    "protocol": "socks", "settings": {"udp": False}})
-            cfg["routing"]["rules"].insert(0, {"type": "field", "inboundTag": ["wgprobe"],
-                                               "outboundTag": wg_tag})
-        except Exception as e:
-            print("wg outbound skipped:", e)
+    # WireGuard outbound (my-wireguard/wgprobe) удалён из публичной подписки 18.12.2026
     json.dump(cfg, open(os.path.join(SUB, "xray.json"), "w"), indent=1, ensure_ascii=False)
     xh = [l for l in links if "xhttp" in l.lower() or "splithttp" in l.lower()]
     with open(os.path.join(SUB, "xhttp.txt"), "w") as f:
