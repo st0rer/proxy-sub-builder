@@ -73,6 +73,7 @@ build_xray() {
     SINGBOX_TLS_FRAGMENT=1 \
     python3 "$B/publish_sub.py" || { echo "fallback: публикация не собралась"; exit 1; }
     build_xray
+    python3 "$B/make_best_sub.py" || echo "best sub failed (не критично)"
     python3 "$B/publish_pub.py"        || echo "repo publish yota (fallback) failed"
     python3 "$B/publish_pub.py" --gist || echo "gist publish yota (fallback) failed"
     echo "=== $(date -Is) done yota (fallback) ==="
@@ -108,6 +109,7 @@ build_xray() {
   # публикация в repo и gist: без этого шага клиент продолжает тянуть старый файл,
   # а локальные 13 нод остаются на диске (так и получилось 16.11 — в gist висели
   # 10 мёртвых нод от 01:27, и «список стал коротким, ни один не работает»)
+  python3 "$B/make_best_sub.py" || echo "best sub failed (не критично)"
   python3 "$B/publish_pub.py"        || echo "repo publish yota failed"
   python3 "$B/publish_pub.py" --gist || echo "gist publish yota failed"
 

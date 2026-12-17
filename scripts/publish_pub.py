@@ -17,7 +17,9 @@ FILES = ["v2ray.txt", "clash.yaml", "nodes.txt", "hy2.txt", "hy2_nodes.txt",
          "vless.txt", "vless_nodes.txt", "reality.txt", "reality_nodes.txt",
          "ss.txt", "ss_nodes.txt", "singbox.json", "index.json",
          # отдельная подписка: только ноды, прошедшие Google-гейт Gemini/Antigravity
-         "antigravity.txt", "antigravity-sbx.json"]
+         "antigravity.txt", "antigravity-sbx.json",
+         # объединённая best-of для телефона: Yota-проверенные первыми + лучшие общие
+         "best.txt", "best-nodes.txt"]
 
 
 GH_TOKEN_FILE = os.path.join(paths.SECRETS, "gh_token")
