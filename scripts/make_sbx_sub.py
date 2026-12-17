@@ -247,6 +247,32 @@ def main():
             {"type": "socks", "tag": "wgprobe", "listen": "127.0.0.1", "listen_port": 10809}]
         cfg2["route"] = dict(cfg["route"])
         cfg2["route"]["rules"] = [{"inbound": ["wgprobe"], "outbound": "my-wireguard"}] + list(cfg["route"]["rules"])
+        # Приватная «пробивная» xhttp-нода: ТОЛЬКО в keenetic-варианте (доставка по ZT-ssh через
+        # keenetic_push.py); в публичный sbx.json/yota-sbx.json она не попадает.
+        xtag = None
+        sec_p = os.path.join(SEC, "extra_node.json")
+        xnode = None
+        if os.path.exists(sec_p):
+            try:
+                xnode = json.load(open(sec_p))
+                xtag = xnode.get("tag")
+            except Exception as e:
+                print("extra_node.json не прочитан:", e)
+        if xtag:
+            cfg2["inbounds"] = list(cfg2["inbounds"]) + [
+                {"type": "socks", "tag": "xprobe", "listen": "127.0.0.1", "listen_port": 10810}]
+            cfg2["route"]["rules"] = [{"inbound": ["xprobe"], "outbound": xtag}] + list(cfg2["route"]["rules"])
+        _outs2 = []
+        for _o in list(cfg2.get("outbounds", [])) + ([xnode] if xtag else []):
+            _o = dict(_o)
+            if _o.get("tag") in ("proxy", "media") and _o.get("type") == "selector":
+                _m = list(_o.get("outbounds") or [])
+                _pre = ["my-wireguard"] + ([xtag] if xtag else [])
+                _m = _pre + [x for x in _m if x not in _pre]
+                _o["outbounds"] = _m
+                _o["default"] = "my-wireguard"
+            _outs2.append(_o)
+        cfg2["outbounds"] = _outs2
         json.dump(cfg2, open(os.path.join(SUB, "keenetic-sbx.json"), "w"), indent=1, ensure_ascii=False)
         print("keenetic-sbx.json: отдельный endpoint", art.get("address"), "->", (art.get("peers") or [{}])[0].get("address"))
     print(f"sbx.json: {len(out)} нод (пропущено {skipped}) -> {outp}")

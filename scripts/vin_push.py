@@ -96,7 +96,7 @@ def main():
 
     cfg = os.path.join(tmp, "config.json")
     env = {**os.environ, "SINGBOX_SOURCE": src, "SINGBOX_CONFIG": cfg,
-           "SINGBOX_NO_OWN": "1",
+           "SINGBOX_OWN_NODES": os.path.join(HOME, ".hermes", "secrets", "own_nodes_vin.json"),
            "SB_AUTO_URL": "https://www.gstatic.com/generate_204"}
     r = sh([sys.executable, SBGEN, "--geo", GEO, "--exclude", "RU",
             "--strict", "--require-gemini", "--allow-sorry-proxy"], env=env, timeout=300)
