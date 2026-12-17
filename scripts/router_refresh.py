@@ -18,8 +18,10 @@
 Роутер забирает config.json/pinned_node и применяет сам (обновлятор на роутере).
 """
 import argparse
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -206,6 +208,89 @@ def fetch_nodes(dst):
     return False
 
 
+
+def collect_backlog_candidates(existing_links, old_geo, max_new=90,
+                               all_links_path=None, verified_path=LOCAL_VERIFIED,
+                               history_path=LOCAL_HISTORY):
+    """Кандидаты из 35k-бэклога all_links.json для роутерного гейта Gemini:
+    1) «родственники» — другие ссылки на хосты/подсети, где уже был gemini=ok
+       (соседние порты/протоколы/поддомены того же провайдера) — приоритет;
+    2) ротация неизвестных: детерминированный хэш(link+12ч-бакет), каждый цикл
+       проверяется новый срез, со временем обходим весь склад.
+    Возвращает (links, stats)."""
+    if max_new <= 0:
+        return [], {"siblings": 0, "rotation": 0}
+    apath = all_links_path or os.path.join(HOME, ".cache", "vpn-search", "all_links.json")
+    if not os.path.exists(apath):
+        return [], {"siblings": 0, "rotation": 0}
+    try:
+        all_links = json.load(open(apath, encoding="utf-8"))
+    except Exception:
+        return [], {"siblings": 0, "rotation": 0}
+    have = {l.strip() for l in existing_links if l and "://" in l}
+
+    def host_of(link):
+        try:
+            return (urllib.parse.urlsplit(link).hostname or "").lower()
+        except Exception:
+            return ""
+
+    good_hosts, good_nets = set(), set()
+    for k, v in (old_geo or {}).items():
+        try:
+            srv = str(k.split("|")[1]).lower()
+        except Exception:
+            continue
+        if isinstance(v, dict) and v.get("gemini") == "ok" and not v.get("google_bad"):
+            good_hosts.add(srv)
+            if re.match(r"^\d+\.\d+\.\d+\.\d+$", srv):
+                good_nets.add(".".join(srv.split(".")[:3]))
+    try:
+        if os.path.exists(verified_path):
+            for v in json.load(open(verified_path, encoding="utf-8")):
+                if not isinstance(v, dict):
+                    continue
+                if v.get("gemini") == "ok" or float(v.get("speed_MBps") or 0) >= 0.5:
+                    h = host_of(str(v.get("link") or ""))
+                    if h:
+                        good_hosts.add(h)
+    except Exception:
+        pass
+    try:
+        if os.path.exists(history_path):
+            for lk, info in json.load(open(history_path, encoding="utf-8")).items():
+                if isinstance(info, dict) and int(info.get("runs_ok") or 0) > 0 and int(info.get("consecutive_fails") or 0) == 0:
+                    h = host_of(str(lk))
+                    if h:
+                        good_hosts.add(h)
+    except Exception:
+        pass
+
+    bucket = str(int(time.time() // 43200))          # 12-часовые окна ротации
+    sib, rot = [], []
+    for l in all_links:
+        if not isinstance(l, str):
+            continue
+        l = l.strip()
+        if "://" not in l or l in have:
+            continue
+        h = host_of(l)
+        if not h:
+            continue
+        key = hashlib.md5((l + bucket).encode("utf-8")).hexdigest()
+        is_sib = h in good_hosts
+        if not is_sib and re.match(r"^\d+\.\d+\.\d+\.\d+$", h):
+            is_sib = ".".join(h.split(".")[:3]) in good_nets
+        (sib if is_sib else rot).append((key, l))
+    sib.sort()
+    rot.sort()
+    n_sib = min(len(sib), max(1, max_new * 2 // 3))
+    picked = [x[1] for x in sib[:n_sib]]
+    picked += [x[1] for x in rot[:max_new - len(picked)]]
+    picked = picked[:max_new]
+    return picked, {"siblings": n_sib if n_sib <= len(picked) else len(picked), "rotation": len(picked) - min(n_sib, len(picked))}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=0, help="ограничить число нод (для теста)")
@@ -217,6 +302,7 @@ def main():
     ap.add_argument("--speed-timeout", type=int, default=12)
     ap.add_argument("--min-speed", type=float, default=0.2, help="МБ/с: ниже — нода выбрасывается из конфига")
     ap.add_argument("--max-extra", type=int, default=140, help="макс. доп. кандидатов из reliable/verified/alive(сканера)/history")
+    ap.add_argument("--backlog", type=int, default=90, help="доп. кандидаты из 35k-бэклога all_links (siblings хороших хостов + ротация)")
     ap.add_argument("--publish-dir", default=OUT_DIR)
     args = ap.parse_args()
 
@@ -234,6 +320,19 @@ def main():
         return 1
     have_src = [l.strip() for l in open(src, encoding="utf-8") if "://" in l]
     add_u = collect_extra_candidates(have_src, min_speed=args.min_speed, max_extra=args.max_extra)
+    try:
+        _old_geo_p = os.path.join(args.publish_dir, "geo.json")
+        _old_geo = json.load(open(_old_geo_p, encoding="utf-8")) if os.path.exists(_old_geo_p) else {}
+    except Exception:
+        _old_geo = {}
+    try:
+        _src_links = list(open(src, encoding="utf-8"))
+    except Exception:
+        _src_links = list(have_src)
+    _add_b, _bstat = collect_backlog_candidates(_src_links + add_u, _old_geo, max_new=args.backlog)
+    if _add_b:
+        log(f"бэклог all_links: +{len(_add_b)} кандидатов (родственные хосты/подсети {_bstat.get('siblings', 0)}, ротация {_bstat.get('rotation', 0)})")
+        add_u = add_u + _add_b
     if add_u:
         with open(src, "a", encoding="utf-8") as f:
             f.write("\n" + "\n".join(add_u) + "\n")
