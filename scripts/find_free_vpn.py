@@ -315,6 +315,15 @@ def clash_to_links(text: str):
                         q.append(f"ed={int(ws_opts['max-early-data'])}")
                     if ws_opts.get("early-data-header-name"):
                         q.append(f"eh={urllib.parse.quote(str(ws_opts['early-data-header-name']), safe='')}")
+                if net in ("xhttp", "splithttp"):
+                    xo = p.get("xhttp-opts") or {}
+                    if xo.get("path"):
+                        q.append(f"path={urllib.parse.quote(str(xo['path']), safe='/?=&')}")
+                    xh = (xo.get("headers") or {}).get("Host") or xo.get("host")
+                    if xh:
+                        q.append(f"host={xh}")
+                    if xo.get("mode"):
+                        q.append(f"mode={xo['mode']}")
                 grpc_opts = p.get("grpc-opts") or {}
                 if net == "grpc" and grpc_opts.get("grpc-service-name"):
                     q.append(f"serviceName={grpc_opts['grpc-service-name']}")
