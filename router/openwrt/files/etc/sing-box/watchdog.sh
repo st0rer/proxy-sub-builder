@@ -2,7 +2,7 @@
 # /etc/sing-box/watchdog.sh
 # 3-Tier Priority Failover Watchdog:
 # Tier 1: my-wireguard (Primary, MTU 1324) -> Port 1081
-# Tier 2: my-hysteria2 (Backup 1, Salamander) -> Port 1082
+# Tier 2: storervpn-xhttp (Backup 1, Salamander) -> Port 1082
 # Tier 3: auto / gcp-auto / video-auto (Backup 2, subscription)
 
 WG_FAIL=0
@@ -13,7 +13,7 @@ CURRENT="my-wireguard"
 CLASH_API="http://127.0.0.1:9090"
 INIT_DONE=0
 # Пин-нода: /etc/sing-box/pinned_node пишет update_from_github.sh после замера.
-# Свои узлы (VDS 203.0.113.188) у МТС бывают недоступны, поэтому старт идёт
+# Свои узлы (VDS 77.105.142.188) у МТС бывают недоступны, поэтому старт идёт
 # не в my-wireguard, а в пин/urltest, иначе первые ~40 c трафик в мёртвый туннель.
 PIN_FILE="/etc/sing-box/pinned_node"
 USE_PIN=1
@@ -82,6 +82,23 @@ bad_cc() {
     return 1
 }
 
+# Вердикт Google о стране egress: policies.google.com/terms -> "Country version: X".
+# Точнее google_loc: hyst-12 (ip-api DE) Google видел как Iran -> «страна не поддерживается».
+gcountry() {
+    curl -s -m 10 --socks5-hostname 127.0.0.1:1080 \
+        -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' \
+        'https://policies.google.com/terms?hl=en' 2>/dev/null \
+        | tr '\n' ' ' | sed -n 's/.*Country version[^>]*>\([^<]*\)<.*/\1/p' \
+        | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | head -1
+}
+
+bad_gcountry() {
+    case "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" in
+        "russia"|"belarus"|"iran"|"north korea"|"china"|"hong kong"|"macau"|"cuba"|"syria"|"yemen"|"turkmenistan"|"myanmar"|"burma"|"sudan"|"south sudan"|"venezuela"|"afghanistan"|"libya"|"nicaragua") return 0 ;;
+    esac
+    return 1
+}
+
 gcp_now() {
     curl -s -m 3 "$CLASH_API/proxies/gcp" 2>/dev/null | sed -n 's/.*"now": *"\([^"]*\)".*/\1/p'
 }
@@ -92,9 +109,16 @@ gcp_country_ok() {
     _t="$1"; _prev=$(gcp_now)
     curl -s -m 2 -X PUT -H "Content-Type: application/json" -d "{\"name\": \"$_t\"}" "$CLASH_API/proxies/gcp" >/dev/null 2>&1
     sleep 1
-    _loc=$(google_loc)
+    _gc=$(gcountry)
+    _loc=""
+    [ -z "$_gc" ] && _loc=$(google_loc)
     if [ -n "$_prev" ] && [ "$_prev" != "$_t" ]; then
         curl -s -m 2 -X PUT -H "Content-Type: application/json" -d "{\"name\": \"$_prev\"}" "$CLASH_API/proxies/gcp" >/dev/null 2>&1
+    fi
+    if [ -n "$_gc" ]; then
+        echo "$_gc"
+        bad_gcountry "$_gc" && return 1
+        return 0
     fi
     echo "$_loc"
     [ -z "$_loc" ] && return 0
@@ -116,7 +140,9 @@ for m in (d.get("all") or []):
         case "$_d" in ''|*[!0-9]*) continue;; esac
         [ "$_d" -gt 0 ] 2>/dev/null || continue
         pin_throughput_ok "$_m" || continue
-        gcp_country_ok "$_m" >/dev/null || continue
+        _geo=$(gcp_country_ok "$_m" 2>/dev/null) || continue
+        # пустой вердикт = Google/страница не ответили (нода глючная) — не берём
+        [ -n "$_geo" ] || continue
         echo "$_m"; return 0
     done
     return 1
@@ -135,36 +161,41 @@ set_selectors() {
             GCP_NODE="$P"
         fi
     fi
-    if [ "$NODE" = "my-wireguard" ] || [ "$NODE" = "my-hysteria2" ]; then
-        PORT=1081
-        [ "$NODE" = "my-hysteria2" ] && PORT=1082
-        AG_C=$(curl -4 -s -m 5 --socks5-hostname 127.0.0.1:$PORT -X POST -H "Content-Type: application/json" -d "{}" -o /dev/null -w "%{http_code}" "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist" 2>/dev/null)
-        if [ "$AG_C" = "400" ] || [ "$AG_C" = "403" ] || [ "$AG_C" = "000" ] || [ -z "$AG_C" ]; then
+    if [ "$NODE" = "my-wireguard" ] || [ "$NODE" = "storervpn-xhttp" ]; then
+        # Свой VDS — первый приоритет для всего, включая gcp (Gemini/Antigravity):
+        # 16.12.2026 проверено, Google AI его принимает (страна NL), и он быстрый.
+        if member_of gcp "$NODE"; then
+            GCP_NODE="$NODE"
+        else
             P=$(cat "$PIN_FILE" 2>/dev/null)
             if [ -n "$P" ] && [ "$USE_PIN" = "1" ] && member_of gcp "$P"; then
                 GCP_NODE="$P"
-            else
-                if member_of gcp gcp-auto; then GCP_NODE="gcp-auto"
-                elif member_of gcp auto; then GCP_NODE="auto"
-                else GCP_NODE=$(pick_live_member gcp); fi
-                [ -z "$GCP_NODE" ] && GCP_NODE="$NODE"
-            fi
-            log_msg "VDS $NODE failed Antigravity check (ag=${AG_C:-err}), keeping gcp on $GCP_NODE"
+            elif member_of gcp gcp-auto; then GCP_NODE="gcp-auto"
+            elif member_of gcp auto; then GCP_NODE="auto"
+            else GCP_NODE=$(pick_live_member gcp); fi
+            [ -z "$GCP_NODE" ] && GCP_NODE="$NODE"
         fi
+        log_msg "own $NODE for proxy+gcp/video (gcp -> $GCP_NODE)"
     fi
     curl -s -m 2 -X PUT -H "Content-Type: application/json" \
          -d "{\"name\": \"$NODE\"}" "$CLASH_API/proxies/proxy" >/dev/null 2>&1
     if [ "$NODE" = "auto" ]; then
-        # gcp-auto существовал в старых конфигах; в новых его нет — PUT давал 400,
-        # и gcp оставался на мёртвом своём узле (Google/YouTube висели по 2 мин).
-        if member_of gcp gcp-auto; then
+        # С 16.12 auto (urltest) в конфигах от N100 = free_sorted, т.е. только
+        # gemini-ok + gcountry-годные ноды. Поэтому gcp=auto безопасен и
+        # самоизлечивается; если auto в gcp нет (старый конфиг) — pick_gcp_member.
+        # gcp: пул auto теперь только стабильные протоколы с проверенной страной (hysteria2 исключён),
+        # поэтому безопаснее держать gcp=auto — urltest сам уходит с медленных/упавших нод.
+        if member_of gcp auto; then GN="auto"; else GN=$(pick_gcp_member 2>/dev/null) || GN=""; fi
+        if [ -n "$GN" ]; then
+            log_msg "Tier3: gcp -> $GN (gemini-ok)"
+        elif member_of gcp gcp-auto; then
             GN="gcp-auto"
         elif member_of gcp auto; then
             GN="auto"
         else
-            GN=$(pick_gcp_member) || GN=$(pick_live_member gcp)
+            GN=$(pick_live_member gcp)
             [ -z "$GN" ] && GN="vles-0"
-            log_msg "gcp-auto/auto нет в gcp — беру живой член: $GN"
+            log_msg "gemini-ok членов нет — беру живой член gcp: $GN"
         fi
         curl -s -m 2 -X PUT -H "Content-Type: application/json" \
              -d "{\"name\": \"$GN\"}" "$CLASH_API/proxies/gcp" >/dev/null 2>&1
@@ -175,15 +206,19 @@ set_selectors() {
         fi
         curl -s -m 2 -X PUT -H "Content-Type: application/json" \
              -d "{\"name\": \"$VN\"}" "$CLASH_API/proxies/video" >/dev/null 2>&1
+        curl -s -m 2 -X PUT -H "Content-Type: application/json" \
+             -d "{\"name\": \"$VN\"}" "$CLASH_API/proxies/media" >/dev/null 2>&1
     else
         curl -s -m 2 -X PUT -H "Content-Type: application/json" \
              -d "{\"name\": \"$GCP_NODE\"}" "$CLASH_API/proxies/gcp" >/dev/null 2>&1
         curl -s -m 2 -X PUT -H "Content-Type: application/json" \
              -d "{\"name\": \"$NODE\"}" "$CLASH_API/proxies/video" >/dev/null 2>&1
+        curl -s -m 2 -X PUT -H "Content-Type: application/json" \
+             -d "{\"name\": \"$NODE\"}" "$CLASH_API/proxies/media" >/dev/null 2>&1
     fi
 }
 
-log_msg "Starting Sing-Box Priority Watchdog (Tier 1: my-wireguard -> Tier 2: my-hysteria2 -> Tier 3: auto/gcp-auto)..."
+log_msg "Starting Sing-Box Priority Watchdog (Tier 1: my-wireguard -> Tier 2: storervpn-xhttp -> Tier 3: auto/gcp-auto)..."
 
 while true; do
     sleep 10
@@ -197,6 +232,14 @@ while true; do
     # Boot sync: ensure selectors are set once API is ready
     if [ "$INIT_DONE" -eq 0 ]; then
         LAST_PIN=$(cat "$PIN_FILE" 2>/dev/null)
+        # Если пин-нода мертва — не сажаем старт на неё: сразу urltest-режим.
+        if [ -n "$LAST_PIN" ] && [ "$LAST_PIN" != "auto" ]; then
+            _dp0=$(curl -s -m 8 "$CLASH_API/proxies/$LAST_PIN/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=6000" 2>/dev/null | sed -n 's/.*"delay":\([0-9]*\).*/\1/p')
+            if [ -z "$_dp0" ] || [ "$_dp0" -le 0 ] || ! pin_throughput_ok "$LAST_PIN"; then
+                USE_PIN=0
+                log_msg "init: пин $LAST_PIN не годится (delay=${_dp0:-none}/полоса) -> старт в urltest (USE_PIN=0)"
+            fi
+        fi
         set_selectors "auto"
         CURRENT="auto"
         INIT_DONE=1
@@ -220,7 +263,7 @@ while true; do
         # дрейф: селектор мог уехать на free-ноду (refresh, ручной PUT, рестарт).
         # Свой туннель жив — возвращаем, даже если CURRENT уже говорит my-wireguard.
         NOW=$(curl -s -m 2 "$CLASH_API/proxies/proxy" 2>/dev/null | sed -n 's/.*"now": *"\([^"]*\)".*/\1/p')
-        if [ "$WG_PASS" -ge 6 ] && { [ "$CURRENT" != "my-wireguard" ] || { [ -n "$NOW" ] && [ "$NOW" != "my-wireguard" ]; }; }; then
+        if [ "$WG_PASS" -ge 3 ] && { [ "$CURRENT" != "my-wireguard" ] || { [ -n "$NOW" ] && [ "$NOW" != "my-wireguard" ]; }; }; then
             log_msg "WireGuard healthy, selector drift ($CURRENT/${NOW:-?}) -> reverting to my-wireguard."
             set_selectors "my-wireguard"
             CURRENT="my-wireguard"
@@ -237,17 +280,17 @@ while true; do
             _hy=$(curl -4 -s -o /dev/null -w "%{http_code}" -m 6 --socks5 127.0.0.1:1082 \
                   "https://www.gstatic.com/generate_204" 2>/dev/null)
             if [ "$_hy" = "204" ]; then
-                log_msg "WireGuard down, my-hysteria2 alive -> failing over to my-hysteria2."
-                set_selectors "my-hysteria2"
-                CURRENT="my-hysteria2"
+                log_msg "WireGuard down, storervpn-xhttp alive -> failing over to storervpn-xhttp."
+                set_selectors "storervpn-xhttp"
+                CURRENT="storervpn-xhttp"
             else
-                log_msg "WireGuard down and my-hysteria2 dead -> Tier 3: urltest."
+                log_msg "WireGuard down and storervpn-xhttp dead -> Tier 3: urltest."
                 set_selectors "auto"
                 CURRENT="auto"
             fi
             HY_FAIL=0
             HY_PASS=0
-        elif [ "$CURRENT" = "my-hysteria2" ]; then
+        elif [ "$CURRENT" = "storervpn-xhttp" ]; then
             HY_CODE=$(curl -4 -s -o /dev/null -w "%{http_code}" -m 6 --socks5 127.0.0.1:1082 "https://www.gstatic.com/generate_204" 2>/dev/null)
             if [ "$HY_CODE" != "204" ]; then
                 HY_FAIL=$((HY_FAIL + 1))
@@ -264,9 +307,9 @@ while true; do
             if [ "$HY_CODE" = "204" ]; then
                 HY_PASS=$((HY_PASS + 1))
                 if [ "$HY_PASS" -ge 6 ]; then
-                    log_msg "Hysteria2 recovered while in Tier 3. Promoting to Tier 2: my-hysteria2."
-                    set_selectors "my-hysteria2"
-                    CURRENT="my-hysteria2"
+                    log_msg "Hysteria2 recovered while in Tier 3. Promoting to Tier 2: storervpn-xhttp."
+                    set_selectors "storervpn-xhttp"
+                    CURRENT="storervpn-xhttp"
                     HY_PASS=0
                     HY_FAIL=0
                 fi
@@ -341,6 +384,41 @@ while true; do
         fi
     fi
 
+    # Реальный дрейф селекторов: после рестарта sing-box (OOM/procd respawn или
+    # cron apply_prepared) селекторы сбрасываются на default из config.json —
+    # там my-wireguard и пин. Если свой туннель сейчас не работает, нельзя
+    # оставлять трафик на мёртвом my-*: уводим на urltest-группы (страна ок).
+    if [ "$WG_CODE" != "204" ]; then
+        _pn=$(curl -s -m 2 "$CLASH_API/proxies/proxy" 2>/dev/null | sed -n 's/.*"now": *"\([^"]*\)".*/\1/p')
+        case "$_pn" in
+            my-wireguard|my-hysteria2)
+                curl -s -m 2 -X PUT -H "Content-Type: application/json" -d '{"name":"auto"}' "$CLASH_API/proxies/proxy" >/dev/null 2>&1
+                log_msg "drift-heal: proxy $_pn (dead) -> auto" ;;
+        esac
+        _gn=$(gcp_now)
+        case "$_gn" in
+            my-wireguard|my-hysteria2)
+                curl -s -m 2 -X PUT -H "Content-Type: application/json" -d '{"name":"auto"}' "$CLASH_API/proxies/gcp" >/dev/null 2>&1
+                log_msg "drift-heal: gcp $_gn (dead) -> auto" ;;
+        esac
+        _vn=$(curl -s -m 2 "$CLASH_API/proxies/video" 2>/dev/null | sed -n 's/.*"now": *"\([^"]*\)".*/\1/p')
+        case "$_vn" in
+            my-wireguard|my-hysteria2)
+                if member_of video video-auto; then
+                    curl -s -m 2 -X PUT -H "Content-Type: application/json" -d '{"name":"video-auto"}' "$CLASH_API/proxies/video" >/dev/null 2>&1
+                    log_msg "drift-heal: video $_vn (dead) -> video-auto"
+                fi ;;
+        esac
+        _mn=$(curl -s -m 2 "$CLASH_API/proxies/media" 2>/dev/null | sed -n 's/.*"now": *"\([^"]*\)".*/\1/p')
+        case "$_mn" in
+            my-wireguard|my-hysteria2)
+                if member_of media video-auto; then
+                    curl -s -m 2 -X PUT -H "Content-Type: application/json" -d '{"name":"video-auto"}' "$CLASH_API/proxies/media" >/dev/null 2>&1
+                    log_msg "drift-heal: media $_mn (dead) -> video-auto"
+                fi ;;
+        esac
+    fi
+
     # gcp: единственный владелец страны выхода — этот сторож.
     # Гонконг проходит пинг и gemini=200, но Cloud Code его не принимает.
     GCP_TICK=$((GCP_TICK + 1))
@@ -348,8 +426,24 @@ while true; do
         GCP_TICK=0
         GCUR=$(gcp_now)
         if [ -n "$GCUR" ] && [ "$GCUR" != "auto" ] && [ "$GCUR" != "gcp-auto" ]; then
+            # если выбранная gcp-нода умерла (delay=none) — сразу ротация на живую годную
+            _gd=$(curl -s -m 8 "$CLASH_API/proxies/$GCUR/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=6000" 2>/dev/null | sed -n 's/.*"delay":\([0-9]*\).*/\1/p')
+            if [ -z "$_gd" ] || [ "$_gd" -le 0 ]; then
+                GBEST=$(pick_gcp_member) || GBEST=""
+                if [ -n "$GBEST" ]; then
+                    curl -s -m 2 -X PUT -H "Content-Type: application/json" -d "{\"name\": \"$GBEST\"}" "$CLASH_API/proxies/gcp" >/dev/null 2>&1
+                    log_msg "gcp: $GCUR уже мёртв -> $GBEST"
+                    GCUR="$GBEST"
+                fi
+            fi
             GLOC=$(gcp_country_ok "$GCUR")
-            if [ -n "$GLOC" ] && bad_cc "$GLOC"; then
+            if [ -z "$GLOC" ]; then
+                GBEST=$(pick_gcp_member) || GBEST=""
+                if [ -n "$GBEST" ] && [ "$GBEST" != "$GCUR" ]; then
+                    curl -s -m 2 -X PUT -H "Content-Type: application/json" -d "{\"name\": \"$GBEST\"}" "$CLASH_API/proxies/gcp" >/dev/null 2>&1
+                    log_msg "gcp: $GCUR не ответил вердиктом страны -> $GBEST"
+                fi
+            elif [ -n "$GLOC" ] && bad_cc "$GLOC"; then
                 log_msg "gcp: $GCUR отдаёт $GLOC — страна не годится, ищу замену"
                 GBEST=$(pick_gcp_member) || GBEST=""
                 if [ -n "$GBEST" ]; then
