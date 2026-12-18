@@ -68,6 +68,11 @@ while :; do
       setproxy auto; setmedia fast; sleep 2
       [ "$(media_ok)" = "204" ] || setmedia auto-all
       log "own dead (P1=$c1c P2=$c2c X=$xc) -> auto/$(now), media=$(mnow)"
+    elif [ "$mn" != "fast" ] && [ "$mn" != "auto-all" ]; then
+      # Прокси уже auto, но media после рестарта мог остаться на дефолтном мёртвом naive.
+      setmedia fast; sleep 2
+      [ "$(media_ok)" = "204" ] || setmedia auto-all
+      log "own dead, media была $mn -> media=$(mnow)"
     fi
   fi
   pn=$(now); mn=$(mnow)

@@ -361,6 +361,8 @@ while true; do
         fi
     fi
     NOW=$(curl -s -m 2 "$CLASH_API/proxies/proxy" 2>/dev/null | sed -n 's/.*"now": *"\([^"]*\)".*/\1/p')
+    MEDIA_NOW=$(curl -s -m 2 "$CLASH_API/proxies/media" 2>/dev/null | sed -n 's/.*"now": *"\([^"]*\)".*/\1/p')
+    VIDEO_NOW=$(curl -s -m 2 "$CLASH_API/proxies/video" 2>/dev/null | sed -n 's/.*"now": *"\([^"]*\)".*/\1/p')
     TARGET=""
     if [ "$P1_CODE" = "204" ]; then TARGET="my-naive-play2go"
     elif [ "$P2_CODE" = "204" ]; then TARGET="my-naive"
@@ -377,9 +379,24 @@ while true; do
     NEED=2; [ "$TARGET" = "storervpn-xhttp" ] && NEED=3
     WANT_SWITCH=0
     if [ "$DOWN" = "1" ] || [ "$CURRENT" = "auto" ] || [ "$OWNCNT" -ge "$NEED" ]; then WANT_SWITCH=1; fi
-    if [ "$TARGET" = "auto" ] && [ "$CURRENT" = "auto" ]; then WANT_SWITCH=0; fi
-    if [ "$TARGET" != "auto" ] && [ "$NOW" = "$TARGET" ] && [ "$CURRENT" = "$TARGET" ]; then WANT_SWITCH=0; fi
-    if [ "$WANT_SWITCH" = "1" ] && { [ "$CURRENT" != "$TARGET" ] || { [ "$TARGET" != "auto" ] && [ -n "$NOW" ] && [ "$NOW" != "$TARGET" ]; }; }; then
+    if [ "$TARGET" = "auto" ]; then
+        # Fallback: даже если прокси уже auto, media/video могли остаться на дефолтном
+        # мёртвом naive после рестарта — принудительно вернуть на video-auto.
+        if [ "$CURRENT" = "auto" ] && [ "$NOW" = "auto" ] && [ "$MEDIA_NOW" = "video-auto" ] && [ "$VIDEO_NOW" = "video-auto" ]; then
+            WANT_SWITCH=0
+        else
+            WANT_SWITCH=1
+        fi
+    else
+        _mtarget="$TARGET"
+        case "$TARGET" in my-naive-play2go|my-naive) ;; *) _mtarget="video-auto" ;; esac
+        if [ "$CURRENT" = "$TARGET" ] && [ "$NOW" = "$TARGET" ] && [ "$MEDIA_NOW" = "$_mtarget" ] && [ "$VIDEO_NOW" = "$_mtarget" ]; then
+            WANT_SWITCH=0
+        elif [ "$CURRENT" = "$TARGET" ]; then
+            WANT_SWITCH=1
+        fi
+    fi
+    if [ "$WANT_SWITCH" = "1" ]; then
         if [ "$TARGET" = "auto" ]; then
             set_selectors "auto"
             log_msg "свои узлы недоступны (P1=$P1_CODE P2=$P2_CODE P3=$P3_CODE) -> auto"
