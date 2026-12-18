@@ -235,7 +235,7 @@ def main():
     }
     outp = os.path.join(SUB, "sbx.json")
     json.dump(cfg, open(outp, "w"), indent=1, ensure_ascii=False)
-    # отдельный конфиг для второго Keenetic-клиента (Артём): приватная «пробивная» xhttp-нода,
+    # отдельный конфиг для второго Keenetic-клиента: приватная «пробивная» xhttp-нода,
     # WireGuard/enpoint my-wireguard и wgprobe полностью убраны (удалён 18.12.2026).
     cfg2 = dict(cfg)
     cfg2["endpoints"] = []
@@ -254,11 +254,13 @@ def main():
     if xtag:
         cfg2["inbounds"].append({"type": "socks", "tag": "xprobe", "listen": "127.0.0.1", "listen_port": 10810})
         cfg2["route"]["rules"] = [{"inbound": ["xprobe"], "outbound": xtag}] + cfg2["route"]["rules"]
-    # NaiveProxy (my-naive) первым приоритетом на Кинетик-клиенте (Артём):
+    # NaiveProxy (my-naive) первым приоритетом на Кинетик-клиенте:
     # IPv4 VDS из домашних сетей недоступен, а IPv6 работает — конфиг идёт на
     # IPv6-литерал VDS с SNI=домен; локальный пробный inbound 127.0.0.1:10811.
     ntag = None
+    ntag2 = None
     nout = None
+    nout2 = None
     naive_p = os.path.join(SEC, "storervpn_naive.json")
     if os.path.exists(naive_p):
         try:
@@ -267,7 +269,9 @@ def main():
             nserver = os.environ.get("NAIVE_SERVER") or nd.get("domain") or nd.get("ipv6")
             if not nserver:
                 raise RuntimeError("в storervpn_naive.json нет ipv6 (или NAIVE_SERVER)")
-            ndomain = nd.get("domain") or "vds.storervpn.dpdns.org"
+            ndomain = nd.get("domain")
+            if not ndomain:
+                raise RuntimeError("в storervpn_naive.json нет domain")
             nport = int(nd.get("port", 8444))
             nout = {
                 "type": "naive", "tag": ntag,
@@ -280,21 +284,63 @@ def main():
         except Exception as e:
             print("storervpn_naive.json не прочитан:", e)
             ntag = None; nout = None
+    # Второй NaiveProxy (IPv4 443): порядок задаётся KEENETIC_NAIVE_FIRST.
+    naive2_p = os.path.join(SEC, "storervpn_naive_play2go.json")
+    if os.path.exists(naive2_p):
+        try:
+            nd2 = json.load(open(naive2_p))
+            ntag2 = "my-naive-play2go"
+            p2g_domain = nd2.get("domain")
+            if not p2g_domain:
+                raise RuntimeError("в storervpn_naive_play2go.json нет domain")
+            p2g_port = int(nd2.get("port", 443))
+            p2g_server = os.environ.get("PLAY2GO_NAIVE_SERVER") or p2g_domain
+            nout2 = {
+                "type": "naive", "tag": ntag2,
+                "server": p2g_server, "server_port": p2g_port,
+                "username": nd2["username"], "password": nd2["password"],
+                "tls": {"enabled": True, "server_name": p2g_domain},
+            }
+            cfg2["inbounds"].append({"type": "socks", "tag": "naiveprobe2", "listen": "127.0.0.1", "listen_port": 10812})
+            cfg2["route"]["rules"] = [{"inbound": ["naiveprobe2"], "outbound": ntag2}] + cfg2["route"]["rules"]
+        except Exception as e:
+            print("storervpn_naive_play2go.json не прочитан:", e)
+            ntag2 = None; nout2 = None
+    _naive_first = (os.environ.get("KEENETIC_NAIVE_FIRST") or "vdsina").strip().lower()
+    _naive_order = []
+    if _naive_first in ("play2go", "p2g", "my-naive-play2go"):
+        if ntag2:
+            _naive_order.append(ntag2)
+        if ntag:
+            _naive_order.append(ntag)
+    else:
+        if ntag:
+            _naive_order.append(ntag)
+        if ntag2:
+            _naive_order.append(ntag2)
     _outs2 = []
-    _src = ([nout] if nout else []) + list(cfg2.get("outbounds", [])) + ([xnode] if xtag else [])
+    _src = ([nout] if nout else []) + ([nout2] if nout2 else []) + list(cfg2.get("outbounds", [])) + ([xnode] if xtag else [])
     for _o in _src:
         _o = dict(_o)
         if _o.get("tag") in ("proxy", "media") and _o.get("type") == "selector":
             _m = list(_o.get("outbounds") or [])
-            _pre = ([ntag] if ntag else []) + ([xtag] if xtag else [])
+            if _o["tag"] == "media":
+                # media: сначала свои naive (play2go/vdsina), затем свободный fast/auto-all;
+                # xhttp в медиа не ставим — это резерв для proxy/gcp.
+                _pre = list(_naive_order)
+            else:
+                _pre = list(_naive_order) + ([xtag] if xtag else [])
             _m = _pre + [x for x in _m if x not in _pre]
             _o["outbounds"] = _m
-            if ntag:
-                _o["default"] = ntag
+            if _naive_order:
+                _o["default"] = _naive_order[0]
+            elif _o["tag"] == "media" and "fast" in _m:
+                _o["default"] = "fast"
         _outs2.append(_o)
     cfg2["outbounds"] = _outs2
     json.dump(cfg2, open(os.path.join(SUB, "keenetic-sbx.json"), "w"), indent=1, ensure_ascii=False)
-    print("keenetic-sbx.json: без WG, первым naive:", ntag, "server:", (nout or {}).get("server"), "приватный xhttp:", xtag)
+    print("keenetic-sbx.json: без WG, порядок naive:", _naive_first, "->", _naive_order,
+          "server:", (nout or {}).get("server"), (nout2 or {}).get("server"), "xhttp:", xtag)
     print(f"sbx.json: {len(out)} нод (пропущено {skipped}) -> {outp}")
     print(f"urltest auto: {len(auto_nodes)} нод (gemini-ok {len(tags_ok)} из {len(tags)}), auto-all: {'да' if has_all else 'нет'}, fast(media): {len(media_nodes) if has_media else 'нет'}")
     print("по транспорту:", dict(cnt))

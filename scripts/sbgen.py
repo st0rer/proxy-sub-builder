@@ -505,8 +505,24 @@ def main():
                 dropped["geo"] += 1
                 continue
             if not cc and strict:
-                dropped["dead"] += 1
-                continue
+                # Исключение для Google-safe ноды без cc: если Gemini=ok, ag=200/401/ok,
+                # страна Google подтверждена и вне блока, скорость >=0.3 — берём (нужна
+                # для расширения gcp-пула, когда geo-сервис не дал cc).
+                _gc_empty = (g.get("gcountry") or "").strip().lower()
+                try:
+                    _sp_empty = float(g.get("speed") or 0)
+                except (TypeError, ValueError):
+                    _sp_empty = 0.0
+                _keep_empty_cc = (
+                    bool(_gc_empty) and _gc_empty not in GCOUNTRY_BLOCKED
+                    and g.get("gemini") == "ok"
+                    and str(g.get("ag") or "") in ("200", "401", "ok")
+                    and not google_bad(g)
+                    and _sp_empty >= 0.3
+                )
+                if not _keep_empty_cc:
+                    dropped["dead"] += 1
+                    continue
             # ноды, которые Google/Gemini реально не отдают (403 = страна не поддерживается,
             # sorry = анти-бот по датацентровому IP), в пул не берём
             if strict and g.get("tls_ok") is False:
@@ -533,6 +549,30 @@ def main():
         tags.append(ob["tag"])
         out.append(ob)
         by_key[k] = ob
+
+    # --- дополнительная проверенная Google-safe нода (вне источника скана) ---
+    # anyt-8 (er8u54dh…, TW, gemini=ok/ag=401) живёт медленно (~3с), но при
+    # отсутствии быстрых safe-нод даёт Gemini/Antigravity рабочий выход вместо
+    # «страна не поддерживается» на google_bad автопуле.
+    extra_safe_tags = []
+    _extra_path = os.environ.get("SINGBOX_EXTRA_GCP", "/home/claw/.hermes/secrets/extra_gcp_safe.json")
+    if _extra_path and os.path.exists(_extra_path):
+        try:
+            _ex = json.load(open(_extra_path, encoding="utf-8"))
+            for _obo in (_ex.get("outbounds") or []):
+                if not isinstance(_obo, dict) or not _obo.get("server"):
+                    continue
+                _key = key_of(_obo)
+                _tag = _obo.get("tag") or f"{_obo.get('type', 'x')[:4]}-safe"
+                _ex_ob = dict(_obo); _ex_ob["tag"] = _tag
+                if not any(key_of(x) == _key for x in out):
+                    out.append(_ex_ob); tags.append(_tag); by_key[_key] = _ex_ob
+                else:
+                    _tag = next(x.get("tag") for x in out if key_of(x) == _key)
+                if _tag not in extra_safe_tags:
+                    extra_safe_tags.append(_tag)
+        except Exception as _e:
+            print("extra_gcp_safe skipped:", _e)
 
     # --- своя Cloudflare-нода (VLESS+WS+TLS через Workers) ---
     # Держим отдельно от подписки: её не фильтруем и ставим первой, потому что Google
@@ -639,7 +679,7 @@ def main():
     ]
     # отдельные socks-входы для проверки каждого своего узла по отдельности (в bench-режиме не биндим 1081/1082)
     if not is_bench:
-        for i, tag in enumerate(own_tags[:2]):
+        for i, tag in enumerate(own_tags[:3]):
             inbounds.append({"type": "socks", "tag": f"socks-own{i+1}",
                              "listen": "127.0.0.1", "listen_port": 1081 + i})
     if mode in ("tun", "mixed"):
@@ -660,6 +700,7 @@ def main():
     # Пул для Google-сервисов (gcp): ноды вне Cloudflare, подтверждённые Gemini/CloudCode.
     # Приоритет: Hysteria2 (быстрый UDP/BBR без потерь), затем VLESS/Trojan/SS.
     gcp_pool = []
+    gcp_ag_ok = []
     if geo_path:
         # Google-гео расходится с ip-api: M247 (vcerx-ru-*.my-fade.cloud) числится
         # как NO, а Google считает его РФ — такие ноды отдают 400 FAILED_PRECONDITION
@@ -671,6 +712,11 @@ def main():
         gcp_ag_ok, gcp_fallback, gcp_soft = [], [], []
         for ob in out:
             g = geo.get(key_of(ob), {})
+            # Транспортные ws/http/xhttp-ноды (Cloudflare Pages и т.п.) для gcp не берём:
+            # при реальном трафике отдают HTTP 404 и роняют Google у всех LAN-клиентов.
+            if ob.get("transport"):
+                dropped["gcp_transport"] = dropped.get("gcp_transport", 0) + 1
+                continue
             # Hysteria2 ротирует egress-IP между сессиями (страна «плавает»: FR/DE/IR)
             # → Gemini/Antigravity получают «User location is not supported». В gcp/auto не берём.
             if ob.get("type") == "hysteria2":
@@ -728,60 +774,122 @@ def main():
         [t for t in gcp_pool if t not in own_tags],
         key=lambda t: (1 if _gcp_type.get(t) == "hysteria2" else 0, -_gcp_speed(t)),
     )
-    # Свой VDS (own_tags) — ПЕРВЫЙ приоритет для Gemini/Antigravity и всего остального:
-    # быстрый и, как проверено 16.12.2026, Google AI его принимает (страна NL).
-    # Дальше — свободные, прошедшие гейт (стабильные протоколы впереди hysteria2).
-    gcp_sorted = [t for t in own_tags] + free_sorted
-    gcp_candidates = gcp_sorted[:12]
+
+    def _geo_of_tag(tag):
+        return geo.get(_gcp_key.get(tag, ""), {}) or {}
+
+    def _fast_pool(min_speed, yt_max=None, max_ms=None):
+        """Быстрые ноды для auto/video/media: не тащим «еле живые» (speed < 0.5 МБ/с).
+        В отличие от gcp-auto здесь можно Google-страну Russia/DE-хостинга (google_bad):
+        для обычного сёрфинга и YouTube они быстрые; Gemini/Antigravity остаются на gcp-auto.
+        """
+        arr = []
+        for t in tags:
+            if t in own_tags or t == "cf":
+                continue
+            g = _geo_of_tag(t)
+            if not g.get("tls_ok"):
+                continue
+            sp = g.get("speed")
+            if sp is None:
+                continue
+            try:
+                spf = float(sp)
+            except (TypeError, ValueError):
+                continue
+            if spf < min_speed:
+                continue
+            if max_ms is not None:
+                try:
+                    msv = int(g.get("ms204") or g.get("ms204b") or 0)
+                except (TypeError, ValueError):
+                    msv = 0
+                if msv > max_ms:
+                    continue
+            if yt_max is not None:
+                try:
+                    ytv = int(g.get("yt_ms") or 0)
+                except (TypeError, ValueError):
+                    ytv = 0
+                if ytv > yt_max:
+                    continue
+            arr.append((spf, 1 if _gcp_type.get(t) in ("vless", "hysteria2") else 0, t))
+        arr.sort(reverse=True)
+        return [t for _, _, t in arr]
+
+    fast_min = float(os.environ.get("SB_FAST_MIN_SPEED", "0.5"))
+    fast_sorted = _fast_pool(fast_min, max_ms=2500)
+    if len(fast_sorted) < 2:
+        fast_sorted = _fast_pool(0.2) or [t for t in tags if t not in own_tags and t != "cf"]
+    if not fast_sorted:
+        fast_sorted = ["direct"]
+    # Видео: дополнительный гейт по TTFB YouTube (<=5 c), если он измерен.
+    video_pool = _fast_pool(fast_min, yt_max=5000, max_ms=2500)
+    if len(video_pool) < 2:
+        video_pool = _fast_pool(0.2, yt_max=5000) or fast_sorted
+
+    # Строгий пул для Google AI (Gemini/Antigravity): только ag=200/401/ok,
+    # без hysteria2, без google_bad, без стран блока. Отдельная urltest-группа
+    # gcp-auto, чтобы gcp не зависел от общего auto (в auto теперь быстрые ноды
+    # без привязки к Google-стране). Если ag-ok пула нет — fallback free_sorted.
+    _strict_free = sorted(
+        [t for t in gcp_ag_ok if t in tags and t not in own_tags and t != "cf"],
+        key=lambda t: (1 if _gcp_type.get(t) == "hysteria2" else 0, -_gcp_speed(t)),
+    )
+    gcp_auto_tags = list(dict.fromkeys([t for t in extra_safe_tags if t in tags] + list(_strict_free)))
+    # Если строгих ag-ok нод <3 (наш замер мог быть шумным), добираем Google-safe
+    # gemini-ok ноды из free_sorted, чтобы gcp-auto не был из одной ноды.
+    if len(gcp_auto_tags) < 3:
+        for _t in free_sorted:
+            if len(gcp_auto_tags) >= 3:
+                break
+            if _t in own_tags or _t in ("cf", "auto", "gcp-auto") or _t in gcp_auto_tags:
+                continue
+            if not _geo_of_tag(_t).get("tls_ok"):
+                continue
+            gcp_auto_tags.append(_t)
+    gcp_auto_tags = gcp_auto_tags[:12]
+    if not gcp_auto_tags:
+        gcp_auto_tags = [t for t in free_sorted if t not in own_tags and t != "cf"][:12]
+    gcp_candidates = [t for t in own_tags] + gcp_auto_tags
+    if gcp_auto_tags:
+        gcp_candidates.append("gcp-auto")
+    if "auto" not in gcp_candidates:
+        gcp_candidates.append("auto")
     if not gcp_candidates:
         gcp_candidates = ["direct"]
-    elif "auto" not in gcp_candidates:
-        gcp_candidates.append("auto")
     pin_path = os.environ.get("SINGBOX_PIN", "/etc/sing-box/pinned_node")
     pinned = pick_pin(pin_path, own_tags + tags)
-    gcp_safe = [t for t in gcp_candidates if t not in own_tags and t != "auto"]
-    # Дефолты селекторов не должны указывать на свой VDS/пин: при рестарте
-    # sing-box (OOM/procd respawn) селекторы сбрасываются на default из конфига,
-    # и если VDS в этот момент недоступен — Gemini/Antigravity/YouTube уходят
-    # в мёртвый туннель до ручного вмешательства. Дефолт "auto" (free_sorted,
-    # т.е. только gemini-ok + gcountry-годные) работает всегда; когда туннель
-    # жив, watchdog поднимет my-wireguard на все селекторы за ~30-40 с.
-    if "auto" in gcp_candidates:
-        default_gcp = "auto"
+    gcp_safe = [t for t in gcp_auto_tags if t not in own_tags]
+    # Дефолт gcp — urltest из строгих Google-safe нод (gcp-auto), а не auto/свой VDS:
+    # после рестарта sing-box селектор сразу выбирает живую безопасную ноду.
+    if gcp_auto_tags:
+        default_gcp = "gcp-auto"
     elif gcp_safe:
         default_gcp = gcp_safe[0]
     else:
         default_gcp = gcp_candidates[0]
 
-    # Пул для YouTube / видео-стриминга (video):
-    # Приоритет: 1) замер скорости (speed_mbps), 2) близость к кэшам Google Video в Европе (EU_GEO),
-    # 3) протоколы VLESS / Hysteria2.
-    def video_rank(ob):
-        k = key_of(ob)
-        g = geo.get(k, {})
-        speed = float(g.get("speed") or g.get("speed_mbps") or 0)
+    def video_rank_tag(t):
+        g = _geo_of_tag(t)
+        try:
+            speed = float(g.get("speed") or 0)
+        except (TypeError, ValueError):
+            speed = 0.0
         cc = (g.get("cc") or "").upper()
         is_eu = 1 if cc in EU_GEO else 0
-        is_fast_proto = 1 if ob["type"] in ("vless", "hysteria2") else 0
+        is_fast_proto = 1 if _gcp_type.get(t) in ("vless", "hysteria2") else 0
         return (speed, is_eu, is_fast_proto)
 
-    # Для видео — ТОЛЬКО ноды, прошедшие гейт страны/gemini (тот же gcp_pool):
-    # раньше в video-auto попадали RU/HK/google_bad, и YouTube шёл через
-    # российский выход (Google видел страну Russia).
-    _vp = set(gcp_pool)
-    _vpool = [ob for ob in out if ob["tag"] in _vp and ob["tag"] not in ["cf"] + own_tags] \
-             or [ob for ob in out if ob["tag"] not in ["cf"] + own_tags]
-    video_sorted = sorted(_vpool, key=video_rank, reverse=True)
-    video_candidates = [ob["tag"] for ob in video_sorted[:8] if ob["tag"] not in ["cf"] + own_tags]
+    own_naive_tags = [t for t in own_tags if t in ("my-naive-play2go", "my-naive")]
+    video_candidates = sorted(video_pool, key=video_rank_tag, reverse=True)[:12]
     if not video_candidates:
-        video_candidates = [t for t in tags[:8] if t not in ["cf"] + own_tags]
+        video_candidates = fast_sorted[:8]
     if not video_candidates:
         video_candidates = ["direct"]
 
-    # auto (urltest) = только ноды, прошедшие гейт Gemini+Antigravity (gcountry):
-    # gcp в Tier3/авторежиме уходит в auto — там не должно быть нод с «не той» страной
-    # Google (Iran/Russia), иначе снова «страна не поддерживается». Нет гейта — все tags.
-    auto_outbounds = free_sorted if free_sorted else (tags if tags else ["direct"])
+    # auto (urltest) = быстрые ноды (>=0.5 МБ/с), до 16 членов; защита от «одна нода — точка отказа».
+    auto_outbounds = fast_sorted[:16] if fast_sorted else (tags if tags else ["direct"])
     proxy_outbounds = own_tags + ["auto"] + [t for t in tags if t not in own_tags]
 
     cfg = {
@@ -803,16 +911,25 @@ def main():
              "url": os.environ.get("SB_AUTO_URL", "https://api.telegram.org/"),
              "interval": "3m", "tolerance": 60, "idle_timeout": "30m",
              "interrupt_exist_connections": False},
+            {"type": "urltest", "tag": "gcp-auto",
+             "outbounds": gcp_auto_tags or gcp_candidates[:8] or ["direct"],
+             "url": "https://www.gstatic.com/generate_204",
+             "interval": "3m", "tolerance": 50, "idle_timeout": "30m",
+             "interrupt_exist_connections": False},
             {"type": "urltest", "tag": "video-auto", "outbounds": video_candidates,
              "url": "https://www.gstatic.com/generate_204",
              "interval": "3m", "tolerance": 50, "idle_timeout": "30m",
              "interrupt_exist_connections": False},
+            # Медиа/видео: сначала свои NaiveProxy (play2go, затем vdsina),
+            # затем быстрый свободный пул video-auto/auto, в конце xhttp-резерв.
             {"type": "selector", "tag": "video",
-             "outbounds": own_tags + ["video-auto", "auto"] + video_candidates,
-             "default": "video-auto"},
+             "outbounds": own_naive_tags + ["video-auto", "auto"] + video_candidates +
+                           [t for t in own_tags if t not in own_naive_tags],
+             "default": (own_naive_tags[0] if own_naive_tags else "video-auto")},
             {"type": "selector", "tag": "media",
-             "outbounds": own_tags + ["video-auto", "auto"] + video_candidates,
-             "default": "video-auto"},
+             "outbounds": own_naive_tags + ["video-auto", "auto"] + video_candidates +
+                           [t for t in own_tags if t not in own_naive_tags],
+             "default": (own_naive_tags[0] if own_naive_tags else "video-auto")},
             {"type": "selector", "tag": "gcp",
              "outbounds": gcp_candidates,
              "default": default_gcp},
@@ -823,7 +940,7 @@ def main():
         "route": {
             "rules": [
                 *[{"inbound": [f"socks-own{i+1}"], "outbound": tag}
-                  for i, tag in enumerate(own_tags[:2])],
+                  for i, tag in enumerate(own_tags[:3])],
                 {"inbound": sniff_inbounds, "action": "sniff"},
                 {"protocol": "dns", "action": "hijack-dns"},
                 # Universal QUIC reject (UDP 443): prevents stalls across all services

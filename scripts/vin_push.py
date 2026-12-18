@@ -127,13 +127,21 @@ def main():
     # стартовые селекторы = рабочий urltest-режим (пин здесь не проверяется с роутера,
     # а мёртвый pin в default = «нет выхода» сразу после рестарта)
     _gdef = next((o.get("default") for o in c["outbounds"] if o.get("tag") == "gcp" and o.get("type") == "selector"), None)
-    prefs = {"proxy": "auto", "video": "video-auto", "media": "video-auto"}
+    prefs = {"proxy": "auto"}
     if _gdef:
         prefs["gcp"] = _gdef
     for o in c.get("outbounds", []):
         if o.get("type") == "selector":
             mem = o.get("outbounds") or []
-            want = prefs.get(o.get("tag"))
+            # media/video: первым идёт свой NaiveProxy (play2go/vdsina), затем fast/video-auto.
+            if o.get("tag") in ("video", "media"):
+                want = next((m for m in mem if m in ("my-naive-play2go", "my-naive")), None)
+                if not want and "video-auto" in mem:
+                    want = "video-auto"
+                if not want and "fast" in mem:
+                    want = "fast"
+            else:
+                want = prefs.get(o.get("tag"))
             if want and want in mem:
                 o["default"] = want
     # Сохраняем рабочие ноды текущего конфига роутера в urltest-группах auto/video-auto:
@@ -149,6 +157,16 @@ def main():
                 old_auto += [m for m in (g.get("outbounds") or []) if m in old_out]
         old_auto = list(dict.fromkeys(old_auto))
         new_by_tag = {o.get("tag"): o for o in c.get("outbounds", []) if o.get("tag")}
+        old_gcp, old_proxy = [], []
+        for g in old.get("outbounds", []):
+            if g.get("type") == "selector" and g.get("tag") == "gcp":
+                old_gcp = [m for m in (g.get("outbounds") or []) if m in old_out
+                           and not m.startswith(("my-", "storervpn", "auto", "gcp", "proxy", "video", "media"))]
+            if g.get("type") == "selector" and g.get("tag") == "proxy":
+                old_proxy = [m for m in (g.get("outbounds") or []) if m in old_out
+                             and not m.startswith(("my-", "storervpn", "auto", "gcp", "proxy", "video", "media"))]
+        old_gcp = list(dict.fromkeys(old_gcp))
+        old_proxy = list(dict.fromkeys(old_proxy))
         keep = []
         for tag in old_auto:
             if tag.startswith(("my-", "storervpn", "auto", "video-", "gcp", "proxy", "media")):
@@ -157,6 +175,10 @@ def main():
                 c["outbounds"].append(old_out[tag])
                 new_by_tag[tag] = old_out[tag]
             keep.append(tag)
+        for tag in old_gcp + old_proxy:
+            if tag not in new_by_tag:
+                c["outbounds"].append(old_out[tag])
+                new_by_tag[tag] = old_out[tag]
         for o in c.get("outbounds", []):
             if o.get("type") == "urltest" and o.get("tag") in ("auto", "video-auto"):
                 cur = list(o.get("outbounds") or [])
@@ -164,8 +186,21 @@ def main():
                     if tag not in cur:
                         cur.append(tag)
                 o["outbounds"] = cur
-        if keep:
-            log("сохранены рабочие ноды прошлого конфига в auto: %s" % keep[:8])
+            elif o.get("type") == "urltest" and o.get("tag") == "gcp-auto":
+                cur = list(o.get("outbounds") or [])
+                for tag in old_gcp:
+                    if tag not in cur:
+                        cur.append(tag)
+                o["outbounds"] = cur
+            elif o.get("type") == "selector" and o.get("tag") == "proxy":
+                cur = list(o.get("outbounds") or [])
+                for tag in old_proxy:
+                    if tag not in cur:
+                        cur.append(tag)
+                o["outbounds"] = cur
+        if keep or old_gcp or old_proxy:
+            log("сохранены рабочие ноды прошлого конфига: auto=%s gcp=%s proxy=%s"
+                % (keep[:8], old_gcp[:8], old_proxy[:8]))
     except Exception as e:
         log("не смог перенести ноды прошлого конфига: %s" % e)
     json.dump(c, open(cfg, "w", encoding="utf-8"), ensure_ascii=False, indent=4)
