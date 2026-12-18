@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -296,13 +297,15 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="ограничить число нод (для теста)")
     ap.add_argument("--par", type=int, default=24, help="параллельных проб")
     ap.add_argument("--timeout", type=int, default=8)
-    ap.add_argument("--speed-top", type=int, default=120, help="мерить скорость у N лучших по задержке")
+    ap.add_argument("--speed-top", type=int, default=160, help="мерить скорость у N лучших по задержке")
     ap.add_argument("--speed-par", type=int, default=8, help="параллельных замеров скорости (8: не душим канал N100)")
     ap.add_argument("--speed-bytes", type=int, default=1000000)
     ap.add_argument("--speed-timeout", type=int, default=12)
     ap.add_argument("--min-speed", type=float, default=0.2, help="МБ/с: ниже — нода выбрасывается из конфига")
-    ap.add_argument("--max-extra", type=int, default=140, help="макс. доп. кандидатов из reliable/verified/alive(сканера)/history")
-    ap.add_argument("--backlog", type=int, default=90, help="доп. кандидаты из 35k-бэклога all_links (siblings хороших хостов + ротация)")
+    ap.add_argument("--max-extra", type=int, default=260, help="макс. доп. кандидатов из reliable/verified/alive(сканера)/history")
+    ap.add_argument("--backlog", type=int, default=260, help="доп. кандидаты из 35k-бэклога all_links (siblings хороших хостов + ротация)")
+    ap.add_argument("--fast-min-speed", type=float, default=0.5,
+                    help="МБ/с: порог для auto/video-auto (медленнее не попадают в быстрые urltest-группы)")
     ap.add_argument("--publish-dir", default=OUT_DIR)
     args = ap.parse_args()
 
@@ -313,6 +316,12 @@ def main():
     full = os.path.join(tmp, "config.full.json")
     geo_p = os.path.join(tmp, "geo.json")
     filt = os.path.join(args.publish_dir, "config.json")
+    prev_filt = filt + ".prev-refresh"
+    if os.path.exists(filt):
+        try:
+            shutil.copy2(filt, prev_filt)
+        except Exception:
+            pass
     pin_file = os.path.join(args.publish_dir, "pinned_node")
 
     if not fetch_nodes(src):
@@ -525,7 +534,9 @@ def main():
     except Exception:
         pass
 
-    env2 = {**os.environ, "SINGBOX_SOURCE": src, "SINGBOX_CONFIG": filt}
+    env2 = {**os.environ, "SINGBOX_SOURCE": src, "SINGBOX_CONFIG": filt,
+            "SB_AUTO_URL": os.environ.get("SB_AUTO_URL", "https://www.gstatic.com/generate_204"),
+            "SB_FAST_MIN_SPEED": str(args.fast_min_speed)}
     if pbr_file:
         env2["SINGBOX_PBR_DEST_FILE"] = pbr_file
     if os.path.exists(OWN_NODES):
@@ -630,7 +641,7 @@ def main():
             members = list(gsel.get("outbounds") or [])
             own = {o["tag"] for o in pub.get("outbounds", [])
                    if o.get("tag", "").startswith("my-")}
-            good = [m for m in members if m not in own and m != "auto"]
+            good = [m for m in members if m not in own and m not in ("auto", "gcp-auto")]
             if len(good) < 3:
                 cand = []
                 for ob in pub.get("outbounds", []):
@@ -678,14 +689,65 @@ def main():
     except Exception as exc:
         log(f"проверка default селекторов пропущена: {exc}")
 
+    # Защита от «тощего» прогона: не заменяем живой быстрый конфиг (7+ нод в auto)
+    # конфигом с 1–5 нодами / одной gcp-auto нодой только потому, что замер шумный.
+    try:
+        if os.path.exists(prev_filt):
+            _old = json.load(open(prev_filt, encoding="utf-8"))
+            _new = json.load(open(filt, encoding="utf-8"))
+            def _counts(c):
+                d = {}
+                for o in c.get("outbounds", []):
+                    if o.get("type") == "urltest" and o.get("tag") in ("auto", "video-auto", "gcp-auto"):
+                        d[o["tag"]] = len(o.get("outbounds") or [])
+                return d
+            _oc, _nc = _counts(_old), _counts(_new)
+            _too_sparse = (
+                _nc.get("auto", 0) < max(4, _oc.get("auto", 0) - 1)
+                or (_nc.get("gcp-auto", 0) < 2 and _oc.get("gcp-auto", 0) >= 2)
+            )
+            if _too_sparse and _oc.get("auto", 0) >= 4:
+                shutil.copy2(prev_filt, filt)
+                open(pin_file, "w", encoding="utf-8").write("auto\n")
+                log(f"новый конфиг слишком тощий (auto {_nc.get('auto')}, gcp-auto {_nc.get('gcp-auto')}; "
+                    f"было auto {_oc.get('auto')}, gcp-auto {_oc.get('gcp-auto')}) — оставляю прежний")
+    except Exception as exc:
+        log(f"проверка тощего прогона пропущена: {exc}")
+
     r = sh([SINGBOX, "check", "-c", filt])
     if r.returncode != 0:
         log(f"ОШИБКА: конфиг не прошёл sing-box check: {r.stderr.strip()[:300]}")
         return 1
 
     r = sh([sys.executable, PICK_PIN, "--geo", geo_p, "--config", filt,
-            "--pin-file", pin_file])
+            "--pin-file", pin_file], env={**os.environ, "PICK_PIN_FAST": "1"})
     log((r.stdout or r.stderr).strip()[:300])
+    # Роутер OpenWrt: по умолчанию не сажаем всё на одиночный пин (он флапал на
+    # еле живой ноде); auto/video-auto/gcp-auto — urltest по 8+ быстрым нодам.
+    if os.environ.get("ROUTER_PIN_MODE", "auto").lower() == "auto":
+        try:
+            _c = json.load(open(filt, encoding="utf-8"))
+            for _o in _c.get("outbounds", []):
+                if _o.get("type") != "selector":
+                    continue
+                _mem = _o.get("outbounds") or []
+                if _o.get("tag") == "proxy" and "auto" in _mem:
+                    _o["default"] = "auto"
+                elif _o.get("tag") == "gcp" and "gcp-auto" in _mem:
+                    _o["default"] = "gcp-auto"
+                elif _o.get("tag") in ("video", "media"):
+                    # Сначала свои NaiveProxy (play2go/vdsina по порядку членов),
+                    # затем свободный быстрый video-auto — без простоев на старте.
+                    _own_naive = next((m for m in _mem if m in ("my-naive-play2go", "my-naive")), None)
+                    if _own_naive in _mem:
+                        _o["default"] = _own_naive
+                    elif "video-auto" in _mem:
+                        _o["default"] = "video-auto"
+            json.dump(_c, open(filt, "w", encoding="utf-8"), ensure_ascii=False, indent=4)
+            open(pin_file, "w", encoding="utf-8").write("auto\n")
+            log("пин отключён (ROUTER_PIN_MODE=auto): proxy=auto, gcp=gcp-auto, video/media=свой naive/video-auto")
+        except Exception as exc:
+            log(f"авто-режим без пина не применён: {exc}")
 
     # --- отдельная Antigravity-подписка: только ноды, у которых Google-страна ок ---
     ag_script = os.path.join(SCRIPTS, "make_antigravity.py")

@@ -124,10 +124,18 @@ def score(entry, ob=None):
     if ms > 900:
         s -= 1
     # Пропускная способность: нода с пингом 300 мс и 2 КБ/с мертва для видео.
-    # speed приходит из замера (sb-probe speed_MBps); отсутствует — считаем неизвестной.
+    # Для пина не берём «еле живые»: скорость должна быть измерена и >= 0.3 МБ/с;
+    # отсутствие замера/скорости — тоже отказ (пин не должен флапать на угаданной ноде).
     sp = _speed(entry)
-    if sp is not None and sp < 0.2:
-        return -1
+    if os.environ.get("PICK_PIN_FAST") == "1":
+        # Строгий режим для роутеров (router_refresh): не берём «еле живые» и
+        # ноды с неизвестной скоростью — пин не должен флапать на угаданной ноде.
+        if sp is None or not entry.get("speed_measured", True) or sp < 0.3:
+            return -1
+    else:
+        # Совместимое поведение для старых вызовов/тестов: неизвестная скорость допустима.
+        if sp is not None and sp < 0.2:
+            return -1
     # Страница YouTube с TTFB >5 с — «грузит, но не грузит»; такие IP душит Google
     yt = entry.get("yt_ms")
     try:
@@ -194,7 +202,24 @@ def pick(geo, cfg, min_score=4, prev=""):
     # с vles-10 — 216 мс на пробе, но отказы на реальных коннектах.
     if prev and prev in pool:
         prev_ms = _msof(prev)
-        if scores[prev] >= scores[best] - 1 and (prev_ms == 0 or prev_ms <= 1500):
+        prev_entry = geo.get(node_key(by_tag[prev])) or {}
+        prev_sp = _speed(prev_entry)
+        try:
+            prev_yt = int(prev_entry.get("yt_ms") or 0)
+        except (TypeError, ValueError):
+            prev_yt = 0
+        # Строгий режим (PICK_PIN_FAST=1): липкость только для реально быстрой ноды
+        # (>=0.5 МБ/с, отклик <=1.5с, YouTube TTFB <=5с), иначе деградировавшая
+        # vles-1 цементировалась. Без флага — прежнее поведение для тестов.
+        sticky_ok = True
+        if os.environ.get("PICK_PIN_FAST") == "1":
+            sticky_ok = (
+                prev_sp is not None and prev_sp >= 0.5
+                and 0 < prev_ms <= 1500
+                and (prev_yt == 0 or prev_yt <= 5000)
+            )
+        if (sticky_ok and scores[prev] >= scores[best] - 1
+                and (prev_ms == 0 or prev_ms <= 1500)):
             return prev, scores[prev]
     return best, scores[best]
 
@@ -207,11 +232,28 @@ def apply(cfg, tag):
     """
     changed = []
     for ob in cfg.get("outbounds", []):
-        if ob.get("type") == "selector" and tag in (ob.get("outbounds") or []):
-            if ob.get("tag") == "gcp" and any(str(m).startswith("my-") for m in ob.get("outbounds") or []):
+        if ob.get("type") != "selector":
+            continue
+        members = ob.get("outbounds") or []
+        if tag not in members:
+            continue
+        sel = ob.get("tag")
+        # Видео/медиа: свои NaiveProxy (play2go/vdsina) приоритетнее свободных;
+        # если их нет — оставляем video-auto, чтобы выбирался быстрый живой пул.
+        if sel in ("video", "media"):
+            own_naive = next((m for m in members if m in ("my-naive-play2go", "my-naive")), None)
+            if own_naive:
+                ob["default"] = own_naive
+                changed.append(sel)
                 continue
-            ob["default"] = tag
-            changed.append(ob.get("tag"))
+            if "video-auto" in members:
+                continue
+        if sel == "gcp" and "gcp-auto" in members:
+            continue
+        if sel == "gcp" and any(str(m).startswith("my-") for m in members):
+            continue
+        ob["default"] = tag
+        changed.append(sel)
     return changed
 
 

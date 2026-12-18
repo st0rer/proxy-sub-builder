@@ -38,26 +38,48 @@ pin_delay() {
     curl -s -m 10 "$CLASH/proxies/$1/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=8000" 2>/dev/null \
         | sed -n 's/.*"delay":\([0-9]*\).*/\1/p'
 }
-# В конфигах от sbgen группы gcp-auto больше нет: PUT даёт 400, gcp залипал на
-# дефолте из конфига (мёртвая нода) и Google молчал. Пробуем gcp-auto, иначе auto.
+# gcp-auto — предпочтительный Google-safe urltest, НО только если его фактическая
+# now-нода отвечает (иначе пул мёртв, Google падает у всех LAN-клиентов);
+# тогда временный fallback на auto (в конфиге теперь есть как член gcp).
 put_gcp_auto() {
+    _ga=$(curl -s -m 3 "$CLASH/proxies/gcp-auto" 2>/dev/null | sed -n 's/.*"now": *"\([^"]*\)".*/\1/p')
+    if [ -n "$_ga" ]; then
+        _gd=$(pin_delay "$_ga")
+        if [ -n "$_gd" ] && [ "$_gd" -gt 0 ] && [ "$_gd" -le 6000 ]; then
+            _code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X PUT -H "Content-Type: application/json" \
+                -d '{"name":"gcp-auto"}' "$CLASH/proxies/gcp" 2>/dev/null)
+            case "$_code" in 200|204) log "gcp -> gcp-auto (живой $_ga ${_gd}ms)"; return 0;; esac
+        fi
+    fi
+    # gcp-auto мёртв/тормозит: пробуем auto-fallback (если auto есть среди членов gcp)
     _code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X PUT -H "Content-Type: application/json" \
-        -d '{"name":"gcp-auto"}' "$CLASH/proxies/gcp" 2>/dev/null)
-    case "$_code" in 200|204) return 0;; esac
-    # gcp в urltest auto НЕЛЬЗЯ: там ноды без gemini-гейта -> «страна не
-    # поддерживается». Пробуем пин, иначе оставляем как есть (дефолт конфига = пин).
+        -d '{"name":"auto"}' "$CLASH/proxies/gcp" 2>/dev/null)
+    case "$_code" in 200|204) log "gcp-auto пул недоступен -> временный gcp=auto fallback"; return 0;; esac
     _p=$(cat "$PIN_FILE" 2>/dev/null)
     if [ -n "$_p" ] && [ "$_p" != "auto" ]; then
         _c2=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X PUT -H "Content-Type: application/json" \
             -d "{\"name\":\"$_p\"}" "$CLASH/proxies/gcp" 2>/dev/null)
-        case "$_c2" in 200|204) log "gcp-auto нет -> gcp на пин $_p"; return 0;; esac
+        case "$_c2" in 200|204) log "gcp-auto/auto нет -> gcp на пин $_p"; return 0;; esac
     fi
-    log "gcp-auto нет, пин недоступен — gcp оставляю как есть (не auto)"
+    log "gcp-auto/auto недоступны — gcp оставляю дефолтом из конфига"
     return 1
 }
 to_urltest() {
-    put_sel proxy auto; put_gcp_auto; put_sel video video-auto
+    put_sel proxy auto; put_gcp_auto; put_sel video video-auto; put_sel media video-auto
     echo "auto" > "$PIN_FILE"
+}
+# Свои узлы (OpenWrt: play2go -> vdsina -> xhttp): если живы, proxy/gcp идут на них,
+# а video/media — на первый живой NaiveProxy; свободный быстрый video-auto — только fallback.
+own_video_target() {
+    _ov=$(cat "$PREP/config.json" 2>/dev/null | python3 -c 'import json,sys
+try:
+ c=json.load(sys.stdin)
+ for o in c.get("outbounds",[]):
+  if o.get("tag") in ("media","video") and o.get("type")=="selector":
+   m=[x for x in (o.get("outbounds") or []) if x in ("my-naive-play2go","my-naive")]
+   print(m[0] if m else "video-auto"); break
+except Exception: print("video-auto")' 2>/dev/null)
+    echo "${_ov:-video-auto}"
 }
 
 P_AT=$(cat "$PAT_FILE" 2>/dev/null || true)
@@ -106,7 +128,7 @@ PIN=$(cat "$PIN_FILE" 2>/dev/null)
 # Свои узлы приоритетнее пина: если VDS жив именно сейчас, трафик должен идти через
 # него, а не через free-ноду (это же правило соблюдает update_from_github.sh).
 OWN=""
-for _own in my-wireguard my-hysteria2; do
+for _own in my-naive-play2go my-naive storervpn-xhttp; do
     _d=$(pin_delay "$_own")
     if [ -n "$_d" ] && [ "$_d" -gt 0 ] && [ "$_d" -le 2500 ]; then
         OWN="$_own"
@@ -115,23 +137,24 @@ for _own in my-wireguard my-hysteria2; do
 done
 
 if [ -n "$OWN" ]; then
-    put_sel proxy "$OWN"; put_sel video "$OWN"
-    # Antigravity: Google-регион своего узла проверяем через его же socks-порт
+    put_sel proxy "$OWN"; put_sel gcp "$OWN"
     case "$OWN" in
-        my-wireguard) _sport=1081 ;;
-        my-hysteria2) _sport=1082 ;;
-        *) _sport=1080 ;;
+        my-naive-play2go|my-naive)
+            put_sel video "$OWN"; put_sel media "$OWN"
+            _vt="$OWN" ;;
+        *)
+            _vt=$(own_video_target)
+            put_sel video "$_vt"; put_sel media "$_vt" ;;
     esac
-    # Свой VDS приоритетен для ВСЕГО, включая gcp (Gemini/Antigravity):
-    # 16.12.2026 подтверждено — Google AI его принимает (страна NL), и он быстрый.
-    put_sel gcp "$OWN"
-    log "свой узел жив -> gcp/proxy/video на $OWN"
+    log "свой узел жив -> gcp/proxy=$OWN, video/media=$_vt"
 elif [ -z "$PIN" ] || [ "$PIN" = "auto" ]; then
     to_urltest
-    log "селекторы: urltest (auto/gcp-auto/video-auto)"
+    log "селекторы: urltest (proxy=auto/gcp-auto/video-media=video-auto)"
 else
-    put_sel proxy "$PIN"; put_sel gcp "$PIN"; put_sel video "$PIN"
-    log "селекторы переведены на пин: $PIN"
+    put_sel proxy "$PIN"; put_sel gcp "$PIN"
+    _vt=$(own_video_target)
+    put_sel video "$_vt"; put_sel media "$_vt"
+    log "селекторы: proxy/gcp на пин $PIN, video/media -> $_vt"
     _pf=0
     for _ in 1 2 3; do
         _d=$(pin_delay "$PIN")
