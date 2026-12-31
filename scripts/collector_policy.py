@@ -286,13 +286,17 @@ def strong_probe_ok(row):
     """
     if not isinstance(row, dict):
         return False
-    if row.get("yt_media_ok") is not True:
+    if row.get("yt_media_ok") is False:
         return False
     if row.get("tg_ok") is False or row.get("rt_ok") is False:
         return False
+    # Старые записи verified.json не содержали yt_media_ok/stage: если Gemini
+    # подтверждён как ok, это по-прежнему сильное доказательство. Новые пробы
+    # с gstatic + googlevideo открывают rescue даже при gemini=err/sorry.
     if str(row.get("gemini") or "") == "ok":
         return True
-    return str(row.get("stage") or "") == "gstatic"
+    return (row.get("yt_media_ok") is True
+            and str(row.get("stage") or "") == "gstatic")
 
 
 def speed_gate_ok(row, min_speed):

@@ -688,6 +688,25 @@ def collect():
     bloater_cap = int(os.environ.get("SCAN_BLOATER_CAP", "350"))
     tier1_raw = set()
     link_sources = {}
+    # Известные живые (свежий verified/alive) сохраняем даже при cap источника:
+    # иначе случайная выборка из огромного фида может выкинуть уже проверенную ноду.
+    protected = set()
+    for fn in ("verified.json", "alive.json"):
+        try:
+            raw_p = os.path.join(CACHE, fn)
+            if not os.path.exists(raw_p):
+                continue
+            data = json.load(open(raw_p, encoding="utf-8"))
+            if fn == "verified.json":
+                raws = [r.get("link") for r in data if isinstance(r, dict)]
+            else:
+                raws = list(data.keys()) if isinstance(data, dict) else []
+            for raw_l in raws:
+                if isinstance(raw_l, str) and "://" in raw_l:
+                    protected.add(ffv.normalize_link(ffv.safe_url_unescape(re.split(r"#", raw_l)[0])))
+        except Exception:
+            pass
+    capped_any = False
     seen_hashes = set()
     _src_workers = (cpolicy.env_int("SCAN_SOURCE_WORKERS", "sources.workers", 32)
                     if cpolicy is not None else int(os.environ.get("SCAN_SOURCE_WORKERS", "32")))
@@ -712,6 +731,7 @@ def collect():
             # Ограничиваем "шумные" не-Tier1 фиды, но никогда не теряем редкие схемы (anytls/tuic/hy2)
             src_cap = BIG_SOURCE_CAPS.get(name, bloater_cap)
             if (not is_t1) and (ucb_weights.get(name, {}).get("bloater") or len(found) > 2500) and len(found) > src_cap:
+                capped_any = True
                 rare_keep = [x for x in found if x.startswith(("anytls://", "tuic://", "hy2://", "hysteria2://", "hysteria://"))]
                 other_list = sorted(x for x in found if x not in set(rare_keep))
                 rnd_b = random.Random(int(time.time() // 3600))
@@ -740,6 +760,7 @@ def collect():
     # хвосты после '#' — это чужие ссылки/эмодзи, они ломают YAML: отрезаем
     links = {re.split(r"#", l)[0] for l in links}
     links = {ffv.normalize_link(ffv.safe_url_unescape(l)) for l in links}   # чиним перепутанные схемы
+    links |= protected
     ALLOWED = ("vless", "vmess", "hy2", "hysteria2", "hysteria",
                "trojan", "ss", "ssr", "tuic", "anytls", "juicity")
     links = [l for l in sorted(links) if l.split("://")[0] in ALLOWED]
@@ -766,7 +787,11 @@ def collect():
             prev_links = json.load(open(LINKS_F, encoding="utf-8"))
         except Exception:
             prev_links = []
-    if len(prev_links) >= 5000 and len(links) < int(len(prev_links) * 0.30):
+    protected_ok = protected.issubset(set(links))
+    intentional_shrink = (capped_any and protected_ok and len(links) >= 5000
+                          and len(prev_links) >= 5000
+                          and len(links) < int(len(prev_links) * 0.30))
+    if len(prev_links) >= 5000 and len(links) < int(len(prev_links) * 0.30) and not intentional_shrink:
         print(f"!! collect: скачано слишком мало ({len(links)} < 30% от {len(prev_links)}) — сохраняю прежний all_links.json с подмешиванием новых", flush=True)
         merged_links = sorted(set(prev_links) | set(links))
         with open(LINKS_F, "w", encoding="utf-8") as f:
@@ -789,6 +814,8 @@ def collect():
         with open(LINK_SRC_F, "w", encoding="utf-8") as f:
             json.dump(link_sources, f)
     else:
+        if intentional_shrink:
+            print(f"collect: пул уменьшен source-cap ({len(prev_links)} -> {len(links)}), все известные живые сохранены", flush=True)
         with open(LINKS_F, "w", encoding="utf-8") as f:
             json.dump(sorted(links), f)
         with open(TIER1_F, "w", encoding="utf-8") as f:
@@ -2280,8 +2307,12 @@ def _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv):
         rr = row_by_tag.get(t, {})
         out.append({"link": link, "proto": link.split("://")[0], "ip": ip,
                     "cc": g["cc"], "city": g["city"], "isp": g["isp"],
-                    "delay": delay, "speed_MBps": sp, "speed_measured": sp_ok,
+                    "delay": delay, "speed_MBps": sp, "speed": sp,
+                    "speed_measured": sp_ok,
                     "gemini": rr.get("gemini") or "", "ag": str(rr.get("ag") or ""),
+                    "stage": rr.get("stage") or "",
+                    "yt_media_ok": rr.get("yt_media_ok"),
+                    "udp_ok": rr.get("udp_ok"),
                     "yt_ms": int(rr.get("yt_ms") or 0), "high_port": bool(rr.get("high_port")),
                     "tg_ok": bool(rr.get("tg_ok")), "rt_ok": bool(rr.get("rt_ok"))})
         print(f"   {g['cc']} {g['city'][:14]:<14} {delay:>5}ms {sp:>6.2f} MB/s "
@@ -2543,6 +2574,9 @@ def verify(n=45):
                 "delay": v.get("delay", 0),
                 "gemini": v.get("gemini") or prev_d.get("gemini") or "",
                 "ag": str(v.get("ag") or prev_d.get("ag") or ""),
+                "stage": v.get("stage") or prev_d.get("stage") or "",
+                "yt_media_ok": v.get("yt_media_ok") if "yt_media_ok" in v else prev_d.get("yt_media_ok"),
+                "udp_ok": v.get("udp_ok") if "udp_ok" in v else prev_d.get("udp_ok"),
                 "yt_ms": int(v.get("yt_ms") or prev_d.get("yt_ms") or 0),
                 "high_port": bool(v.get("high_port")) if "high_port" in v else bool(prev_d.get("high_port")),
                 "tg_ok": bool(v.get("tg_ok")),
@@ -2621,9 +2655,13 @@ def verify(n=45):
             "isp": hv.get("isp") or "",
             "delay": int(hv.get("delay") or 200),
             "speed_MBps": round(sp, 2),
-            "speed_measured": True,
+            "speed": round(sp, 2),
+            "speed_measured": bool(hv.get("speed_measured", True)),
             "gemini": hv.get("gemini") or "",
             "ag": str(hv.get("ag") or ""),
+            "stage": hv.get("stage") or "",
+            "yt_media_ok": hv.get("yt_media_ok"),
+            "udp_ok": hv.get("udp_ok"),
             "yt_ms": int(hv.get("yt_ms") or 0),
             "high_port": bool(hv.get("high_port")),
             "tg_ok": bool(hv.get("tg_ok")),

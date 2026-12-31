@@ -112,6 +112,10 @@ class TestCollectorPolicy(unittest.TestCase):
         gstatic_media = {"delay": 400, "speed_measured": True, "speed": 0.0,
                          "gemini": "err", "stage": "gstatic", "yt_media_ok": True}
         self.assertTrue(cp.speed_gate_ok(gstatic_media, 0.15))
+        # Старые verified.json без yt_media_ok/stage, но с gemini=ok — не терять
+        legacy_ok = {"delay": 472, "speed_measured": True, "speed": 0.0,
+                     "gemini": "ok", "tg_ok": True, "rt_ok": True}
+        self.assertTrue(cp.speed_gate_ok(legacy_ok, 0.15))
 
     def test_source_policy_profiles_and_env(self):
         bal = cp.load_policy(env={})

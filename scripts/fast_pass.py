@@ -159,7 +159,17 @@ def merge_and_publish(rows, alive_links, link_origins=None):
             alive_map[link] = r.get("delay", 0)
             vf_by_link[link] = {"link": link, "proto": r.get("proto", ""),
                                 "delay": r.get("delay", 0),
-                                "speed_MBps": float(r.get("speed_MBps") or 0)}
+                                "speed_MBps": float(r.get("speed_MBps") or 0),
+                                "speed": float(r.get("speed_MBps") or 0),
+                                "speed_measured": r.get("speed_measured", True),
+                                "gemini": r.get("gemini") or "",
+                                "ag": r.get("ag") or "",
+                                "stage": r.get("stage") or "",
+                                "yt_media_ok": r.get("yt_media_ok"),
+                                "udp_ok": r.get("udp_ok"),
+                                "yt_ms": r.get("yt_ms", 0),
+                                "tg_ok": r.get("tg_ok"),
+                                "rt_ok": r.get("rt_ok")}
             if link_origins and link in link_origins:
                 ch = link_origins[link]
                 if ch in stats:
