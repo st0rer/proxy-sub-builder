@@ -176,6 +176,8 @@ def extra_links():
     out_dir = os.environ.get("SUB_OUT") or OUT
     prev = os.path.join(out_dir, "nodes.txt")
     prev_ru = os.path.join(out_dir, "countries", "RU.txt")
+    is_mobile = ("yota" in out_dir.lower() or "mobile" in out_dir.lower()
+                 or "mobile" in os.path.basename(os.environ.get("SUB_FROM", "")).lower())
     include_prev_ru = (
         os.environ.get("SUB_COUNTRIES", "1") == "1"
         and os.environ.get("SUB_COUNTRIES_ALLOW_RU", "1") == "1"
@@ -194,10 +196,11 @@ def extra_links():
     # возраст: нода, которую не подтверждали дольше MAX_AGE_H часов, уходит из
     # подписки — иначе мёртвые накапливаются и клиент перебирает трупы
     try:
-        hist = json.load(open(os.path.join(CACHE, "history.json")))
+        hist_name = "mobile_history.json" if is_mobile else "history.json"
+        hist = json.load(open(os.path.join(CACHE, hist_name)))
     except Exception:
         hist = {}
-    max_age = float(os.environ.get("SUB_MAX_AGE_H", "72")) * 3600
+    max_age = float(os.environ.get("SUB_MAX_AGE_H", "24")) * 3600
     now = time.time()
     keep, aged = [], 0
     seen_keep = set()
@@ -217,7 +220,12 @@ def extra_links():
                     continue
             else:
                 ts = float(entry or 0)
-            if ts and now - ts > max_age:
+            if not ts:
+                # Нет отметки последней успешной проверки — это старый хвост
+                # прошлой подписки, а не подтверждённая живая нода.
+                aged += 1
+                continue
+            if now - ts > max_age:
                 aged += 1
                 continue          # давно не подтверждалась
             seen_keep.add(l)
