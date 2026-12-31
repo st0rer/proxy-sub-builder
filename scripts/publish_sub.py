@@ -79,6 +79,7 @@ def yaml_proxy(p):
 
 
 OWNED = os.path.join(paths.SECRETS, "owned_nodes.txt")
+_LAST_EXTRA_AGED = 0
 
 
 SKIP_HOSTS = [h.strip() for h in os.environ.get("SUB_SKIP_HOSTS", "").split(",") if h.strip()]
@@ -160,6 +161,8 @@ def calc_node_score(hist_entry, speed=None, gemini=None, ag=None, yt_ms=None, hi
 
 
 def extra_links():
+    global _LAST_EXTRA_AGED
+    _LAST_EXTRA_AGED = 0
     """EXTRA_LINKS=<file> — добавить ноды из другого набора (например, прошлые
     проверенные vless, когда текущий прогон собран только по hy2).
 
@@ -234,6 +237,7 @@ def extra_links():
     _collect_prev(prev, allow_ru)
     if include_prev_ru:
         _collect_prev(prev_ru, True)
+    _LAST_EXTRA_AGED = aged
     if aged:
         print(f"убрано по возрасту (> {max_age/3600:.0f} ч без проверки): {aged}")
     return keep
@@ -825,6 +829,8 @@ def main():
             print(f"сжатие {prev} -> {len(links)} разрешено: старые ноды проверены и мертвы")
         elif stale_gate_pruned > 0 and len(links) >= min_nodes:
             print(f"сжатие {prev} -> {len(links)} разрешено: гейт отсеял {stale_gate_pruned} мёртвых нод")
+        elif globals().get("_LAST_EXTRA_AGED", 0) > 0 and len(links) >= min_nodes:
+            print(f"сжатие {prev} -> {len(links)} разрешено: старые неподтверждённые ноды удалены по возрасту ({_LAST_EXTRA_AGED})")
         elif prev_age_h >= 18.0 and len(links) >= min_nodes:
             print(f"сжатие {prev} -> {len(links)} разрешено: прошлый список устарел ({prev_age_h:.1f} ч)")
         else:
