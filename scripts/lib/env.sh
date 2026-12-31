@@ -21,8 +21,6 @@
 if [ -z "${PY_SCRAPLING:-}" ]; then
   if [ -x "$HOME/.hermes/venvs/scrapling/bin/python3" ]; then
     PY_SCRAPLING="$HOME/.hermes/venvs/scrapling/bin/python3"
-  elif [ -x "/home/user/.hermes/venvs/scrapling/bin/python3" ]; then
-    PY_SCRAPLING="/home/user/.hermes/venvs/scrapling/bin/python3"
   else
     PY_SCRAPLING="python3"
   fi

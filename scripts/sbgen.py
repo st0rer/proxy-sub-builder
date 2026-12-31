@@ -555,7 +555,8 @@ def main():
     # отсутствии быстрых safe-нод даёт Gemini/Antigravity рабочий выход вместо
     # «страна не поддерживается» на google_bad автопуле.
     extra_safe_tags = []
-    _extra_path = os.environ.get("SINGBOX_EXTRA_GCP", "/home/user/.hermes/secrets/extra_gcp_safe.json")
+    _extra_path = os.environ.get("SINGBOX_EXTRA_GCP",
+                                 os.path.expanduser("~/.hermes/secrets/extra_gcp_safe.json"))
     if _extra_path and os.path.exists(_extra_path):
         try:
             _ex = json.load(open(_extra_path, encoding="utf-8"))

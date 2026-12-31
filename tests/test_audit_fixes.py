@@ -107,7 +107,7 @@ class TestAuditFixes(unittest.TestCase):
         self.assertLessEqual(budgets["vless"], 95)
 
     def test_geoip_mmdb_lookup_if_available(self):
-        if os.path.exists("/home/user/.proxy-sub/scratch/geoip.metadb"):
+        if os.path.exists(os.path.expanduser("~/.proxy-sub/scratch/geoip.metadb")):
             res = cdb.geoip_lookup("8.8.8.8")
             self.assertEqual(res.get("cc"), "US")
 

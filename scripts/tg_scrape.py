@@ -91,8 +91,7 @@ def _setup_scrapling():
         from scrapling.fetchers import Fetcher
         return True
     except ImportError:
-        for vpath in ("/home/user/.hermes/venvs/scrapling/lib/python3.11/site-packages",
-                      os.path.expanduser("~/.hermes/venvs/scrapling/lib/python3.11/site-packages")):
+        for vpath in (os.path.expanduser("~/.hermes/venvs/scrapling/lib/python3.11/site-packages"),):
             if os.path.exists(vpath) and vpath not in sys.path:
                 sys.path.insert(0, vpath)
                 try:

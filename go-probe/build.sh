@@ -19,7 +19,7 @@ if [ ! -d "$FORK" ]; then
   "$GO" mod tidy
 fi
 tags="with_quic,with_utls,with_xhttp"
-mkdir -p /home/user/bin
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 "$GO" build -tags "$tags" -ldflags="-s -w" -o /home/user/bin/sb-probe .
+mkdir -p "$HOME/bin"
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 "$GO" build -tags "$tags" -ldflags="-s -w" -o "$HOME/bin/sb-probe" .
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 "$GO" build -tags "$tags" -ldflags="-s -w" -o sb-probe-arm64 .
-ls -lh /home/user/bin/sb-probe sb-probe-arm64
+ls -lh "$HOME/bin/sb-probe" sb-probe-arm64
