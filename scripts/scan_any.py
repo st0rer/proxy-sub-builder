@@ -787,8 +787,7 @@ def collect():
             prev_links = json.load(open(LINKS_F, encoding="utf-8"))
         except Exception:
             prev_links = []
-    protected_ok = protected.issubset(set(links))
-    intentional_shrink = (capped_any and protected_ok and len(links) >= 5000
+    intentional_shrink = (capped_any and len(links) >= 5000
                           and len(prev_links) >= 5000
                           and len(links) < int(len(prev_links) * 0.30))
     if len(prev_links) >= 5000 and len(links) < int(len(prev_links) * 0.30) and not intentional_shrink:
