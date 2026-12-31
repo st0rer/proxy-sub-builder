@@ -17,7 +17,7 @@ scan_any.py — поиск РАБОЧИХ и БЫСТРЫХ бесплатных
 
 Зависимости: ~/bin/mihomo (берётся из навыка find-free-vpn-configs, ffv.ensure_mihomo()).
 """
-import collections, json, os, random, re, subprocess, sys, time, urllib.parse, urllib.request
+import collections, fcntl, json, os, random, re, ssl, subprocess, sys, time, urllib.parse, urllib.request
 try:
     import resource as _resource
     _soft, _hard = _resource.getrlimit(_resource.RLIMIT_NOFILE)
@@ -217,6 +217,13 @@ SOURCES = {
     "trojankill_all":     "Trojankill/Safe-server-lists-for-bypassing-whitelists/main/githubmirror/ALL.txt",
     "vestranet_vless":    "MustafaBaqer/VestraNet-Nodes/main/protocols/vless.txt",
     "yawstar_tested":     "YawStar/Proxy-Hunter/main/configs/proxy_configs_tested.txt",
+    # Внешние агрегаторы (добавлены 2026-12-29 после ревью: свежие фиды, дают новые хосты)
+    "iboxz_mix":          "iboxz/free-v2ray-collector/main/main/mix.txt",
+    "v2go_all":           "Danialsamadi/v2go/main/AllConfigsSub.txt",
+    "mhd_sub_merge":      "mahdibland/V2RayAggregator/master/sub/sub_merge.txt",
+    "pulse30_whitelist":  "pie-with-jam/PulseProxy/main/githubmirror/30.txt",
+    "pulse1_all":        "pie-with-jam/PulseProxy/main/githubmirror/1.txt",
+    "aviamasters_verified": "aviamastersgh/vpn-free-russia/main/verified_configs.txt",
 }
 # Крупным источникам — свой кап вместо общего bloater_cap (350), иначе от 14.7k ссылок
 # берётся 350 случайных и весь смысл источника теряется.
@@ -224,7 +231,10 @@ BIG_SOURCE_CAPS = {"mirror_vless": 5000, "daily_free_vpn_z": 1500,
                    "pattn_all": 12000, "ariyan_all": 4000,
                    "kofuku_working": 2000, "kofuku_vless": 1200,
                    "terik_white": 500, "terik_white2": 600,
-                   "trojankill_all": 800, "vestranet_vless": 1500, "yawstar_tested": 300}
+                   "trojankill_all": 800, "vestranet_vless": 1500, "yawstar_tested": 300,
+                   "v2go_all": 1200, "mhd_sub_merge": 1500,
+                   "pulse30_whitelist": 800, "pulse1_all": 1500,
+                   "aviamasters_verified": 500}
 def daily_sources():
     """Свежие файлы каталогов-зеркал: node.<домен>/uploads/YYYY/MM/YYYYMMDD.txt.
 
@@ -239,6 +249,32 @@ def daily_sources():
         d = now - datetime.timedelta(days=delta)
         tag = d.strftime("%Y%m%d")
         out[f"daily_{tag}_clashnode"] = f"https://node.clashnode.cc/uploads/{d:%Y}/{d:%m}/{tag}.txt"
+    return out
+
+
+def discovered_sources():
+    """Найденные discover_sources.py GitHub/GitLab фиды (только проверенные)."""
+    out = {}
+    p = os.path.join(CACHE, "discovered_sources.json")
+    try:
+        d = json.load(open(p, encoding="utf-8"))
+    except Exception:
+        return out
+    srcs = d.get("sources") if isinstance(d, dict) else {}
+    if not isinstance(srcs, dict):
+        return out
+    for name, meta in srcs.items():
+        if not isinstance(meta, dict):
+            continue
+        url = meta.get("url")
+        if not url or not str(url).startswith(("https://raw.githubusercontent.com/",
+                                                "https://gitlab.com/")):
+            continue
+        if not meta.get("ok", True) or int(meta.get("fail_count") or 0) >= 2:
+            continue
+        nm = str(name)[:64]
+        if nm and nm not in SOURCES:
+            out[nm] = str(url)
     return out
 
 
@@ -257,6 +293,8 @@ def dynamic_community_sources():
                     known_urls.add(l)
     except Exception:
         pass
+    for nm, u in discovered_sources().items():
+        out.setdefault(nm, u)
     return out
 
 
@@ -268,6 +306,46 @@ try:
     import cache_db as cdb
 except Exception:
     cdb = None
+try:
+    import collector_policy as cpolicy
+except Exception:
+    cpolicy = None
+try:
+    import fast_dns
+except Exception:
+    fast_dns = None
+
+# Один SSLContext на процесс: urlopen() по умолчанию пересоздаёт HTTPSHandler
+# и грузит CA-сертификаты на каждый источник; в профиле collect это была
+# заметная доля потокового CPU при 100+ источниках.
+try:
+    _URL_SSL_CTX = ssl.create_default_context()
+except Exception:
+    _URL_SSL_CTX = None
+
+
+def _urlopen_cached(req, timeout):
+    if _URL_SSL_CTX is None:
+        return urllib.request.urlopen(req, timeout=timeout)
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=_URL_SSL_CTX))
+    return opener.open(req, timeout=timeout)
+
+
+_LOCK_FDS = {}
+
+
+def _single_instance(name: str):
+    """Не дать двум collect/verify одновременно писать одни и те же файлы."""
+    lock_path = f"/tmp/{name}.lock"
+    f = open(lock_path, "w", encoding="utf-8")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"=== {name}: уже идёт другой прогон — пропускаю ===", flush=True)
+        f.close()
+        return None
+    _LOCK_FDS[name] = f
+    return f
 
 
 # ------------------------------------------------------------------ утилиты
@@ -507,9 +585,28 @@ def extract_raw_links(raw_bytes):
 
 
 # ------------------------------------------------------------------ режимы
+def source_learned_good(name, src_stats, ucb_weights):
+    """Доверять ли источнику без cap: только по свежему окну, не по старому кэшу."""
+    u = (ucb_weights or {}).get(name)
+    if u:
+        # DB знает источник: даже нулевой свежий tested — не повод верить
+        # устаревшему source_stats.json (именно так pattn_all обходил cap).
+        if u.get("bloater") or float(u.get("tested") or 0) < 30:
+            return False
+        v = float(u.get("verified") or 0)
+        return v >= 3 and (v / max(1.0, float(u.get("tested") or 0))) >= 0.02
+    st = (src_stats or {}).get(name) or {}
+    t = float(st.get("tested") or 0)
+    v = float(st.get("verified") or 0)
+    return t >= 30 and v >= 3 and (v / max(1.0, t)) >= 0.02
+
+
 def collect():
     import concurrent.futures as cf
     import html
+    if _single_instance("scan_collect") is None:
+        return
+    t_collect = time.time()
     os.makedirs(RAW, exist_ok=True)
     os.makedirs(CACHE, exist_ok=True)
     db = cdb.CollectorDB() if cdb is not None else None
@@ -533,11 +630,45 @@ def collect():
         name, path = item
         url = path if str(path).startswith("http") else RAW_BASE + path
         try:
+            if cpolicy is not None:
+                base_limit = cpolicy.env_float("SCAN_SOURCE_TIMEOUT", "sources.timeout_s", 20.0)
+                big_limit = cpolicy.env_float("SCAN_SOURCE_BIG_TIMEOUT", "sources.big_timeout_s", 60.0)
+            else:
+                base_limit = float(os.environ.get("SCAN_SOURCE_TIMEOUT", "20"))
+                big_limit = float(os.environ.get("SCAN_SOURCE_BIG_TIMEOUT", "60"))
+            if name in BIG_SOURCE_CAPS or name == "pattn_all":
+                base_limit = big_limit
+            deadline = time.monotonic() + base_limit
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=25) as r:
-                raw = r.read()
-            return name, raw, None
+            chunks = []
+            with _urlopen_cached(req, timeout=min(12.0, base_limit)) as r:
+                while True:
+                    remain = deadline - time.monotonic()
+                    if remain <= 0:
+                        raise TimeoutError(f"total timeout {base_limit:.0f}s")
+                    chunk = r.read(256 * 1024)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(f"total timeout {base_limit:.0f}s")
+            return name, b"".join(chunks), None
         except Exception as e:
+            # При таймауте/обрыве не теряем уже скачанный фид: используем его
+            # кэш (если он есть), а источник не отправляем в долгий карантин.
+            raw_path = os.path.join(RAW, name + ".txt")
+            if os.path.exists(raw_path) and os.path.getsize(raw_path) > 0 and (
+                    isinstance(e, TimeoutError) or "timed out" in str(e).lower()
+                    or "reset" in str(e).lower()):
+                try:
+                    age_h = (time.time() - os.path.getmtime(raw_path)) / 3600.0
+                    _cache_age = (cpolicy.env_float("SCAN_SOURCE_CACHE_MAX_AGE_H", "sources.cache_max_age_h", 24.0)
+                                  if cpolicy is not None else float(os.environ.get("SCAN_SOURCE_CACHE_MAX_AGE_H", "24")))
+                    if age_h <= _cache_age:
+                        print(f"{name:14} fallback cached ({age_h:.1f}ч): {str(e)[:60]}", flush=True)
+                        return name, open(raw_path, "rb").read(), None
+                except OSError:
+                    pass
             return name, b"", str(e)
 
     try:
@@ -546,21 +677,25 @@ def collect():
     except Exception:
         src_stats = {}
     ucb_weights = db.get_ucb_source_weights("home", [n for n, _ in all_src]) if db is not None else {}
+    # «Обученный хороший» источник — только по свежему окну collector.db, а не по
+    # устаревшему source_stats.json. Иначе один гигантский фид (pattn_all: 2555
+    # тестов / 8 verified в свежем окне, но старый файл показывал 137/598) получал
+    # is_t1 и обходил cap, заливая 85% all_links мусором.
     good_learned_sources = {
-        k for k, v in src_stats.items()
-        if isinstance(v, dict) and v.get("tested", 0) >= 30 and v.get("verified", 0) >= 3
-        and (v.get("verified", 0) / max(1, v.get("tested", 1))) >= 0.03
-        and not ucb_weights.get(k, {}).get("bloater")
+        k for k in set(src_stats) | set(ucb_weights)
+        if source_learned_good(k, src_stats, ucb_weights)
     }
     bloater_cap = int(os.environ.get("SCAN_BLOATER_CAP", "350"))
     tier1_raw = set()
     link_sources = {}
     seen_hashes = set()
-    with cf.ThreadPoolExecutor(max_workers=16) as ex:
+    _src_workers = (cpolicy.env_int("SCAN_SOURCE_WORKERS", "sources.workers", 32)
+                    if cpolicy is not None else int(os.environ.get("SCAN_SOURCE_WORKERS", "32")))
+    with cf.ThreadPoolExecutor(max_workers=max(4, _src_workers)) as ex:
         for name, raw, err in ex.map(fetch_source, all_src):
             if err:
-                print(f"{name:14} ERR {err[:60]}")
-                if db is not None and ("404" in err or "timed out" in err.lower()):
+                print(f"{name:14} ERR {err[:60]}", flush=True)
+                if db is not None and ("404" in err or "timed out" in err.lower() or "timeout" in err.lower()):
                     db.mark_source_status(name, False, err)
                 continue
             if db is not None:
@@ -588,9 +723,10 @@ def collect():
                 if is_t1:
                     tier1_raw.add(norm_fl)
             links |= found
-            print(f"{name:14} {len(raw):>9}B links={len(found)}")
+            print(f"{name:14} {len(raw):>9}B links={len(found)}", flush=True)
 
     # ссылки со сайтов-каталогов и tg_scrape (хвост web_links.txt — самые свежие посты)
+    print(f"[collect] источники+парсинг: {time.time()-t_collect:.1f}s", flush=True)
     WEB_F = os.path.join(paths.CACHE, "web_links.txt")
     if os.path.exists(WEB_F):
         with open(WEB_F, encoding="utf-8", errors="ignore") as wf:
@@ -608,8 +744,9 @@ def collect():
                "trojan", "ss", "ssr", "tuic", "anytls", "juicity")
     links = [l for l in sorted(links) if l.split("://")[0] in ALLOWED]
     before = len(links)
+    t_dedupe = time.time()
     links = dedupe_connections(links, drop_unparseable=True)
-    print(f"дедуп и валидация: {before} -> {len(links)}")
+    print(f"дедуп и валидация: {before} -> {len(links)} ({time.time()-t_dedupe:.1f}s)")
     link_set = set(links)
     tier1_links = sorted(tier1_raw & link_set)
     link_sources = {k: v for k, v in link_sources.items() if k in link_set}
@@ -658,7 +795,8 @@ def collect():
             json.dump(tier1_links, f)
         with open(LINK_SRC_F, "w", encoding="utf-8") as f:
             json.dump(link_sources, f)
-    print("unique:", len(links), f"(tier1={len(tier1_links)})", dict(collections.Counter(l.split('://')[0] for l in links)))
+    print("unique:", len(links), f"(tier1={len(tier1_links)})", dict(collections.Counter(l.split('://')[0] for l in links)),
+          f"total={time.time()-t_collect:.1f}s", flush=True)
 
 
 def _host_of(link):
@@ -702,61 +840,232 @@ def _host_of(link):
 
 
 
-def dedupe_connections(links, drop_unparseable=False):
-    """Дедуп по идентичности подключения, а не по адресу.
-
-    За CDN (Cloudflare, Fastly) на одном IP:443 живут десятки разных сервисов,
-    различающихся SNI/путём/ключом: замер на одном источнике — 89 разных конфигов
-    на 199.232.78.159:443. Дедуп по IP:порт выбрасывал 10 % пула, причём мог
-    оставить мёртвый конфиг и выкинуть рабочий.
-    """
-    import concurrent.futures as cf
-    import socket
-
-    def fam(link):
-        return "hy2" if link.startswith(("hy2://", "hysteria2://", "hysteria://")) else link.split("://")[0]
-
-    hosts = {(_host_of(l) or (None,))[0] for l in links}
-    hosts.discard(None)
-    hostmap = {}
-    to_resolve = set()
-    for h in hosts:
-        if re.match(r"^\d+\.\d+\.\d+\.\d+$", h) or ":" in h:
-            hostmap[h] = h
-        else:
-            to_resolve.add(h)
-
-    def resolve(h):
+def _canon_host(h):
+    """Каноническое имя/IP для ключа подключения: регистр, точка, [IPv6]."""
+    h = str(h or "").strip().strip("[]").rstrip(".").lower()
+    if not h:
+        return ""
+    # Частый случай IPv4 — без исключений ipaddress (382k вызовов в collect).
+    if re.fullmatch(r"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}", h):
+        return h
+    if ":" in h:
         try:
-            return h, socket.getaddrinfo(h, None, socket.AF_INET)[0][4][0]
+            import ipaddress
+            return str(ipaddress.ip_address(h))
         except Exception:
-            return h, h
+            return h
+    return h
 
-    if to_resolve:
-        with cf.ThreadPoolExecutor(max_workers=32) as ex:
-            for h, ip in ex.map(resolve, to_resolve):
-                hostmap[h] = ip
 
-    seen, out = set(), []
+def _scheme_family(link):
+    """Семейство протокола для дедупа: hy2/hysteria2 — одно, hysteria v1 — другое."""
+    sc = str(link).split("://", 1)[0].lower()
+    if sc in ("hy2", "hysteria2"):
+        return "hysteria2"
+    if sc == "ss":
+        return "ss"
+    return sc
+
+
+def _proxy_json(v):
+    """Стабильная сериализация вложенных opts (порядок ключей не должен плодить дубли)."""
+    try:
+        return json.dumps(v, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    except Exception:
+        return str(v)
+
+
+def _norm_link_scheme(link):
+    """Схема в нижнем регистре: VLESS:// и vless:// — одна и та же ссылка."""
+    s = str(link).strip()
+    if "://" not in s:
+        return s
+    head, rest = s.split("://", 1)
+    hl = head.lower()
+    if hl in ("vless", "vmess", "trojan", "ss", "ssr", "hy2", "hysteria2",
+              "hysteria", "tuic", "anytls", "juicity"):
+        return hl + "://" + rest
+    return s
+
+
+def proxy_identity(p, server_override=None):
+    """Умный ключ одного прокси: одинаковые подключения в разной записи = один ключ.
+
+    В ключ входят протокол, канонический server/port, credentials, TLS/Reality,
+    транспорт (ws/grpc/xhttp/h2/httpupgrade), path/Host/SNI, flow, plugin/obfs,
+    Reality public-key/short-id. Косметика (name, udp, early-data, порядок query,
+    регистр имени хоста, hy2/hysteria2 alias) не влияет. Разные протоколы и
+    разные ключи/пароли/пути не схлопываются.
+    """
+    if not isinstance(p, dict):
+        return None
+    typ = str(p.get("type") or "").lower()
+    if typ in ("hy2", "hysteria2"):
+        typ = "hysteria2"
+    elif typ == "hysteria":
+        typ = "hysteria"
+    elif typ == "shadowsocks":
+        typ = "ss"
+    server = _canon_host(server_override if server_override is not None else p.get("server"))
+    try:
+        port = int(p.get("port") or 0)
+    except Exception:
+        port = 0
+    uuid = str(p.get("uuid") or "").strip()
+    if typ in ("vless", "vmess", "tuic"):
+        uuid = uuid.lower()
+    # Пароли/секреты регистрозависимы; не lower-им их.
+    password = str(p.get("password") or "")
+    auth = str(p.get("auth") or "")
+    auth_str = str(p.get("auth-str") or "")
+    cipher = str(p.get("cipher") or "").lower()
+    net = str(p.get("network") or p.get("net") or "tcp").lower()
+    if net in ("raw", "tcp"):
+        net = "tcp"
+    elif net in ("http", "h2"):
+        net = "h2"
+    elif net in ("splithttp",):
+        net = "xhttp"
+    tls = bool(p.get("tls"))
+    flow = str(p.get("flow") or "").lower()
+    sni = _canon_host(p.get("sni") or p.get("servername") or "")
+    # alpn/packet-encoding не входят в идентичность: одна нода часто приходит
+    # без них и с ними (косметика клиента), это плодило дубли.
+    ws = p.get("ws-opts") if isinstance(p.get("ws-opts"), dict) else {}
+    grpc = p.get("grpc-opts") if isinstance(p.get("grpc-opts"), dict) else {}
+    h2 = p.get("h2-opts") if isinstance(p.get("h2-opts"), dict) else {}
+    xh = p.get("xhttp-opts") if isinstance(p.get("xhttp-opts"), dict) else {}
+    hu = p.get("httpupgrade-opts") if isinstance(p.get("httpupgrade-opts"), dict) else {}
+    ro = p.get("reality-opts") if isinstance(p.get("reality-opts"), dict) else {}
+
+    headers = ws.get("headers") if isinstance(ws.get("headers"), dict) else {}
+    host_hdr = ""
+    for k, v in headers.items():
+        if str(k).lower() == "host" and v is not None:
+            host_hdr = str(v)
+            break
+    if not host_hdr:
+        host_hdr = str(hu.get("host") or xh.get("host") or "")
+    if not host_hdr and h2.get("host"):
+        hv = h2["host"]
+        host_hdr = ",".join(str(x) for x in hv) if isinstance(hv, list) else str(hv)
+    host_hdr = host_hdr.strip().lower().rstrip(".")
+
+    path = ""
+    if net == "ws":
+        path = str(ws.get("path") or "/")
+    elif net == "grpc":
+        path = str(grpc.get("grpc-service-name") or "")
+    elif net == "h2":
+        path = str(h2.get("path") or "/")
+    elif net == "xhttp":
+        path = str(xh.get("path") or "/")
+    elif net == "httpupgrade":
+        path = str(hu.get("path") or "/")
+    if net in ("ws", "h2", "xhttp", "httpupgrade") and not path:
+        path = "/"
+
+    pbk = str(ro.get("public-key") or "").strip()
+    sid = str(ro.get("short-id") or "").lower()
+    plugin = p.get("plugin")
+    plugin_opts = _proxy_json(p.get("plugin-opts")) if p.get("plugin-opts") else ""
+    xhttp_mode = str(xh.get("mode") or "").lower() if net == "xhttp" else ""
+    obfs = str(p.get("obfs") or "").lower()
+    obfs_pass = str(p.get("obfs-password") or "")
+    ports = str(p.get("ports") or "")
+    hproto = str(p.get("protocol") or "").lower() if typ in ("hysteria", "ssr") else ""
+    obfs_param = str(p.get("obfs-param") or "") if typ == "ssr" else ""
+    proto_param = str(p.get("protocol-param") or "") if typ == "ssr" else ""
+    alter = str(p.get("alterId") if p.get("alterId") is not None else "")
+
+    return (
+        typ, server, port,
+        uuid, password, auth, auth_str,
+        cipher, net, tls, flow, sni,
+        path, host_hdr,
+        pbk, sid,
+        str(plugin or ""), plugin_opts, xhttp_mode,
+        obfs, obfs_pass, ports, hproto, obfs_param, proto_param, alter,
+    )
+
+
+def connection_key(link, resolve=False, hostmap=None):
+    """Ключ подключения из ссылки. resolve=True/с hostmap — слить домен и его IP."""
+    link = _norm_link_scheme(link)
+    p = None
+    try:
+        p = ffv.link_to_proxy(link, "x")
+    except Exception:
+        p = None
+    if p:
+        srv = p.get("server")
+        if resolve and hostmap:
+            srv = hostmap.get(_canon_host(srv), hostmap.get(str(srv), srv))
+        return proxy_identity(p, srv)
+    # fallback для непарсимых ссылок: протокол + IP/хост + порт + тело без имени
+    hp = _host_of(link)
+    if not hp:
+        return None
+    return (_scheme_family(link), _canon_host(hp[0]), int(hp[1] or 0), "raw",
+            str(link).split("#", 1)[0].strip())
+
+
+def dedupe_connections(links, drop_unparseable=False):
+    """Дедуп по идентичности подключения, а не по адресу или строке.
+
+    Ссылки на одну ноду бывают в разной записи: другое имя/эмодзи, другой
+    порядок query-параметров, hy2:// vs hysteria2://, SIP002 vs legacy ss://,
+    vmess base64 с разным JSON-порядком, домен vs IP. Ключ собирается из
+    разобранного прокси (proxy_identity), поэтому косметика схлопывается, а
+    разные протоколы/ключи/SNI/пути/Reality-ключи остаются раздельными.
+    """
+    if not links:
+        return []
+    parsed = []
+    hosts = set()
     for l in links:
-        hp = _host_of(l)
-        if not hp:
-            continue
-        ip = hostmap.get(hp[0], hp[0])
-        p = ffv.link_to_proxy(l, "x")
+        p = None
+        try:
+            p = ffv.link_to_proxy(_norm_link_scheme(l), "x")
+        except Exception:
+            p = None
         if drop_unparseable:
             p = sanitize_proxy(p) if p else None
             if not p:
                 continue
-        p = p or {}
-        ws = p.get("ws-opts") or {}
-        grpc = p.get("grpc-opts") or {}
-        cid = (fam(l), ip, hp[1],
-               str(p.get("uuid") or p.get("password") or p.get("auth") or "")[:24],
-               (p.get("servername") or p.get("sni") or "").lower(),
-               str(ws.get("path") or grpc.get("grpc-service-name") or ""),
-               str((ws.get("headers") or {}).get("Host") or "").lower())
-        if cid in seen:
+        if p:
+            h = _canon_host(p.get("server"))
+            if h and not re.match(r"^\d+\.\d+\.\d+\.\d+$", h) and ":" not in h:
+                hosts.add(h)
+        parsed.append((l, p))
+
+    hostmap = {}
+    if hosts and fast_dns is not None:
+        try:
+            hostmap = fast_dns.resolve_hosts(hosts)
+        except Exception:
+            hostmap = {}
+    elif hosts:
+        import concurrent.futures as cf
+        import socket
+        def resolve(h):
+            try:
+                return h, socket.getaddrinfo(h, None, socket.AF_INET)[0][4][0]
+            except Exception:
+                return h, h
+        with cf.ThreadPoolExecutor(max_workers=32) as ex:
+            for h, ip in ex.map(resolve, hosts):
+                hostmap[h] = ip
+
+    seen, out = set(), []
+    for l, p in parsed:
+        if p:
+            srv = _canon_host(p.get("server"))
+            srv = hostmap.get(srv, srv)
+            cid = proxy_identity(p, srv)
+        else:
+            cid = connection_key(l, resolve=False, hostmap=hostmap)
+        if cid is None or cid in seen:
             continue
         seen.add(cid)
         out.append(l)
@@ -774,25 +1083,25 @@ def dedupe_endpoints(links):
     import socket
 
     def fam(link):
-        sc = link.split("://")[0]
-        return "hy2" if sc in ("hy2", "hysteria2", "hysteria") else sc
+        return _scheme_family(link)
 
-    hostmap = {}
-    hosts = set()
-    for l in links:
-        hp = _host_of(l)
-        if hp and hp[0]:
-            hosts.add(hp[0])
-
-    def resolve(h):
-        try:
-            return h, socket.getaddrinfo(h, None, socket.AF_INET)[0][4][0]
-        except Exception:
-            return h, h
-
-    with cf.ThreadPoolExecutor(max_workers=40) as ex:
-        for h, ip in ex.map(resolve, hosts):
-            hostmap[h] = ip
+    hosts = {hp[0] for hp in (_host_of(l) for l in links) if hp and hp[0] and ":" not in hp[0]}
+    ips = {h for h in hosts if re.match(r"^\d+\.\d+\.\d+\.\d+$", h)}
+    domains = hosts - ips
+    if fast_dns is not None and domains:
+        hostmap = dict(fast_dns.resolve_hosts(domains))
+        for h in ips:
+            hostmap[h] = h
+    else:
+        def resolve(h):
+            try:
+                return h, socket.getaddrinfo(h, None, socket.AF_INET)[0][4][0]
+            except Exception:
+                return h, h
+        hostmap = {h: h for h in ips}
+        with cf.ThreadPoolExecutor(max_workers=40) as ex:
+            for h, ip in ex.map(resolve, domains):
+                hostmap[h] = ip
 
     seen, out = set(), []
     for l in links:
@@ -1097,15 +1406,21 @@ def batch_dns_alive(links, ttl_sec=3600, max_workers=96):
         if h not in dcache:
             to_resolve.add(h)
     if to_resolve:
-        def _res(h):
-            try:
-                socket.getaddrinfo(h, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
-                return h, True
-            except Exception:
-                return h, False
-        with cf.ThreadPoolExecutor(max_workers=max_workers) as ex:
-            for h, ok in ex.map(_res, sorted(to_resolve)):
-                dcache[h] = {"ok": ok, "ts": int(now)}
+        if fast_dns is not None:
+            # "" = подтверждённый NXDOMAIN; None (таймаут/ошибка) и IP — домен живой/неизвестный.
+            rd = fast_dns.resolve_many(sorted(to_resolve), cache=True)
+            for h in sorted(to_resolve):
+                dcache[h] = {"ok": (rd.get(h) != ""), "ts": int(now)}
+        else:
+            def _res(h):
+                try:
+                    socket.getaddrinfo(h, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
+                    return h, True
+                except Exception:
+                    return h, False
+            with cf.ThreadPoolExecutor(max_workers=max_workers) as ex:
+                for h, ok in ex.map(_res, sorted(to_resolve)):
+                    dcache[h] = {"ok": ok, "ts": int(now)}
         try:
             os.makedirs(CACHE, exist_ok=True)
             with open(cache_p + ".tmp", "w", encoding="utf-8") as df:
@@ -1142,6 +1457,19 @@ def _live_sibling_boost(links, recently_tested, limit=250):
         try:
             for lk in json.load(open(ALIVE_F, encoding="utf-8")):
                 live_urls.add(lk.split("#", 1)[0])
+        except Exception:
+            pass
+    # Yota-live узлы из mobile_history (проверенные на мобильной сети) — их панели
+    # часто работают и на домашнем N100; это лучший источник новых verified.
+    _mh_p = os.path.join(getattr(paths, "CACHE", ""), "mobile_history.json")
+    if os.path.exists(_mh_p) and now - os.path.getmtime(_mh_p) < 86400:
+        try:
+            _mh = json.load(open(_mh_p, encoding="utf-8"))
+            if isinstance(_mh, dict):
+                for _lk, _hv in _mh.items():
+                    if (isinstance(_hv, dict) and int(_hv.get("runs_ok") or 0) > 0
+                            and int(_hv.get("consecutive_fails") or 0) == 0):
+                        live_urls.add(_lk.split("#", 1)[0])
         except Exception:
             pass
     for lk in live_urls:
@@ -1286,12 +1614,19 @@ def latency(n_vless=1400):
         untested = sorted([x for x in lst if x not in recently_tested], key=quality_key, reverse=True)
         retest = sorted([x for x in lst if x in recently_tested], key=quality_key, reverse=True)
         out_mix, iu, ir = [], 0, 0
-        # 3 новых + 2 проверенных топ-источника (60% разведка / 40% эксплуатация)
+        # Гибкий баланс разведки/эксплуатации: по умолчанию 60/40 (3 новых + 2 проверенных).
+        if cpolicy is not None:
+            _share = cpolicy.env_float("SCAN_EXPLORE_SHARE", "selection.explore_share", 0.60)
+        else:
+            _share = float(os.environ.get("SCAN_EXPLORE_SHARE", "0.6"))
+        _share = max(0.1, min(0.9, _share))
+        exp_n = max(1, min(4, int(round(_share * 5))))
+        exr_n = max(1, 5 - exp_n)
         while iu < len(untested) or ir < len(retest):
-            for _ in range(3):
+            for _ in range(exp_n):
                 if iu < len(untested):
                     out_mix.append(untested[iu]); iu += 1
-            for _ in range(2):
+            for _ in range(exr_n):
                 if ir < len(retest):
                     out_mix.append(retest[ir]); ir += 1
         return out_mix
@@ -1318,7 +1653,9 @@ def latency(n_vless=1400):
     bw = diverse_cap([l for l in vless if has(l, "type=ws", "type=httpupgrade")], per_addr=fam_addr, per_net=fam_net)
     br = diverse_cap([l for l in vless if ("security=reality" in l and has(l, "type=tcp", "type=raw")) or
                       ("security=reality" in l and "type=" not in l)], per_addr=fam_addr, per_net=fam_net)
-    bo = diverse_cap([l for l in vless if l not in bx and l not in bg and l not in bw and l not in br], per_addr=fam_addr, per_net=fam_net)
+    bx_set, bg_set, bw_set, br_set = set(bx), set(bg), set(bw), set(br)
+    bo = diverse_cap([l for l in vless if l not in bx_set and l not in bg_set
+                      and l not in bw_set and l not in br_set], per_addr=fam_addr, per_net=fam_net)
     per = max(150, n_vless // 5)
     t_ss = diverse_cap(sort_untested_first([l for l in links if l.startswith("ss://")]), per_addr=fam_addr, per_net=fam_net)
     t_tr = diverse_cap(sort_untested_first([l for l in links if l.startswith("trojan://")]), per_addr=fam_addr, per_net=fam_net)
@@ -1387,7 +1724,8 @@ def latency(n_vless=1400):
         # т.е. четверть пула не тестировали.
         per_tcp = max(8000 if use_native_probe else 800, int(eff_vless * (1.0 if use_native_probe else 0.45)))
         per_tcp = int(os.environ.get("SCAN_PER_TCP", str(per_tcp)))
-        sibs = _live_sibling_boost(links, recently_tested, limit=300)
+        sibs = _live_sibling_boost(links, recently_tested,
+                                   limit=int(os.environ.get("SCAN_SIB_LIMIT", "300")))
         if sibs:
             print(f"усиление пула: +{len(sibs)} непроверенных родственников живых панелей (<24ч)", flush=True)
         # Чередуем семейства round-robin, чтобы WS не вытеснял Reality/SS/Trojan при обрезке пула
@@ -1899,6 +2237,12 @@ def _verify_batch_sb_probe(top, geo_cache, skip_ccs, max_per_exit, sbv):
     )
     if rows is None:
         return None
+    got_tags = {r.get("tag") for r in rows if r.get("tag")}
+    if len(got_tags) < len(nodes):
+        # Частичный ответ одного шарда нельзя трактовать как «остальные мертвы»:
+        # иначе verify запишет живым нодам +1 fail и выкинет их из history.
+        print(f"  !! sb-probe вернул {len(got_tags)}/{len(nodes)} результатов — откат на sing-box+curl", flush=True)
+        return None
     mitm_tags = {r["tag"] for r in rows if r.get("tls_mitm")}
     if mitm_tags:
         print(f"  отсеяно по TLS MITM/CN-mismatch: {len(mitm_tags)}", flush=True)
@@ -2061,6 +2405,8 @@ def verify_batch(top, base_port=20000, api_port=9097):
 
 
 def verify(n=45):
+    if _single_instance("scan_verify") is None:
+        return
     alive = json.load(open(ALIVE_F))
     try:
         hist = json.load(open(HIST_F))

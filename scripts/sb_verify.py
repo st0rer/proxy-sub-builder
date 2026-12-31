@@ -292,6 +292,7 @@ def run_sb_probe(
     speed_bytes=1048576,
     speed_timeout=12,
     proc_timeout=None,
+    node_timeout=None,
 ):
     """Запускает нативный Go-чекер sb-probe (stdin JSON -> stdout JSONL)."""
     exe = probe_bin or SB_PROBE
@@ -313,10 +314,28 @@ def run_sb_probe(
         "-speed-bytes", str(speed_bytes),
         "-speed-timeout", str(speed_timeout),
     ]
+    if node_timeout is None:
+        try:
+            node_timeout = int(os.environ.get("SB_PROBE_NODE_TIMEOUT", "45"))
+        except ValueError:
+            node_timeout = 45
+    cmd += ["-node-timeout", str(node_timeout)]
     payload = json.dumps({"nodes": nodes}, ensure_ascii=False)
-    r = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=proc_timeout)
+    if proc_timeout is None:
+        try:
+            proc_timeout = float(os.environ.get("SB_PROBE_PROC_TIMEOUT", "300"))
+        except ValueError:
+            proc_timeout = 300.0
+    try:
+        r = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=proc_timeout)
+        stdout = r.stdout or ""
+        rc = r.returncode
+    except subprocess.TimeoutExpired as e:
+        stdout = e.stdout.decode(errors="ignore") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        print(f"sb-probe: таймаут {proc_timeout:.0f}с (par={par}, нод={len(nodes)}), частичный вывод {len(stdout)} байт", flush=True)
+        rc = 124
     rows = []
-    for line in (r.stdout or "").splitlines():
+    for line in stdout.splitlines():
         line = line.strip()
         if not line or not line.startswith("{"):
             continue
@@ -324,7 +343,7 @@ def run_sb_probe(
             rows.append(json.loads(line))
         except json.JSONDecodeError:
             continue
-    if r.returncode != 0 and not rows:
+    if rc != 0 and not rows:
         return None
     return rows
 
@@ -337,13 +356,19 @@ def run_sb_probe_sharded(nodes, workers=1, **kwargs):
     import concurrent.futures as cf
     shards = [nodes[i::workers] for i in range(workers) if nodes[i::workers]]
     merged = []
+    failed = 0
     with cf.ThreadPoolExecutor(max_workers=len(shards)) as ex:
         futs = [ex.submit(run_sb_probe, sh, **kwargs) for sh in shards]
         for fut in futs:
             res = fut.result()
             if res is None:
-                return None
+                failed += 1
+                continue
             merged.extend(res)
+    if failed:
+        if not merged:
+            return None
+        print(f"sb-probe: {failed}/{len(shards)} шард(ов) не дали результата — оставляю частичные {len(merged)}", flush=True)
     return merged
 
 

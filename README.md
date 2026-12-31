@@ -92,6 +92,7 @@ env.example            все переменные с пояснениями
 [docs/filters.md](docs/filters.md),
 [docs/publishing.md](docs/publishing.md),
 [docs/telegram-sources.md](docs/telegram-sources.md),
+[docs/source-quality.md](docs/source-quality.md),
 [docs/operations.md](docs/operations.md).
 
 ## Быстрый старт

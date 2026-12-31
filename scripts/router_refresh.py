@@ -18,6 +18,7 @@
 Роутер забирает config.json/pinned_node и применяет сам (обновлятор на роутере).
 """
 import argparse
+import atexit
 import hashlib
 import json
 import os
@@ -312,6 +313,7 @@ def main():
     os.makedirs(args.publish_dir, exist_ok=True)
     pbr_file = fetch_pbr_dest()
     tmp = tempfile.mkdtemp(prefix="rr_")
+    atexit.register(shutil.rmtree, tmp, ignore_errors=True)
     src = os.path.join(tmp, "nodes.txt")
     full = os.path.join(tmp, "config.full.json")
     geo_p = os.path.join(tmp, "geo.json")
@@ -738,7 +740,7 @@ def main():
                 elif _o.get("tag") in ("video", "media"):
                     # Сначала свои NaiveProxy (play2go/vdsina по порядку членов),
                     # затем свободный быстрый video-auto — без простоев на старте.
-                    _own_naive = next((m for m in _mem if m in ("my-naive-play2go", "my-naive")), None)
+                    _own_naive = next((m for m in _mem if m in ("my-wireguard", "my-naive-play2go", "my-naive")), None)
                     if _own_naive in _mem:
                         _o["default"] = _own_naive
                     elif "video-auto" in _mem:

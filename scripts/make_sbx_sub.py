@@ -40,12 +40,14 @@ def load_meta():
 
 
 def conv(link, tag):
-    """vless/trojan-ссылка -> sing-box outbound (с xhttp-транспортом)."""
+    """vless/trojan/anytls-ссылка -> sing-box outbound (с xhttp-транспортом)."""
     low = link.lower()
     if low.startswith("vless://"):
         ob = sbgen.parse_vless(link)
     elif low.startswith("trojan://"):
         ob = sbgen.parse_trojan(link)
+    elif low.startswith("anytls://"):
+        ob = sbgen.parse_anytls(link)
     else:
         return None
     if not ob or not ob.get("server"):
@@ -72,8 +74,11 @@ def main():
         for l in (x.strip() for x in open(ny) if x.strip()):
             m = meta.get(l, {})
             entries[l] = {"link": l, "gem": m.get("gemini"), "speed": m.get("speed") or 0.0, "src": "yota"}
+    # XHTTP-скан идёт с домашнего N100, а не из сети Yota. Не подмешиваем его
+    # в yota-sbx, когда есть Yota-проверенные ноды: иначе пул раздувают мёртвые
+    # на Yota/быстро умирающие xhttp-ноды. Только аварийный фолбэк при пустом списке.
     xf = os.path.join(OUT, "xhttp_scan.json")
-    if os.path.exists(xf):
+    if os.path.exists(xf) and (not entries or os.environ.get("SBX_ADD_XHTTP_SCAN") == "1"):
         for x in json.load(open(xf)):
             if x.get("code") in ("204", "200") and x.get("link") not in entries:
                 entries[x["link"]] = {"link": x["link"], "gem": x.get("gemini"),
@@ -153,6 +158,10 @@ def main():
     if len(media_nodes) < 4:
         media_nodes = tags
     has_media = len(media_nodes) < len(tags)
+    # watchdog и клиенты всегда переключаются через auto/auto-all/fast,
+    # поэтому эти группы должны существовать даже при маленьком пуле нод.
+    has_all = True
+    has_media = True
 
     wg_path = os.path.join(SEC, "singbox_wg_endpoint.json")
     endpoints = []

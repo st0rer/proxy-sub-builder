@@ -9,6 +9,7 @@ Gist используется, если у токена есть scope `gist` (�
 Состояние: $PROXY_SUB_HOME/secrets/pub_target.json
 """
 import base64, json, os, subprocess, sys, time, urllib.error, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 import paths  # noqa: E402  (локальные пути проекта)
 
 SUB = os.path.join(paths.OUT, "sub")
@@ -86,16 +87,50 @@ def api(method, path, body=None, raw=False, kind="repo"):
     raise RuntimeError(last or "unknown")
 
 
+def _collect_secret_values(o, key=""):
+    """Собрать значения из чувствительных полей личных нод/ключей."""
+    out = []
+    sensitive = ("uuid", "path", "password", "passwd", "private_key", "public_key",
+                 "header_protection_key", "preshared_key", "server", "address",
+                 "sni", "peer", "host")
+    if isinstance(o, dict):
+        for k, v in o.items():
+            kl = str(k).lower()
+            if isinstance(v, (dict, list)):
+                out += _collect_secret_values(v, kl)
+            elif any(s in kl for s in sensitive) and isinstance(v, str) and len(v.strip()) >= 4:
+                out.append(v.strip())
+    elif isinstance(o, list):
+        for v in o:
+            out += _collect_secret_values(v, key)
+    return out
+
+
 def _personal_needles():
-    """Личная xhttp-нода (домен/uuid/path) — значения только в секретах,
-    в коде публичного репозитория их нет."""
-    try:
-        d = json.load(open(os.path.join(paths.SECRETS, "extra_node.json"), encoding="utf-8"))
-        vals = [d.get("server"), d.get("uuid"),
-                ((d.get("transport") or {}).get("path") or "").lstrip("/")]
-        return [v for v in vals if isinstance(v, str) and len(v) > 3]
-    except Exception:
-        return []
+    """Личные узлы xhttp/naive/WG/AWG: домены, IP, uuid, path и ключи — только в секретах."""
+    # Конкретные адреса/домены личных узлов в публичном коде не храним:
+    # они читаются из secrets/*.json (extra_node, own_nodes_*, awg/clients,
+    # et_gateway), а здесь остаются только общие префиксы тегов.
+    vals = ["my-naive", "my-wireguard", "my-easytier", "storervpn-"]
+    files = ["extra_node.json", "own_nodes_router.json", "own_nodes_vin.json",
+             "awg/clients.json", "et_gateway.json"]
+    for fn in files:
+        p = os.path.join(paths.SECRETS, fn)
+        try:
+            with open(p, encoding="utf-8") as f:
+                vals += _collect_secret_values(json.load(f))
+        except Exception:
+            pass
+    # dedupe, keep non-empty; avoid 1-2 char junk
+    res = []
+    seen = set()
+    for v in vals:
+        v = (v or "").strip()
+        if len(v) < 4 or v.lower() in seen:
+            continue
+        seen.add(v.lower())
+        res.append(v)
+    return res
 
 
 def _strip_personal(name, content):
@@ -106,13 +141,24 @@ def _strip_personal(name, content):
             c = json.loads(content)
             if isinstance(c, dict) and "outbounds" in c:
                 changed = False
-                probes = {"xprobe", "naiveprobe", "wgprobe"}
+                probes = {"xprobe", "naiveprobe", "naiveprobe2", "wgprobe",
+                          "socks-own1", "socks-own2", "socks-own3"}
                 bad = []
                 for o in c.get("outbounds", []):
                     tag = o.get("tag") or ""
                     blob = json.dumps(o, ensure_ascii=False).lower()
                     if tag.startswith(("my-", "storervpn-")) or any(n.lower() in blob for n in NEEDLES):
                         bad.append(tag)
+                # endpoint'ы (например личный WireGuard my-wireguard) тоже не публикуем
+                bad_eps = []
+                for e in c.get("endpoints", []) or []:
+                    tag = e.get("tag") or ""
+                    blob = json.dumps(e, ensure_ascii=False).lower()
+                    if tag.startswith(("my-", "storervpn-")) or any(n.lower() in blob for n in NEEDLES):
+                        bad_eps.append(e)
+                        if tag:
+                            bad.append(tag)
+                        changed = True
                 if bad:
                     changed = True
                     c["outbounds"] = [o for o in c["outbounds"] if o.get("tag") not in bad]
@@ -126,6 +172,8 @@ def _strip_personal(name, content):
                                                 "fast" if "fast" in m else
                                                 "auto-all" if "auto-all" in m else
                                                 (m or ["direct"])[0])
+                if bad_eps:
+                    c["endpoints"] = [e for e in c.get("endpoints", []) if e not in bad_eps]
                 inb0 = c.get("inbounds", [])
                 inb = [i for i in inb0 if i.get("tag") not in probes]
                 if len(inb) != len(inb0):
@@ -136,6 +184,9 @@ def _strip_personal(name, content):
                     nr = []
                     for r in rules:
                         changed_r = False
+                        if r.get("outbound") in bad:
+                            changed = True
+                            continue
                         for k in ("inbound", "inbounds"):
                             if isinstance(r.get(k), list):
                                 nk = [x for x in r[k] if x not in probes]
@@ -147,6 +198,8 @@ def _strip_personal(name, content):
                             continue
                         nr.append(r)
                     if changed:
+                        if c["route"].get("final") in bad:
+                            c["route"]["final"] = "auto" if any(o.get("tag") == "auto" for o in c.get("outbounds", [])) else "direct"
                         c["route"]["rules"] = nr
                 if changed:
                     return json.dumps(c, ensure_ascii=False, indent=1)
@@ -193,9 +246,19 @@ def to_repo(repo, branch="main", readme=None):
     if readme:
         files["README.md"] = readme
     blobs = {}
-    for name, content in files.items():
+    try:
+        blob_workers = max(1, int(os.environ.get("PUB_BLOB_WORKERS", "6")))
+    except ValueError:
+        blob_workers = 6
+
+    def upload_blob(item):
+        name, content = item
         r = api("POST", f"/repos/{repo}/git/blobs", {"content": content, "encoding": "utf-8"})
-        blobs[name] = r["sha"]
+        return name, r["sha"]
+
+    with ThreadPoolExecutor(max_workers=min(blob_workers, max(1, len(files)))) as pool:
+        for name, sha in pool.map(upload_blob, files.items()):
+            blobs[name] = sha
 
     try:
         head = api("GET", f"/repos/{repo}/git/ref/heads/{branch}")["object"]["sha"]

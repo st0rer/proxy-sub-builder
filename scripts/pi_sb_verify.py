@@ -214,7 +214,8 @@ def _parse_speed_bytes(url):
 
 def _invoke_sb_probe(nodes, mode="verify", par=16, timeout=7, tries=2,
                      check_16k=True, ip=True, gemini=True, tls_check=False,
-                     speed_top=0, speed_par=2, speed_bytes=2500000, speed_timeout=15):
+                     speed_top=0, speed_par=2, speed_bytes=2500000, speed_timeout=15,
+                     speed_samples=1):
     cmd = [
         SB_PROBE,
         "-input", "-",
@@ -230,7 +231,13 @@ def _invoke_sb_probe(nodes, mode="verify", par=16, timeout=7, tries=2,
         "-speed-par", str(speed_par),
         "-speed-bytes", str(speed_bytes),
         "-speed-timeout", str(speed_timeout),
+        "-speed-samples", str(speed_samples),
     ]
+    try:
+        node_timeout = int(os.environ.get("PI_NODE_TIMEOUT", "45"))
+    except ValueError:
+        node_timeout = 45
+    cmd += ["-node-timeout", str(node_timeout)]
     r = subprocess.run(cmd, input=json.dumps({"nodes": nodes}, ensure_ascii=False),
                        capture_output=True, text=True)
     rows = []
@@ -307,7 +314,10 @@ def run_native_probe(cfg_path, nodes, out_f, avail):
             "delay": delay,
             "speed": None,
             "speed_measured": False,
-            "udp": alive,
+            # UDP-проверка теперь настоящая (DNS через outbound); для старых данных поля нет.
+            "udp": bool(r.get("udp_ok")) if alive and not tls_mitm else False,
+            "udp_ok": bool(r.get("udp_ok")) if alive and not tls_mitm else False,
+            "yt_media_ok": bool(r.get("yt_media_ok")) if alive and not tls_mitm else False,
             "stage": "tls_mitm" if (alive and tls_mitm) else (r.get("stage") or ""),
             "gemini": (r.get("gemini") or ("skip" if skip_gemini else "err")) if (alive and not tls_mitm) else "skip",
             "ag": (str(r.get("ag") or "") if (alive and not tls_mitm) else ""),
@@ -316,6 +326,9 @@ def run_native_probe(cfg_path, nodes, out_f, avail):
             "tls_mitm": tls_mitm,
             "ip": r.get("ip") or "",
             "cc": str(r.get("cc") or "").upper(),
+            "yt_ms": int(r.get("yt_ms") or 0),
+            "gcountry": str(r.get("gcountry") or ""),
+            "high_port": bool(r.get("high_port")),
         })
 
     live0 = [r for r in rows if r["delay"]]
@@ -337,7 +350,8 @@ def run_native_probe(cfg_path, nodes, out_f, avail):
                                  0 if (r.get("tg_ok") and r.get("rt_ok")) else 1,
                                  r["delay"]))
     speed_bytes = _parse_speed_bytes(SPEED_URL)
-    per_mb = max(0.5, speed_bytes / 1e6)
+    speed_samples = max(1, int(os.environ.get("PI_SPEED_SAMPLES", "2")))
+    per_mb = max(0.5, (speed_bytes * speed_samples) / 1e6)
     rem_budget = max(0.0, BUDGET_MB - traffic)
     max_speed = min(SPEED_TOP, int(rem_budget // per_mb))
     cands = live[:max_speed]
@@ -347,6 +361,7 @@ def run_native_probe(cfg_path, nodes, out_f, avail):
             sp_nodes, mode="speed", par=min(max(len(sp_nodes), 2), 6), timeout=DELAY_TIMEOUT,
             tries=1, check_16k=False, ip=False, gemini=False,
             speed_top=len(sp_nodes), speed_par=2, speed_bytes=speed_bytes, speed_timeout=15,
+            speed_samples=speed_samples,
         )
         if p2 is not None:
             sp_map = {r.get("tag", ""): r for r in p2}

@@ -289,7 +289,7 @@ set_selectors() {
         # Медиа/видео: сначала свой NaiveProxy (play2go или vdsina), сразу за ним
         # свободный быстрый video-auto. Для xhttp (не-naive) медиа оставляем на video-auto.
         case "$NODE" in
-            my-naive-play2go|my-naive)
+            my-wireguard|my-naive-play2go|my-naive)
                 VN="$NODE"; VM="$NODE"
                 member_of video "$VN" || VN="video-auto"
                 member_of media "$VM" || VM="video-auto"
@@ -306,7 +306,7 @@ set_selectors() {
     fi
 }
 
-log_msg "Starting Sing-Box Priority Watchdog (own my-naive-play2go -> my-naive -> storervpn-xhttp -> Tier auto/gcp-auto)..."
+log_msg "Starting Sing-Box Priority Watchdog (own my-wireguard/my-naive-play2go -> my-naive -> storervpn-xhttp -> Tier auto/gcp-auto)..."
 
 while true; do
     sleep 10
@@ -364,12 +364,14 @@ while true; do
     MEDIA_NOW=$(curl -s -m 2 "$CLASH_API/proxies/media" 2>/dev/null | sed -n 's/.*"now": *"\([^"]*\)".*/\1/p')
     VIDEO_NOW=$(curl -s -m 2 "$CLASH_API/proxies/video" 2>/dev/null | sed -n 's/.*"now": *"\([^"]*\)".*/\1/p')
     TARGET=""
-    if [ "$P1_CODE" = "204" ]; then TARGET="my-naive-play2go"
+    if [ "$P1_CODE" = "204" ]; then
+        if member_of proxy my-wireguard; then TARGET="my-wireguard"; else TARGET="my-naive-play2go"; fi
     elif [ "$P2_CODE" = "204" ]; then TARGET="my-naive"
     elif [ "$P3_CODE" = "204" ]; then TARGET="storervpn-xhttp"
     else TARGET="auto"; fi
     DOWN=0
     case "$CURRENT:$TARGET" in
+      my-wireguard:my-naive|my-wireguard:storervpn-xhttp|my-wireguard:auto) DOWN=1;;
       my-naive-play2go:my-naive|my-naive-play2go:storervpn-xhttp|my-naive-play2go:auto) DOWN=1;;
       my-naive:storervpn-xhttp|my-naive:auto) DOWN=1;;
       storervpn-xhttp:auto) DOWN=1;;
@@ -389,7 +391,7 @@ while true; do
         fi
     else
         _mtarget="$TARGET"
-        case "$TARGET" in my-naive-play2go|my-naive) ;; *) _mtarget="video-auto" ;; esac
+        case "$TARGET" in my-wireguard|my-naive-play2go|my-naive) ;; *) _mtarget="video-auto" ;; esac
         if [ "$CURRENT" = "$TARGET" ] && [ "$NOW" = "$TARGET" ] && [ "$MEDIA_NOW" = "$_mtarget" ] && [ "$VIDEO_NOW" = "$_mtarget" ]; then
             WANT_SWITCH=0
         elif [ "$CURRENT" = "$TARGET" ]; then
@@ -458,12 +460,30 @@ while true; do
                 fi
             fi
             if [ "$GCUR" != "gcp-auto" ] && [ "$GCUR" != "auto" ]; then
+            # Свой WireGuard — приоритет для gcp (Antigravity): если сторожа увели
+            # gcp на свободную ноду, пробуем вернуть my-wireguard при живом P1.
+            if [ "$GCUR" != "my-wireguard" ] && member_of gcp my-wireguard && [ "$P1_CODE" = "204" ]; then
+                _wgv=$(gcp_country_ok my-wireguard)
+                if [ -n "$_wgv" ] && ! bad_cc "$_wgv"; then
+                    curl -s -m 2 -X PUT -H "Content-Type: application/json" -d "{\"name\": \"my-wireguard\"}" "$CLASH_API/proxies/gcp" >/dev/null 2>&1
+                    log_msg "gcp: возврат на my-wireguard ($_wgv) — свой первым"
+                    GCUR="my-wireguard"
+                fi
+            fi
             GLOC=$(gcp_country_ok "$GCUR")
+            if [ -z "$GLOC" ] && [ "$GCUR" = "my-wireguard" ]; then
+                sleep 1
+                GLOC=$(gcp_country_ok "$GCUR")
+            fi
             if [ -z "$GLOC" ]; then
-                GBEST=$(pick_gcp_member "$GCUR") || GBEST=""
-                if [ -n "$GBEST" ] && [ "$GBEST" != "$GCUR" ]; then
-                    curl -s -m 2 -X PUT -H "Content-Type: application/json" -d "{\"name\": \"$GBEST\"}" "$CLASH_API/proxies/gcp" >/dev/null 2>&1
-                    log_msg "gcp: $GCUR не ответил вердиктом страны -> $GBEST"
+                if [ "$GCUR" = "my-wireguard" ]; then
+                    log_msg "gcp: my-wireguard без вердикта страны — оставляю свой"
+                else
+                    GBEST=$(pick_gcp_member "$GCUR") || GBEST=""
+                    if [ -n "$GBEST" ] && [ "$GBEST" != "$GCUR" ]; then
+                        curl -s -m 2 -X PUT -H "Content-Type: application/json" -d "{\"name\": \"$GBEST\"}" "$CLASH_API/proxies/gcp" >/dev/null 2>&1
+                        log_msg "gcp: $GCUR не ответил вердиктом страны -> $GBEST"
+                    fi
                 fi
             elif [ -n "$GLOC" ] && bad_cc "$GLOC"; then
                 log_msg "gcp: $GCUR отдаёт $GLOC — страна не годится, ищу замену"

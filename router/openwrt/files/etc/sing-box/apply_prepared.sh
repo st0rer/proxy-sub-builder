@@ -76,7 +76,7 @@ try:
  c=json.load(sys.stdin)
  for o in c.get("outbounds",[]):
   if o.get("tag") in ("media","video") and o.get("type")=="selector":
-   m=[x for x in (o.get("outbounds") or []) if x in ("my-naive-play2go","my-naive")]
+   m=[x for x in (o.get("outbounds") or []) if x in ("my-wireguard","my-naive-play2go","my-naive")]
    print(m[0] if m else "video-auto"); break
 except Exception: print("video-auto")' 2>/dev/null)
     echo "${_ov:-video-auto}"
@@ -128,7 +128,7 @@ PIN=$(cat "$PIN_FILE" 2>/dev/null)
 # Свои узлы приоритетнее пина: если VDS жив именно сейчас, трафик должен идти через
 # него, а не через free-ноду (это же правило соблюдает update_from_github.sh).
 OWN=""
-for _own in my-naive-play2go my-naive storervpn-xhttp; do
+for _own in my-wireguard my-naive-play2go my-naive storervpn-xhttp; do
     _d=$(pin_delay "$_own")
     if [ -n "$_d" ] && [ "$_d" -gt 0 ] && [ "$_d" -le 2500 ]; then
         OWN="$_own"
@@ -139,7 +139,7 @@ done
 if [ -n "$OWN" ]; then
     put_sel proxy "$OWN"; put_sel gcp "$OWN"
     case "$OWN" in
-        my-naive-play2go|my-naive)
+        my-wireguard|my-naive-play2go|my-naive)
             put_sel video "$OWN"; put_sel media "$OWN"
             _vt="$OWN" ;;
         *)

@@ -740,6 +740,9 @@ def main():
                 continue
             if str(g.get("ag") or "") in ("200", "401", "ok"):
                 gcp_ag_ok.append(ob["tag"])
+            elif str(g.get("ag") or "") in ("000", "400", "403"):
+                # Явный отказ Antigravity/Google — не тащим в gcp даже как резерв.
+                dropped["gcp_ag"] = dropped.get("gcp_ag", 0) + 1
             else:
                 gcp_fallback.append(ob["tag"])
         # Пул: строгие (страна+Antigravity подтверждены) → резерв (ag не 200/401) → мягкие.
@@ -881,7 +884,7 @@ def main():
         is_fast_proto = 1 if _gcp_type.get(t) in ("vless", "hysteria2") else 0
         return (speed, is_eu, is_fast_proto)
 
-    own_naive_tags = [t for t in own_tags if t in ("my-naive-play2go", "my-naive")]
+    own_naive_tags = [t for t in own_tags if t in ("my-wireguard", "my-naive-play2go", "my-naive")]
     video_candidates = sorted(video_pool, key=video_rank_tag, reverse=True)[:12]
     if not video_candidates:
         video_candidates = fast_sorted[:8]

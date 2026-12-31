@@ -25,6 +25,10 @@ try:
     import cache_db as cdb
 except Exception:
     cdb = None
+try:
+    import collector_policy as cpolicy
+except Exception:
+    cpolicy = None
 
 
 def awrite(path, text):
@@ -44,23 +48,14 @@ def awrite(path, text):
 
 
 def conn_id(link):
-    """Идентичность подключения — то, чем ноды реально различаются.
-
-    Дедуп по строке ссылки не работает: те же сервер и ключ приходят с разными
-    именами и эмодзи, и подписка пухнет копиями. Замер: 165 строк = 44 подключения,
-    121 строка была переименованными дублями.
-    """
-    p = ffv.link_to_proxy(link, "x")
-    if not p:
-        return link
-    ws = p.get("ws-opts") or {}
-    grpc = p.get("grpc-opts") or {}
-    return (link.split("://")[0].split(":")[0], p.get("server"), int(p.get("port") or 0),
-            str(p.get("uuid") or p.get("password") or p.get("auth") or ""),
-            (p.get("servername") or p.get("sni") or "").lower(),
-            str(ws.get("path") or grpc.get("grpc-service-name") or ""),
-            str((ws.get("headers") or {}).get("Host") or "").lower(),
-            p.get("network") or "tcp", bool(p.get("tls") or p.get("reality-opts")))
+    """Идентичность подключения — единый умный ключ из scan_any."""
+    try:
+        ck = sa.connection_key(link, resolve=False)
+        if ck is not None:
+            return ck
+    except Exception:
+        pass
+    return link
 
 
 def yaml_str(s):
@@ -280,6 +275,8 @@ def prev_count(out_dir=None):
 
 def main():
     owned = owned_links()
+    pol = cpolicy.active() if cpolicy is not None else {}
+    row_by_link = {}
     req_gemini = os.environ.get("SUB_REQUIRE_GEMINI") == "1" or "--require-gemini" in sys.argv
     # Профиль mobile: источник — результат проверки с малинки (сеть Yota), а не
     # домашний clean_*.txt. Поэтому и квоты, и порог скорости задаются отдельно.
@@ -379,6 +376,11 @@ def main():
                             "gemini": info.get("gemini"),
                             "ag": info.get("ag"),
                             "stage": info.get("stage") or "",
+                            "udp": info.get("udp"),
+                            "yt_ms": info.get("yt_ms") or 0,
+                            "yt_media_ok": info.get("yt_media_ok"),
+                            "gcountry": info.get("gcountry") or "",
+                            "high_port": info.get("high_port"),
                         })
                         have.add(l)
                         added_m += 1
@@ -386,6 +388,7 @@ def main():
                         print(f"слияние с mobile_history (живые <{age_h/3600:.0f}ч): +{added_m} -> всего {len(rows)}")
                 except Exception:
                     pass
+        row_by_link = {r.get("link"): r for r in rows if isinstance(r, dict) and r.get("link")}
         links = [r["link"] for r in rows if r.get("delay")]
         links = [l for l in links if re.match(r"^(vless|vmess|hy2|hysteria2|hysteria|trojan|ss|ssr|tuic|anytls|juicity)://", l)]
         # Google-гейт (замер 15.12: клиент Hiddify на МТС показывает «работает 3», потому что
@@ -395,8 +398,50 @@ def main():
             before_g = len(links)
             _stg = {r["link"]: r.get("stage") for r in rows if isinstance(r, dict) and r.get("link")}
             _gem = {r["link"]: r.get("gemini") for r in rows if isinstance(r, dict) and r.get("link")}
-            links = [l for l in links if _stg.get(l) == "gstatic" or _gem.get(l) == "ok"]
+            # AG/loadCodeAssist=401 приходит у всех живых нод, включая плохие страны/Google-блок;
+            # это НЕ доказательство YouTube/Google. Оставляем строгий гейт: gstatic, gemini=ok
+            # или подтверждённый googlevideo (yt_media_ok=True).
+            links = [l for l in links if cpolicy.google_gate_ok(row_by_link.get(l, {}))]
             print(f"фильтр Google (gstatic/gemini): {before_g} -> {len(links)} нод")
+        # UDP-relay (DNS через outbound) — опциональный строгий гейт: TCP-живая нода
+        # может не пропускать UDP (Telegram-звонки, QUIC). None = старые данные, не режем.
+        if os.environ.get("SUB_REQUIRE_UDP") == "1":
+            _udp = {r["link"]: r.get("udp") for r in rows if isinstance(r, dict) and r.get("link")}
+            before_u = len(links)
+            links = [l for l in links if _udp.get(l) is not False]
+            print(f"фильтр UDP relay: {before_u} -> {len(links)} нод")
+        # gcountry — вердикт Google о стране (policies.google.com/terms); для AI/Google
+        # блокируем известные страны, но для обычного YouTube он информационный.
+        if os.environ.get("SUB_GCOUNTRY_BLOCK") == "1":
+            _gc = {str(r.get("gcountry") or "").strip().lower() for r in rows if isinstance(r, dict)}
+            blocked_gc = {"russia", "belarus", "iran", "north korea", "china", "hong kong", "macau",
+                          "cuba", "syria", "yemen", "turkmenistan", "myanmar", "burma",
+                          "sudan", "south sudan", "venezuela", "afghanistan", "libya", "nicaragua"}
+            _gcm = {r["link"]: str(r.get("gcountry") or "").strip().lower() for r in rows if isinstance(r, dict) and r.get("link")}
+            before_gc = len(links)
+            links = [l for l in links if _gcm.get(l, "") not in blocked_gc]
+            print(f"фильтр gcountry: {before_gc} -> {len(links)} нод")
+        # YouTube-качество: TTFB главной >5с или медиа-CDN googlevideo не отвечает —
+        # для «хорошей быстрой» ноды это хуже, чем формальный gstatic 204.
+        yt_max = int(os.environ.get("SUB_YT_MAX_MS", "5000") or 0)
+        if yt_max > 0:
+            _yt = {r["link"]: int(r.get("yt_ms") or 0) for r in rows if isinstance(r, dict) and r.get("link")}
+            _yt_med = {r["link"]: r.get("yt_media_ok") for r in rows if isinstance(r, dict) and r.get("link")}
+            before_yt = len(links)
+            _yt_rescue = (cpolicy is not None and cpolicy.env_bool(
+                "SUB_YT_RESCUE_FAST", "gates.yt_rescue_fast", True, policy=pol))
+            _yt_rescue_min = (cpolicy.env_float(
+                "SUB_YT_RESCUE_MIN_SPEED", "gates.yt_rescue_min_speed", 0.15, policy=pol)
+                if cpolicy is not None else 0.15)
+            if _yt_rescue:
+                links = [l for l in links if cpolicy.youtube_gate_ok(
+                    row_by_link.get(l, {}), yt_max, _yt_rescue_min)]
+            else:
+                links = [l for l in links if not (_yt.get(l, 0) > yt_max)]
+            if os.environ.get("SUB_REQUIRE_YT_MEDIA") == "1":
+                links = [l for l in links if _yt_med.get(l) is not False]
+            if len(links) != before_yt:
+                print(f"фильтр YouTube (yt_ms>{yt_max}мс/медиа): {before_yt} -> {len(links)} нод")
         # скорость 0.0 = «не мерили»: ключ None, иначе MIN_SPEED выбросит живую ноду
         # 0.0 при speed_measured=True — «мерили и не поехало»: такую ноду выбрасываем.
         # Раньше 0.0 превращался в None («не мерили») и мёртвая нода попадала в подписку.
@@ -446,10 +491,22 @@ def main():
     # ноды, которые отдали выходной IP, но нулевую скорость (0.0 МБ/с), — мусор:
     # соединение есть, трафика нет. Из проверенных такие выбрасываем, а незнакомые
     # (пришедшие через EXTRA_LINKS) оставляем — у них замера просто нет.
+    if not row_by_link and verif_meta:
+        # домашний путь: strong-проба из verified.json должна уметь спасать
+        # живую ноду с нулевой скоростью Cloudflare (иначе row_by_link пуст).
+        row_by_link = verif_meta
     min_speed_env = os.environ.get("SUB_MIN_SPEED")
     min_speed = float(min_speed_env) if min_speed_env is not None else 0.0
     if min_speed > 0:
-        links = [l for l in links if speeds.get(l, None) is None or speeds.get(l, 0) >= min_speed]
+        _speed_rescue = (cpolicy is not None and cpolicy.env_bool(
+            "SUB_SPEED_RESCUE_ZERO", "gates.speed_gate_rescue_zero", True, policy=pol))
+        if _speed_rescue:
+            links = [l for l in links if speeds.get(l, None) is None
+                     or speeds.get(l, 0) >= min_speed
+                     or (float(speeds.get(l, 0) or 0) <= 0.0
+                         and cpolicy.strong_probe_ok(row_by_link.get(l, {})))]
+        else:
+            links = [l for l in links if speeds.get(l, None) is None or speeds.get(l, 0) >= min_speed]
 
     # Расчёт Reliability Score (байесовская надёжность + затухание истории + скорость + Gemini)
     is_mobile_src = bool(src) and ("mobile" in os.path.basename(src).lower() or "yota" in (os.environ.get("SUB_OUT") or "").lower())
@@ -536,6 +593,27 @@ def main():
     max_cf = int(os.environ.get("SUB_MAX_CF", "0"))
     cf_prefixes = ("162.159.", "170.114.", "104.16.", "104.17.", "104.18.", "104.19.", "104.20.", "104.21.", "104.22.", "104.24.", "104.25.", "104.26.", "104.27.", "172.64.", "172.65.", "172.66.", "172.67.")
     panel_seen = {}
+
+    def _panel_domain(pr):
+        """CF-панель/аккаунт: worker-аккаунт для *.workers.dev/pages.dev,
+        иначе registrable-домен SNI/Host. Разные UUID на одном CF-аккаунте
+        умирают вместе, поэтому считаем их одной панелью."""
+        host = str(pr.get("sni") or pr.get("servername") or pr.get("host") or "")
+        if not host:
+            for k in ("ws-opts", "httpupgrade-opts", "xhttp-opts"):
+                o = pr.get(k) or {}
+                if isinstance(o, dict):
+                    host = str(o.get("host") or (o.get("headers") or {}).get("Host") or "")
+                    if host:
+                        break
+        host = host.strip().lower().split(":")[0].strip("[]")
+        if not host or "." not in host:
+            return ""
+        labels = host.split(".")
+        if len(labels) >= 3 and labels[-2:] in (["workers", "dev"], ["pages", "dev"]):
+            return labels[-3] + "." + ".".join(labels[-2:])
+        return ".".join(labels[-2:])
+
     fam = lambda l: "hy2" if is_hy2(l) else l.split("://")[0]
     kept, cf_kept, cnt = [], [], {}
     for l in links:
@@ -550,10 +628,11 @@ def main():
         pwd = str(pr.get("uuid") or pr.get("password") or pr.get("auth") or "")
         # Для Shadowsocks короткие/шаблонные пароли (password, 123456 и т.п.)
         # не должны склеивать независимые серверы в одну «панель»
+        cf_scope = _panel_domain(pr) if is_cf else ""
         if f == "ss" and len(pwd) <= 8:
-            pk = (f, f"{srv}:{pwd}")
+            pk = (f, f"{srv}:{pwd}", cf_scope)
         else:
-            pk = (f, pwd)
+            pk = (f, pwd, cf_scope)
         adapt_min = int(os.environ.get("SUB_PANEL_ADAPTIVE_MIN", "0"))
         if pk[1] and (adapt_min <= 0 or len(links) > adapt_min) and panel_seen.get(pk, 0) >= MAX_PER_PANEL:
             continue
@@ -600,15 +679,34 @@ def main():
                     rr = subprocess.run([sys.executable, os.path.join(SCRIPTS, "sb_verify.py"),
                                          tmp_gate, str(len(stale_cands))],
                                         capture_output=True, text=True, env=env_sb, timeout=300)
-                    alive_stale = {json.loads(ln)["link"] for ln in rr.stdout.splitlines()
-                                   if ln.strip().startswith("{") and json.loads(ln).get("alive")}
-                    dropped_stale = len(stale_cands) - len(alive_stale)
+                    if rr.returncode != 0:
+                        raise RuntimeError(f"sb_verify rc={rr.returncode}: {(rr.stderr or '')[-120:]}")
+                    rows_gate = []
+                    for ln in (rr.stdout or "").splitlines():
+                        ln = ln.strip()
+                        if not ln.startswith("{"):
+                            continue
+                        try:
+                            rows_gate.append(json.loads(ln))
+                        except json.JSONDecodeError:
+                            continue
+                    if not rows_gate:
+                        raise RuntimeError("sb_verify не вернул JSON-строк")
+                    row_alive = {r.get("link"): bool(r.get("alive")) for r in rows_gate if r.get("link")}
+                    # Гейт имеет право выкинуть только явно проверенные мёртвые ноды.
+                    # Строки без ответа (неподдерживаемый формат/частичный сбой) оставляем:
+                    # иначе один упавший гейт вырезает всю старую половину подписки.
+                    explicit_dead = {l for l in stale_cands if row_alive.get(l) is False}
+                    missing_gate = [l for l in stale_cands if l not in row_alive]
+                    if missing_gate:
+                        print(f"sing-box гейт: {len(missing_gate)} нод без ответа оставлены")
+                    dropped_stale = len(explicit_dead)
                     stale_gate_pruned = dropped_stale
                     if dropped_stale:
                         print(f"sing-box гейт отбросил {dropped_stale} устаревших нод из {len(stale_cands)}")
                         if hist_data and os.path.exists(hist_f):
                             changed_hist = False
-                            for dl in set(stale_cands) - alive_stale:
+                            for dl in explicit_dead:
                                 ent = hist_data.get(dl)
                                 if isinstance(ent, dict):
                                     fails = int(ent.get("consecutive_fails", 0)) + 1
@@ -624,7 +722,7 @@ def main():
                                     os.replace(hist_f + ".tmp", hist_f)
                                 except Exception:
                                     pass
-                    links = [l for l in links if l in fresh_ok or l in alive_stale]
+                    links = [l for l in links if l not in explicit_dead]
                 except Exception as e:
                     print(f"sing-box гейт пропущен ({type(e).__name__})")
                 finally:
@@ -695,8 +793,8 @@ def main():
     if len(links) < min_nodes:
         if prev == 0 and links:
             print(f"первая публикация: {len(links)} нод (< {min_nodes}) — разрешаю публикацию")
-        elif os.environ.get("SUB_ALLOW_SHRINK") == "1" and links:
-            print(f"сжатие до {len(links)} нод (< {min_nodes}) разрешено через SUB_ALLOW_SHRINK")
+        elif os.environ.get("SUB_ALLOW_BELOW_MIN") == "1" and links:
+            print(f"сжатие до {len(links)} нод (< {min_nodes}) разрешено через SUB_ALLOW_BELOW_MIN")
         else:
             print(f"только {len(links)} нод (< {min_nodes}) — публикацию пропускаю, оставляю прошлый список ({prev})")
             return 3

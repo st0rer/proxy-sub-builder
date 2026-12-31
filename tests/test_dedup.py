@@ -48,6 +48,60 @@ class TestDedup(unittest.TestCase):
         # Обе ноды должны сохраниться, так как это разные сервисы за одним CDN IP!
         self.assertEqual(len(deduped), 2)
 
+    def test_dedupe_vless_different_encoding_and_query_order(self):
+        u = "11111111-2222-3333-4444-555555555555"
+        l1 = (f"vless://{u}@Example.COM:443?security=tls&sni=SNI.Example.com"
+              "&type=ws&path=%2Fws&host=CDN.Example.com#One")
+        l2 = (f"VLESS://{u.upper()}@example.com.:443?host=cdn.example.com"
+              "&path=/ws&type=ws&sni=sni.example.com&security=tls#Two")
+        self.assertEqual(len(sa.dedupe_connections([l1, l2])), 1)
+
+    def test_dedupe_protocol_boundaries_and_security(self):
+        u = "11111111-2222-3333-4444-555555555555"
+        vless_tls = f"vless://{u}@1.2.3.4:443?security=tls&sni=a.com&type=ws&path=/ws"
+        vless_real = (f"vless://{u}@1.2.3.4:443?security=reality&sni=a.com&type=ws"
+                      "&path=/ws&pbk=abcdef123456")
+        vless_real2 = (f"vless://{u}@1.2.3.4:443?security=reality&sni=a.com&type=ws"
+                       "&path=/ws&pbk=fedcba654321")
+        import base64, json
+        vm = "vmess://" + base64.b64encode(json.dumps({
+            "v": "2", "ps": "rename", "add": "1.2.3.4", "port": "443", "id": u,
+            "aid": "0", "net": "ws", "type": "none", "host": "",
+            "path": "/ws", "tls": "tls", "sni": "a.com",
+        }).encode()).decode()
+        deduped = sa.dedupe_connections([vless_tls, vless_real, vless_real2, vm])
+        self.assertEqual(len(deduped), 4)
+
+    def test_dedupe_hy2_alias_vs_hysteria_v1(self):
+        h1 = "hy2://pass@h.com:443?sni=h.com#a"
+        h2 = "hysteria2://pass@H.COM.:443?sni=H.COM#b"
+        hy1 = "hysteria://h.com:443?auth=pass"
+        self.assertEqual(len(sa.dedupe_connections([h1, h2])), 1)
+        self.assertEqual(len(sa.dedupe_connections([h1, hy1])), 2)
+
+    def test_dedupe_vmess_ps_only_and_ss_forms(self):
+        import base64, json
+        u = "11111111-2222-3333-4444-555555555555"
+        vm1 = "vmess://" + base64.b64encode(json.dumps({
+            "v": "2", "ps": "A", "add": "1.2.3.4", "port": 443, "id": u,
+            "aid": 0, "net": "tcp", "type": "none", "tls": "",
+        }).encode()).decode()
+        vm2 = "vmess://" + base64.b64encode(json.dumps({
+            "v": "2", "ps": "B", "add": "1.2.3.4", "port": "443", "id": u.upper(),
+            "aid": "0", "net": "tcp", "type": "none", "tls": "",
+        }).encode()).decode()
+        self.assertEqual(len(sa.dedupe_connections([vm1, vm2])), 1)
+        ss1 = "ss://" + base64.b64encode(b"aes-128-gcm:pass@10.0.0.1:8388").decode() + "#Legacy"
+        ss2 = "ss://" + base64.b64encode(b"aes-128-gcm:pass").decode() + "@10.0.0.1:8388#Sip002"
+        self.assertEqual(len(sa.dedupe_connections([ss1, ss2])), 1)
+
+    def test_connection_key_domain_ip_via_hostmap(self):
+        u = "11111111-2222-3333-4444-555555555555"
+        a = sa.connection_key(f"vless://{u}@host.example.com:443?security=tls&sni=host.example.com",
+                              resolve=True, hostmap={"host.example.com": "1.2.3.4"})
+        b = sa.connection_key(f"vless://{u}@1.2.3.4:443?security=tls&sni=host.example.com")
+        self.assertEqual(a, b)
+
 
     def test_is_useless_candidate_and_diverse_cap(self):
         self.assertTrue(sa.is_useless_candidate("vless://u@1.2.3.4:443?security=none", for_singbox=True))

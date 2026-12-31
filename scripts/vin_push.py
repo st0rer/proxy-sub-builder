@@ -8,9 +8,11 @@
 Использование: python3 vin_push.py [--no-apply]
 """
 import argparse
+import atexit
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -93,6 +95,7 @@ def main():
         log("ОШИБКА: нет базы %s" % GEO)
         return 1
     tmp = tempfile.mkdtemp(prefix="vin_")
+    atexit.register(shutil.rmtree, tmp, ignore_errors=True)
     src = args.src or os.path.join(tmp, "nodes.txt")
     if not args.src:
         ok = False

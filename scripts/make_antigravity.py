@@ -17,8 +17,10 @@
 st0rer/proxy-sub (raw.githubusercontent.com/st0rer/proxy-sub/main/antigravity.txt).
 """
 import argparse
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -127,6 +129,7 @@ def main():
     # --- sing-box конфиг только из этих нод (sbgen из отфильтрованных ссылок)
     sbx_path = os.path.join(args.out_dir, "antigravity-sbx.json")
     tmp = tempfile.mkdtemp(prefix="ag_")
+    atexit.register(shutil.rmtree, tmp, ignore_errors=True)
     src = os.path.join(tmp, "links.txt")
     open(src, "w", encoding="utf-8").write("\n".join(links) + "\n")
     env = {**os.environ, "SINGBOX_SOURCE": src, "SINGBOX_CONFIG": sbx_path,

@@ -121,9 +121,10 @@ proxies:
 
     def test_fast_pass_bayesian_top_channels(self):
         import fast_pass as fp
-        import tempfile, json
+        import tempfile, json, shutil
         from unittest.mock import patch
         tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         stats = {
             "spam_chan": {"runs": 50, "links": 50000, "last_links": 50, "verified_alive": 0, "zero_runs": 0},
             "quality_chan": {"runs": 20, "links": 500, "last_links": 0, "verified_alive": 25, "zero_runs": 4},

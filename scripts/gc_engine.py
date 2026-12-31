@@ -35,6 +35,7 @@ HISTORY_DAYS = 30
 WEB_MAX = 8000
 LOG_MAX = 5 * 1024 * 1024
 SCRATCH_HOURS = 2
+BACKUP_MAX_DAYS = 2
 PROTECT = {"geoip.metadb", "GeoSite.dat", "Country.mmdb", "mihomo", "_worker.js", "ha_worker.js"}
 
 
@@ -64,7 +65,10 @@ def gc_scratch(freed):
             "_probe.yaml", "vlog.txt", "tr_test.*", "audit*.yaml",
             "mobile_candidates*.json", "test_out_*.json", "*.tmp",
             "fast_pass_cand.txt", "fast_pass_*.json",
-            "sb_check.json", "sb_verify*.json", "tg_fresh_*.txt")
+            "sb_check.json", "sb_verify*.json", "tg_fresh_*.txt",
+            "collect_*.log", "audit_false*.log", "*_mem*.log",
+            "discover_test.log", "collect_profile.json", "pre_profile.json",
+            "prefilter_live.json", "yota_sourcetest*")
     for pat in pats:
         for p in glob.glob(os.path.join(SCRATCH, pat)):
             if os.path.basename(p) in PROTECT:
@@ -74,6 +78,55 @@ def gc_scratch(freed):
                     freed["scratch"] += rm(p)
             except OSError:
                 pass
+    # Временные каталоги (mkdtemp) от тестов/упавших запусков: чистим только
+    # достаточно старые, чтобы не задеть активный прогон.
+    try:
+        for name in os.listdir(SCRATCH):
+            p = os.path.join(SCRATCH, name)
+            if not os.path.isdir(p):
+                continue
+            if not (name.startswith("tmp") or name.startswith("runall-")
+                    or name.startswith("rr_") or name.startswith("vin_")
+                    or name.startswith("ag_")):
+                continue
+            try:
+                if os.path.getmtime(p) < cut:
+                    freed["scratch"] += entry_size(p)
+                    shutil.rmtree(p, ignore_errors=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    # Аналогичные хвосты от упавших/убитых прогонов в системном /tmp.
+    try:
+        for base in ("/tmp",):
+            for name in os.listdir(base):
+                p = os.path.join(base, name)
+                if not os.path.isdir(p):
+                    continue
+                if not (name.startswith("rr_") or name.startswith("vin_")
+                        or name.startswith("ag_") or name.startswith("runall-")
+                        or name.startswith("yota_retest_")):
+                    continue
+                try:
+                    if os.path.getmtime(p) < cut:
+                        freed["scratch"] += entry_size(p)
+                        shutil.rmtree(p, ignore_errors=True)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def gc_old_backups(freed):
+    """Старые резервные копии all_links.before-*.json (десятки МБ)."""
+    cut = time.time() - BACKUP_MAX_DAYS * 86400
+    for p in glob.glob(os.path.join(CACHE, "all_links.before-*.json")):
+        try:
+            if os.path.getmtime(p) < cut:
+                freed["backups"] = freed.get("backups", 0) + rm(p)
+        except OSError:
+            pass
 
 
 def gc_clean(freed):
@@ -232,8 +285,9 @@ def free_gb(path="/"):
 
 
 def main():
-    freed = {"scratch": 0, "clean": 0, "history": 0, "web_dedup": 0, "log": 0}
+    freed = {"scratch": 0, "clean": 0, "history": 0, "web_dedup": 0, "log": 0, "backups": 0}
     gc_scratch(freed)
+    gc_old_backups(freed)
     gc_clean(freed)
     gc_history(freed)
     gc_web(freed)
@@ -248,7 +302,7 @@ def main():
         else:
             print(f"крупный остаток: {os.path.basename(p)} — {mb(sz)} (удалю при --aggressive/малом диске)")
 
-    total = sum(v for k, v in freed.items() if k in ("scratch", "clean"))
+    total = sum(v for k, v in freed.items() if k in ("scratch", "clean", "backups"))
     geo = 0
     for f in ("geoip.metadb", "GeoSite.dat", "Country.mmdb"):
         p = os.path.join(SCRATCH, f)
@@ -256,6 +310,7 @@ def main():
             geo += os.path.getsize(p)
     print(f"gc: освобождено {mb(total)} (гео-базы в работе {mb(geo)}, диск {free_gb():.1f} ГБ свободно)"
           f"{' + history -' + str(freed['history']) if freed['history'] else ''}"
+          f"{' + backups -' + mb(freed['backups']) if freed.get('backups') else ''}"
           f"{' + web -' + str(freed['web_dedup']) if freed['web_dedup'] else ''}")
     ms = mem_state()
     if ms:

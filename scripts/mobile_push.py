@@ -31,6 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import find_free_vpn as ffv
 import scan_any as sa
 import sb_verify as sbv
+import collector_policy as cpolicy
 try:
     import cache_db as cdb
 except Exception:
@@ -42,21 +43,28 @@ WORK = "/run/vpntest"          # tmpfs на малинке: SD-карту не �
 OUT = os.path.join(paths.OUT, "mobile_results.json")
 CACHE = paths.CACHE
 # Оптимизированные дефолтные квоты под Yota (рассчитываются адаптивно через cdb.compute_yota_budgets)
-N_HY2 = int(os.environ.get("PI_N_HY2", "50"))
-N_VLESS = int(os.environ.get("PI_N_VLESS", "110"))
-N_SS = int(os.environ.get("PI_N_SS", "95"))
-N_ANYTLS = int(os.environ.get("PI_N_ANYTLS", "50"))
-N_TUIC = int(os.environ.get("PI_N_TUIC", "30"))
-N_TROJAN = int(os.environ.get("PI_N_TROJAN", "25"))
-N_POOL = int(os.environ.get("PI_N_POOL", "90"))   # добор из web_links
-N_SIB = int(os.environ.get("PI_N_SIB", "100"))    # адреса рабочих панелей
-PER_ADDR = int(os.environ.get("PI_PER_ADDR", "4"))
-MH_MAX_FAILS = int(os.environ.get("PI_MH_MAX_FAILS", "9"))
-PER_NET = int(os.environ.get("PI_PER_NET", "5"))  # нод с одной /24: Yota режет диапазонами целиком
+N_HY2 = cpolicy.env_int("PI_N_HY2", "budgets.defaults.hy2", 50)
+N_VLESS = cpolicy.env_int("PI_N_VLESS", "budgets.defaults.vless", 110)
+N_SS = cpolicy.env_int("PI_N_SS", "budgets.defaults.ss", 95)
+N_ANYTLS = cpolicy.env_int("PI_N_ANYTLS", "budgets.defaults.anytls", 50)
+N_TUIC = cpolicy.env_int("PI_N_TUIC", "budgets.defaults.tuic", 30)
+N_TROJAN = cpolicy.env_int("PI_N_TROJAN", "budgets.defaults.trojan", 25)
+N_POOL = cpolicy.env_int("PI_N_POOL", "selection.pool", 90)   # добор из web_links
+N_SIB = cpolicy.env_int("PI_N_SIB", "selection.sib", 100)    # адреса рабочих панелей
+PER_ADDR = cpolicy.env_int("PI_PER_ADDR", "selection.per_addr", 4)
+# Yota: старые/многократно упавшие записи истории почти не дают живых —
+# держим в кандидатах только свежие и с ограниченным числом недавним сбоев.
+MH_MAX_FAILS = cpolicy.env_int("PI_MH_MAX_FAILS", "history.mh_max_fails", 2)
+MH_MAX_AGE_H = cpolicy.env_float("PI_MH_MAX_AGE_H", "history.mh_max_age_h", 12.0)
+PER_NET = cpolicy.env_int("PI_PER_NET", "selection.per_net", 5)  # нод с одной /24: Yota режет диапазонами целиком
 API_PORT = 9099
 BASE_PORT = 21000
 FAST_TCP_PRECHECK = os.environ.get("FAST_TCP_PRECHECK", "1") == "1"
-N100_SB_PREFILTER = os.environ.get("N100_SB_PREFILTER", "1") == "1"
+# N100/home-предфильтр протокольной пробиваемости для Yota ОТКЛЮЧЁН по умолчанию:
+# замер на живых подписках показал 4/17 (протокол) и 9/17 (TCP) ложных отбраковок —
+# мобильные ноды часто недоступны из домашней сети, хотя работают на Yota. Включается
+# явно N100_SB_PREFILTER=1 (тогда же включается и домашний TCP-фильтр).
+N100_SB_PREFILTER = os.environ.get("N100_SB_PREFILTER", "0") == "1"
 N100_PREFILTER_MAX = int(os.environ.get("N100_PREFILTER_MAX", "3600"))
 
 
@@ -82,7 +90,9 @@ RU_WHITELIST_SNIS = (
     "sber.ru", "tinkoff.ru", "t-bank.ru", "ozon.ru", "wildberries.ru", "avito.ru",
     "x5.ru", "ads.x5.ru", "magnit.ru", "max.ru", "selcloud.ru", "selectel.ru",
     "mts.ru", "megafon.ru", "beeline.ru", "tele2.ru", "rostelecom.ru", "rt.ru",
-    "kinopoisk.ru", "rutube.ru"
+    "kinopoisk.ru", "rutube.ru", "yandex.net", "vkuserlive.com", "userapi.com",
+    "ok.ru", "nalog.gov.ru", "mos.ru", "spb.ru", "mvd.ru", "vtb.ru", "alfa-bank.ru",
+    "gazprombank.ru", "drom.ru", "cian.ru", "russianpost.ru", "pochta.ru"
 )
 
 GLOBAL_WHITELIST_SNIS = (
@@ -182,10 +192,11 @@ def filter_live_tcp(links, timeout=1.6, max_workers=48):
 
 
 def prefilter_live_n100(links, timeout=8, par=24):
-    """Протокольная проверка сырых кандидатов на N100 (500 Мбит/с, 0 байт LTE-трафика).
+    """Протокольная проверка сырых кандидатов на N100 (opt-in, N100_SB_PREFILTER=1).
 
-    Отсеивает ~85% мёртвых аккаунтов/ключей ДО отправки на малинку, чтобы Pi тратил
-    мобильный трафик только на проверку пробития DPI Yota у реально рабочих нод.
+    По умолчанию выключена: на живых Yota-нодах замер давал 4/17 против 17/17
+    при проверке на месте — домашняя сеть не видит часть мобильных маршрутов,
+    поэтому решение о кандидатах должен принимать Pi, а не N100.
     """
     if not links:
         return []
@@ -231,18 +242,207 @@ def ssh(cmd, input_bytes=None, timeout=900):
     return subprocess.run(args, input=input_bytes, capture_output=True, timeout=timeout)
 
 
+def detect_yota_mode():
+    """Определяет режим сети на Pi (Yota): normal / whitelist / foreign_only / down.
+
+    В режиме белых списков с Pi доступны российские сайты, но не внешние
+    (gstatic/Cloudflare). В нормальном режиме доступны оба класса.
+    Результат пишется в CACHE/yota_mode.json и влияет на учёт истории/UCB.
+    """
+    probe = r"""c(){ curl -4 -s -o /dev/null -m 5 --connect-timeout 3 -w '%{http_code}' "$1" 2>/dev/null; }
+echo ru_ya=$(c https://ya.ru/)
+echo ru_gov=$(c https://www.gosuslugi.ru/)
+echo ext_gstatic=$(c https://www.gstatic.com/generate_204)
+echo ext_cf=$(c 'https://speed.cloudflare.com/__down?bytes=16')
+"""
+    checks = {}
+    try:
+        r = ssh(probe, timeout=30)
+        for line in (r.stdout or b"").decode("utf-8", "ignore").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                checks[k.strip()] = v.strip()
+    except Exception as e:
+        checks["error"] = str(e)[:120]
+
+    def ok(code):
+        return bool(code) and code.isdigit() and code != "000"
+
+    ru_ok = ok(checks.get("ru_ya")) or ok(checks.get("ru_gov"))
+    ext_ok = ok(checks.get("ext_gstatic")) or ok(checks.get("ext_cf"))
+    if ru_ok and ext_ok:
+        mode = "normal"
+    elif ru_ok and not ext_ok:
+        mode = "whitelist"
+    elif ext_ok:
+        mode = "foreign_only"
+    else:
+        mode = "down"
+    info = {"ts": int(time.time()), "mode": mode, "ru_ok": ru_ok, "ext_ok": ext_ok,
+            "checks": checks}
+    try:
+        mp = os.path.join(CACHE, "yota_mode.json")
+        tmp = mp + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(info, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, mp)
+    except Exception:
+        pass
+    return info
+
+
+def backlog_proto_caps(bl_n):
+    """Квоты протоколов для бэклога Yota.
+
+    Режим берётся из профиля `backlog.mode` (auto|ucb|static), а явный
+    `PI_BACKLOG_PROTO=auto|ucb|vless=...` имеет приоритет. В auto/ucb квоты
+    распределяются по UCB (средняя отдача + исследовательский бонус).
+    """
+    fams = ["vless", "vmess", "hy2", "anytls", "ss", "trojan"]
+    pol = cpolicy.active()
+    bcfg = cpolicy.get(pol, "backlog", {}) or {}
+    spec = os.environ.get("PI_BACKLOG_PROTO", "").strip()
+    if not spec:
+        spec = str(bcfg.get("mode", "auto") or "auto").strip()
+    if spec.lower() in ("auto", "ucb"):
+        try:
+            import math, glob, collections
+            hist_n = max(2, cpolicy.env_int("PI_BACKLOG_HISTORY", "backlog.history_runs", 10, policy=pol))
+            c_ucb = cpolicy.env_float("PI_BACKLOG_UCB", "backlog.ucb_beta", 0.35, policy=pol)
+            fam_weights = bcfg.get("family_weights") or {}
+            agg = {f: [0, 0] for f in fams}
+            runs = sorted(glob.glob(os.path.join(CACHE, "runs", "*", "run.json")),
+                          key=os.path.getmtime)[-hist_n:]
+            for rp in runs:
+                try:
+                    rd = json.load(open(rp, encoding="utf-8"))
+                except Exception:
+                    continue
+                for row in rd.get("out") or []:
+                    pr = (row.get("link") or "").split("://")[0]
+                    pr = {"hysteria2": "hy2"}.get(pr, pr)
+                    if pr in agg:
+                        agg[pr][0] += 1
+                        if row.get("delay"):
+                            agg[pr][1] += 1
+            total = sum(v[0] for v in agg.values()) or 1
+            ucb = {}
+            for f in fams:
+                n, live = agg[f]
+                if n:
+                    ucb[f] = live / n + c_ucb * math.sqrt(math.log(total + 1) / n)
+                else:
+                    ucb[f] = 0.05 + c_ucb * math.sqrt(math.log(total + 1))
+                try:
+                    ucb[f] *= float(fam_weights.get(f, 1.0))
+                except Exception:
+                    pass
+            base_floors = bcfg.get("floors") or {}
+            base_caps_ratio = bcfg.get("caps_ratio") or {}
+            base_caps_fixed = bcfg.get("caps_fixed") or {}
+            floors = {f: int(base_floors.get(f, 0)) for f in fams}
+            caps = {}
+            for f in fams:
+                if f in base_caps_fixed:
+                    caps[f] = max(floors[f], int(base_caps_fixed[f]))
+                else:
+                    caps[f] = max(floors[f], int(bl_n * float(base_caps_ratio.get(f, 0.0))))
+            rem = max(0, bl_n - sum(floors.values()))
+            wsum = sum(ucb.values()) or 1.0
+            q = {f: max(floors[f], min(caps[f], int(floors[f] + rem * ucb[f] / wsum)))
+                 for f in fams}
+            order = sorted(fams, key=lambda f: (-ucb[f], f))
+            while sum(q.values()) < bl_n:
+                progressed = False
+                for f in order:
+                    if q[f] < caps[f]:
+                        q[f] += 1
+                        progressed = True
+                        if sum(q.values()) >= bl_n:
+                            break
+                if not progressed:
+                    break
+            print(f"  квоты бэклога ({spec}/{pol.get('meta', {}).get('profile', 'balanced')}, UCB, прогонов {len(runs)}): " +
+                  ", ".join(f"{f}={q[f]}" for f in fams), flush=True)
+            return q, "auto"
+        except Exception as e:
+            print(f"  адаптивные квоты бэклога недоступны ({e}) — статические", flush=True)
+        spec = ""
+    if spec.lower() in ("static", "manual"):
+        spec = ""
+    caps = {}
+    if not spec:
+        spec = str(bcfg.get("proto") or "vless=280,vmess=200,hy2=40,anytls=20,ss=30,trojan=20")
+    for pt in spec.split(","):
+        pk, sep, pv = pt.partition("=")
+        if sep and pv.strip().isdigit():
+            caps[pk.strip()] = int(pv.strip())
+    return caps, "static"
+
+
 def mobile_history_path():
     return os.path.join(CACHE, "mobile_history.json")
 
 
+def recent_source_stats(hist_n=8):
+    """Отдача источников по последним прогонам (sent -> out live)."""
+    import glob
+    out = {}
+    lsm_p = os.path.join(CACHE, "link_sources.json")
+    if not os.path.exists(lsm_p):
+        return out
+    try:
+        lsm = json.load(open(lsm_p, encoding="utf-8"))
+    except Exception:
+        return out
+    runs = sorted(glob.glob(os.path.join(CACHE, "runs", "*", "run.json")),
+                  key=os.path.getmtime)[-max(1, int(hist_n)):]
+    for rp in runs:
+        try:
+            rd = json.load(open(rp, encoding="utf-8"))
+        except Exception:
+            continue
+        live = set()
+        for x in rd.get("out") or []:
+            if x.get("delay") and x.get("link"):
+                live.add(x["link"])
+                live.add(x["link"].split("#", 1)[0])
+        for it in rd.get("sent") or []:
+            l = it.get("link") if isinstance(it, dict) else it
+            if not l or not isinstance(l, str):
+                continue
+            s = lsm.get(l.split("#", 1)[0]) or lsm.get(l) or ""
+            if isinstance(s, list):
+                s = s[0] if s else ""
+            if not s:
+                continue
+            st = out.setdefault(s, [0, 0])
+            st[0] += 1
+            if l in live or l.split("#", 1)[0] in live:
+                st[1] += 1
+    return out
+
+
 def pick_candidates():
+    pol = cpolicy.active()
     # Адаптивные квоты по реальной статистике прошлых прогонов Pi (с уважением к PI_N_*)
-    budgets = cdb.compute_yota_budgets(os.path.join(CACHE, "runs")) if cdb is not None else {
+    budgets = cdb.compute_yota_budgets(os.path.join(CACHE, "runs"), policy=pol) if cdb is not None else {
         "hy2": N_HY2, "vless": N_VLESS, "ss": N_SS,
         "anytls": N_ANYTLS, "tuic": N_TUIC, "trojan": N_TROJAN,
     }
     b_hy2, b_vless, b_ss = budgets["hy2"], budgets["vless"], budgets["ss"]
     b_any, b_tuic, b_tr = budgets["anytls"], budgets["tuic"], budgets["trojan"]
+    b_vmess = cpolicy.env_int("PI_N_VMESS", "budgets.vmess", 100, policy=pol)
+    mh_age_h = cpolicy.env_float("PI_MH_MAX_AGE_H", "history.mh_max_age_h", MH_MAX_AGE_H, policy=pol)
+    mh_max_fails = cpolicy.env_int("PI_MH_MAX_FAILS", "history.mh_max_fails", MH_MAX_FAILS, policy=pol)
+    proven_runs = cpolicy.env_int("PI_PROVEN_RUNS", "history.proven_runs", 3, policy=pol)
+    sel = cpolicy.get(pol, "selection", {}) or {}
+    vless_w = sel.get("vless_weights") or {}
+    vless_rank = sel.get("vless_rank") or {}
+    hy2_w = sel.get("hy2_weights") or {}
+    proven_bonus = sel.get("proven_bonus") or {}
+    sp_high = float(sel.get("speed_high", 1.0))
+    sp_mid = float(sel.get("speed_mid", 0.05))
 
     # Подсети /24 с 0% проходимости на последних прогонах Pi (Yota) — пропускаем, не сжигая мобильный трафик
     yota_dead_nets = set()
@@ -276,7 +476,9 @@ def pick_candidates():
                 g = cdb.geoip_lookup(host)
                 if g.get("cc") in ("RU", "BY", "IR", "KP", "CN"):
                     return True
-        return host in known_blocked_ips or _net24(host) in yota_dead_nets
+        # yota_dead_nets (>=8 тестов 0 живых за 8 прогонов) давал ложные блокировки:
+        # 14 из 31 свежих verified лежали в таких /24. Не режем по подсети жёстко.
+        return host in known_blocked_ips
 
     # 1. Извлекаем проверенные ноды из verified.json и исключаем RU-выходы (для Gemini они гарантированный 403)
     verif_f = os.path.join(CACHE, "verified.json")
@@ -334,7 +536,7 @@ def pick_candidates():
         alive = {}
     is_h2 = lambda l: l.startswith(("hy2://", "hysteria2://", "hysteria://"))
     fam = lambda l: "hy2" if is_h2(l) else l.split("://")[0]
-    groups = {"hy2": [], "vless": [], "ss": [], "anytls": [], "tuic": [], "trojan": []}
+    groups = {"hy2": [], "vless": [], "ss": [], "anytls": [], "tuic": [], "trojan": [], "vmess": []}
 
     # Сортируем verified_non_ru по скорости N100 и задержке, затем добавляем в группы
     verified_non_ru.sort(
@@ -369,7 +571,7 @@ def pick_candidates():
                         continue
                     ts = float(hv.get("ts") or 0.0)
                     fails = int(hv.get("consecutive_fails") or 0)
-                    if now_mhist - ts > 7 * 86400 or fails > MH_MAX_FAILS:
+                    if now_mhist - ts > mh_age_h * 3600 or fails > mh_max_fails:
                         continue
                     a = sa._host_of(lk)
                     if a and _host_blocked(a[0]):
@@ -386,6 +588,53 @@ def pick_candidates():
         except Exception:
             pass
 
+    # Домашняя подписка N100 (sub/nodes.txt) — уже проверенные на N100 не-RU ноды,
+    # которых может не быть в verified.json (свежие/перепроверенные). Добавляем как
+    # высокоприоритетных кандидатов: на Yota они дают высокую конверсию.
+    _snapshot_links = set()
+    if os.environ.get("PI_USE_HOME_SUB", "1") == "1":
+        try:
+            import glob as _glob
+            _hsub_files = [os.path.join(paths.OUT, "sub", "nodes.txt")]
+            # Снимки good/ содержат в основном мёртвые ноды (0/21 живых в замере 30.12):
+            # подключаем только явно (PI_USE_HOME_SNAPSHOTS=1), чтобы не тратить Pi-бюджет.
+            _snap_mode = cpolicy.env_str("PI_USE_HOME_SNAPSHOTS", "backlog.use_home_snapshots", "auto", policy=pol)
+            _snap_ok = (_snap_mode == "1") or (_snap_mode == "auto" and sum(len(v) for v in groups.values()) < 80)
+            if _snap_ok:
+                _hsub_files += sorted(_glob.glob(os.path.join(paths.OUT, "good", "*", "nodes.txt")))[-5:]
+            _hsub_added = 0
+            _hsub_seen = set()
+            for _hp in _hsub_files:
+                if not os.path.exists(_hp):
+                    continue
+                _is_snap = "/good/" in _hp.replace("\\", "/")
+                with open(_hp, encoding="utf-8") as _hsf:
+                    for _hl in _hsf:
+                        _hl = _hl.strip()
+                        if "://" not in _hl or _hl in known_ru or _hl in seen_verif:
+                            continue
+                        _hl = _hl.split("#", 1)[0]
+                        if _hl in seen_verif or _hl in _hsub_seen:
+                            continue
+                        _ha = sa._host_of(_hl)
+                        if _ha and _host_blocked(_ha[0]):
+                            continue
+                        _hf = fam(_hl)
+                        if _hf in groups:
+                            # Снимки good/ — старые ноды: не ставим им фиктивную скорость 1.0
+                            # и не считаем их «свежими verified» для PI_VERIFIED_ENOUGH.
+                            groups[_hf].append((_hl, 100, 0.05 if _is_snap else 0.8))
+                            seen_verif.add(_hl)
+                            _hsub_seen.add(_hl)
+                            _hsub_added += 1
+                            if _is_snap:
+                                _snapshot_links.add(_hl)
+            if _hsub_added:
+                print(f"  домашняя подписка + снимки N100 -> +{_hsub_added} кандидатов"
+                      f" (снимков {len(_snapshot_links)})", flush=True)
+        except Exception:
+            pass
+
     # Проверенные ноды (runs_ok>=3, без подряд идущих сбоев) — держим их в кандидатах первыми,
     # даже если семье досталась маленькая квота. Замер 15.12: ядро из 13 рабочих ss-нод с
     # runs_ok 8-16 не попадало в квоту ss (14 при запасе 68) и через 24ч выпадало из подписки.
@@ -394,7 +643,7 @@ def pick_candidates():
         _mh_proven = json.load(open(mobile_history_path(), encoding="utf-8"))
         if isinstance(_mh_proven, dict):
             for _lk, _hv in _mh_proven.items():
-                if isinstance(_hv, dict) and int(_hv.get("runs_ok") or 0) >= 3 \
+                if isinstance(_hv, dict) and int(_hv.get("runs_ok") or 0) >= proven_runs \
                         and int(_hv.get("consecutive_fails") or 0) == 0:
                     proven.add(_lk)
     except Exception:
@@ -406,7 +655,7 @@ def pick_candidates():
     # Замер 15.12: history.json/alive.json с N100 дают на Yota 7% живых (4 из 59) и занимают
     # 40% слотов кандидатов, тогда как verified — 66%, mobile_history — 24-89%.
     # По умолчанию для Yota их не берём (PI_SKIP_HOME_LISTS=0 возвращает старое поведение).
-    _skip_home_lists = os.environ.get("PI_SKIP_HOME_LISTS", "1") == "1"
+    _skip_home_lists = cpolicy.env_bool("PI_SKIP_HOME_LISTS", "backlog.skip_home_lists", True, policy=pol)
     if os.path.exists(hist_home_f) and not _skip_home_lists:
         try:
             hh = json.load(open(hist_home_f, encoding="utf-8"))
@@ -453,16 +702,16 @@ def pick_candidates():
     # при 171 доступной ноде — на Pi уходило 99 кандидатов вместо ~230. Остаток отдан семьям
     # с реальным запасом (ss не трогаем: у него отдача 3%, ему хватает пола 10).
     _supply = {f: len(groups[f]) for f in groups}
-    _bud = {"hy2": b_hy2, "vless": b_vless, "ss": b_ss, "anytls": b_any, "tuic": b_tuic, "trojan": b_tr}
+    _bud = {"hy2": b_hy2, "vless": b_vless, "ss": b_ss, "anytls": b_any, "tuic": b_tuic, "trojan": b_tr, "vmess": b_vmess}
     _leftover = sum(max(0, _bud[f] - _supply[f]) for f in _bud if f != "ss")
-    for f in ("anytls", "tuic", "hy2", "trojan", "vless"):
+    for f in ("anytls", "tuic", "hy2", "vmess", "trojan", "vless"):
         room = _supply[f] - _bud[f]
         if room > 0 and _leftover > 0:
             add = min(room, _leftover)
             _bud[f] += add
             _leftover -= add
-    b_hy2, b_vless, b_ss, b_any, b_tuic, b_tr = (
-        _bud["hy2"], _bud["vless"], _bud["ss"], _bud["anytls"], _bud["tuic"], _bud["trojan"])
+    b_hy2, b_vless, b_ss, b_any, b_tuic, b_tr, b_vmess = (
+        _bud["hy2"], _bud["vless"], _bud["ss"], _bud["anytls"], _bud["tuic"], _bud["trojan"], _bud["vmess"])
     print(f"  запас по семьям: {_supply} -> квоты {_bud}", flush=True)
 
     def vless_pri(item):
@@ -476,13 +725,13 @@ def pick_candidates():
         a = sa._host_of(link)
         non_std_port = (a[1] != 443) if a else False
         pri = 0
-        if sp >= 1.0: pri += 20
-        elif sp > 0.05: pri += 10
-        if is_ru_sni: pri += 35
-        elif is_global_sni: pri += 20
-        if is_reality: pri += 25
-        if non_std_port: pri += 10
-        if link in proven: pri += 30
+        if sp >= sp_high: pri += int(vless_rank.get("speed_high_bonus", 20))
+        elif sp > sp_mid: pri += int(vless_rank.get("speed_mid_bonus", 10))
+        if is_ru_sni: pri += int(vless_rank.get("ru_sni", 35))
+        elif is_global_sni: pri += int(vless_rank.get("global_sni", 20))
+        if is_reality: pri += int(vless_rank.get("reality", 25))
+        if non_std_port: pri += int(vless_rank.get("non_443", 10))
+        if link in proven: pri += int(proven_bonus.get("vless", 30))
         return (-pri, -sp, delay)
 
     def hy2_pri(item):
@@ -493,27 +742,29 @@ def pick_candidates():
         non_std_port = (port != 443)
         has_obfs = "obfs=" in link or "salamander" in link
         pri = 0
-        if sp >= 1.0: pri += 6
-        if non_std_port: pri += 5
-        if has_obfs: pri += 4
-        if not non_std_port and not has_obfs: pri -= 10
-        if link in proven: pri += 10
+        if sp >= sp_high: pri += int(hy2_w.get("speed_high", 6))
+        if non_std_port: pri += int(hy2_w.get("non_443", 5))
+        if has_obfs: pri += int(hy2_w.get("obfs", 4))
+        if not non_std_port and not has_obfs: pri += int(hy2_w.get("plain_443", -10))
+        if link in proven: pri += int(proven_bonus.get("hy2", 10))
         return (-pri, -sp, delay)
 
     groups["vless"].sort(key=vless_pri)
     groups["hy2"].sort(key=hy2_pri)
-    for _fam in ("anytls", "tuic", "ss", "trojan"):
+    for _fam in ("anytls", "tuic", "ss", "trojan", "vmess"):
         groups[_fam].sort(key=lambda item: (0 if item[0] in proven else 1, -item[2], item[1]))
 
     picked, per_addr = [], {}
     # Первыми берём протоколы с максимальной конверсией на Yota: anytls, tuic, ss, non-443 hy2, затем vless и trojan
     for f, budget in (("anytls", b_any), ("tuic", b_tuic), ("ss", b_ss),
-                      ("hy2", b_hy2), ("vless", b_vless), ("trojan", b_tr)):
+                      ("hy2", b_hy2), ("vmess", b_vmess), ("vless", b_vless), ("trojan", b_tr)):
         taken = 0
         for link, delay, _sp in groups[f]:
             a = sa._host_of(link)
             if not a:
                 continue
+            if f == "hy2" and a[1] == 443 and "obfs=" not in link.lower() and "salamander" not in link.lower():
+                continue  # Yota режет UDP/443; plain hy2 на 443 не проверять
             if per_addr.get(a, 0) >= PER_ADDR:
                 continue
             per_addr[a] = per_addr.get(a, 0) + 1
@@ -546,14 +797,29 @@ def pick_candidates():
     else:
         mtested = {}
     now_ts = int(time.time())
-    # 2 часа локаута вместо 48 ч, чтобы не морить пул голодом при разовых мобильных сбоях
-    mtested = {k: v for k, v in mtested.items() if now_ts - v < 7200}
+    # 2 часа локаута по умолчанию (настраивается профилем), чтобы не морить пул голодом
+    _tested_ttl = cpolicy.env_int("PI_TESTED_TTL_S", "history.tested_ttl_s", 7200, policy=pol)
+    mtested = {k: v for k, v in mtested.items() if now_ts - v < _tested_ttl}
 
     picked_set = set(picked)
-    verified_picked = len(picked)
-    verif_enough = int(os.environ.get("PI_VERIFIED_ENOUGH", "120"))
-    raw_cap = int(os.environ.get("PI_RAW_CAP", "30"))
+    # Снимки good/ не считаем за достаточное «свежее verified»: иначе старые мёртвые
+    # ноды раздувают счётчик и отключают бэклог/raw-пул (PI_VERIFIED_ENOUGH).
+    verified_picked = sum(1 for _l in picked if _l not in _snapshot_links)
+    verif_enough = cpolicy.env_int("PI_VERIFIED_ENOUGH", "backlog.verified_enough", 120, policy=pol)
+    raw_cap = cpolicy.env_int("PI_RAW_CAP", "backlog.raw_cap", 30, policy=pol)
+    total_cap = cpolicy.env_int("PI_BUDGET_TOTAL", "budgets.total", 360, policy=pol)
+    try:
+        _bl_cfg = int(os.environ.get("PI_BACKLOG", "0"))
+    except Exception:
+        _bl_cfg = 0
     skip_raw_pool = verified_picked >= verif_enough
+    # Экономия времени: сырой N100-предфильтр (5–6 мин, ~2 живых на 1100)
+    # не нужен, если бэклог уже даёт кандидатов. Порог 200 (а не 400) — чтобы
+    # YOTA_LIGHT (PI_BACKLOG=260) не гонял 950 мёртвых нод впустую.
+    if (not skip_raw_pool and os.environ.get("PI_RAW_POOL_WITH_BACKLOG", "1") == "1"
+            and _bl_cfg >= 200 and verified_picked >= 25):
+        skip_raw_pool = True
+        print(f"  N100-предфильтр сырого пула пропущен: бэклог {_bl_cfg} + рабочих {verified_picked}", flush=True)
     limit_raw_pool = verified_picked >= 25
     if verified_picked:
         print(f"  от рабочих нод N100 (verified/history/alive): {verified_picked} кандидатов", flush=True)
@@ -580,13 +846,13 @@ def pick_candidates():
         pri = 0
         # Замер по 12 прогонам Yota: ws 13%, reality (не-RU) 14%, trojan/anytls 39%,
         # а RU-SNI reality — 0.4% (549 проверок -> 2 живых). Поэтому RU-SNI вниз, ws/reality вверх.
-        if is_ws: pri += 45
-        elif is_reality and not is_ru: pri += 40
-        elif is_reality and is_ru: pri -= 30
-        if is_grpc and is_reality: pri += 15
-        if is_global: pri += 15
-        if is_non_443: pri += 10
-        if _is_cf_or_aws(l): pri -= 30       # CF/AWS часто режутся ТСПУ Yota в других регионах
+        if is_ws: pri += int(vless_w.get("ws", 45))
+        elif is_reality and not is_ru: pri += int(vless_w.get("reality_non_ru", 40))
+        elif is_reality and is_ru: pri += int(vless_w.get("reality_ru", -30))
+        if is_grpc and is_reality: pri += int(vless_w.get("grpc_reality", 15))
+        if is_global: pri += int(vless_w.get("global_sni", 15))
+        if is_non_443: pri += int(vless_w.get("non_443", 10))
+        if _is_cf_or_aws(l): pri += int(vless_w.get("cf_aws", -30))       # CF/AWS часто режутся ТСПУ Yota в других регионах
         return -pri
 
     # Единый протокольный добор из all_links.json + web_links.txt через N100 sb-probe (-mode latency):
@@ -730,7 +996,17 @@ def pick_candidates():
                     batch_for_prefilter.append(l)
 
         if batch_for_prefilter:
-            tcp_ok = filter_live_tcp(batch_for_prefilter)
+            if total_cap > 0:
+                pre_cap = max(200, min(N100_PREFILTER_MAX, total_cap * 2))
+                if len(batch_for_prefilter) > pre_cap:
+                    print(f"  лимит предфильтра N100: {len(batch_for_prefilter)} -> {pre_cap}", flush=True)
+                    batch_for_prefilter = batch_for_prefilter[:pre_cap]
+            if N100_SB_PREFILTER:
+                tcp_ok = filter_live_tcp(batch_for_prefilter)
+            else:
+                # Не отсекаем Yota-кандидатов по TCP из домашней сети: живая на Yota
+                # мобильная нода может быть недоступна с N100. Решение отдаём Pi.
+                tcp_ok = list(dict.fromkeys(batch_for_prefilter))
             proto_ok = prefilter_live_n100(tcp_ok)
             for f in ("trojan", "anytls", "vless", "ss", "hy2", "tuic"):
                 cur = sum(1 for l in picked if fam(l) == f)
@@ -786,7 +1062,8 @@ def pick_candidates():
             sib_cands.append(l)
             if len(sib_cands) >= N_SIB * 4:
                 break
-        live_sib = prefilter_live_n100(filter_live_tcp(sib_cands))
+        sib_in = filter_live_tcp(sib_cands) if N100_SB_PREFILTER else sib_cands
+        live_sib = prefilter_live_n100(sib_in)
         taken_sib = 0
         for l in live_sib:
             a = sa._host_of(l)
@@ -818,7 +1095,7 @@ def pick_candidates():
             if not a or a[0] in known_blocked_ips or per_addr.get(a, 0) >= PER_ADDR:
                 continue
             hist_cands.append(link)
-        live_hist = filter_live_tcp(hist_cands[:260])
+        live_hist = filter_live_tcp(hist_cands[:260]) if N100_SB_PREFILTER else hist_cands[:260]
         for link in live_hist:
             a = sa._host_of(link)
             if not a or per_addr.get(a, 0) >= PER_ADDR:
@@ -879,16 +1156,28 @@ def pick_candidates():
     # только TCP-семейства (vless/trojan/ss/anytls/vmess), без недавно проверенных (<48ч).
     # Умный отбор: пропускаем те же host:port и /24, что уже набраны (иначе половина
     # добора схлопывалась в dedupe/diverse_by_net: 300 бэклога давали лишь +17 нод).
-    try:
-        _bl_n = int(os.environ.get("PI_BACKLOG", "300"))
-    except Exception:
-        _bl_n = 300
+    _bl_n = cpolicy.env_int("PI_BACKLOG", "backlog.budget", 600, policy=pol)
+    if verified_picked >= verif_enough:
+        _bl_n = 0
     if _bl_n > 0:
         try:
             import hashlib
             _allp = os.path.join(CACHE, "all_links.json")
             _tested = json.load(open(os.path.join(CACHE, "mobile_tested.json"), encoding="utf-8")) if os.path.exists(os.path.join(CACHE, "mobile_tested.json")) else {}
-            _good_hosts, _good_nets = set(), set()
+            _good_hosts, _good_nets, _good_creds = set(), set(), set()
+
+            def _cred_of(_link):
+                if not isinstance(_link, str):
+                    return ""
+                if _link.startswith(("vless://", "trojan://", "anytls://")):
+                    try:
+                        _u = urllib.parse.urlsplit(_link)
+                        _cr = _u.username or ""
+                        return _cr.split(":")[0] if _cr else ""
+                    except Exception:
+                        return ""
+                return ""
+
             for _lk, _hv in (json.load(open(mobile_history_path(), encoding="utf-8")) if os.path.exists(mobile_history_path()) else {}).items():
                 if isinstance(_hv, dict) and int(_hv.get("runs_ok") or 0) > 0:
                     try:
@@ -899,12 +1188,18 @@ def pick_candidates():
                         _good_hosts.add(_h)
                         if _h.count(".") == 3 and _h.replace(".", "").isdigit():
                             _good_nets.add(".".join(_h.split(".")[:3]))
+                    _gc = _cred_of(_lk)
+                    if len(_gc) >= 8:
+                        _good_creds.add(_gc)
             try:
                 for _v in json.load(open(os.path.join(CACHE, "verified.json"), encoding="utf-8")):
                     if isinstance(_v, dict) and _v.get("link"):
                         _h = (urllib.parse.urlsplit(_v["link"]).hostname or "").lower()
                         if _h and (str(_v.get("gemini")) == "ok" or float(_v.get("speed_MBps") or 0) >= 0.1):
                             _good_hosts.add(_h)
+                        _gc = _cred_of(_v.get("link"))
+                        if len(_gc) >= 8:
+                            _good_creds.add(_gc)
             except Exception:
                 pass
             # что уже набрано: аккаунты host:port и заполненность /24
@@ -916,18 +1211,78 @@ def pick_candidates():
                 _seen_hp.add((fam(_pl), str(_a[0]).lower(), _a[1]))
                 _nk = _net24(_a[0])
                 _net_seen[_nk] = _net_seen.get(_nk, 0) + 1
+            # Source-aware backlog: сначала источники с высоким Yota UCB, блоатеры режем.
+            _bl_src = {}
+            _bl_lsm = os.path.join(CACHE, "link_sources.json")
+            if os.path.exists(_bl_lsm):
+                try:
+                    _bl_src = json.load(open(_bl_lsm, encoding="utf-8"))
+                except Exception:
+                    _bl_src = {}
+            _bl_ucb = {}
+            if cdb is not None and _bl_src:
+                try:
+                    _bl_db = cdb.CollectorDB()
+                    _bl_ucb = _bl_db.get_ucb_source_weights("yota", set(_bl_src.values()))
+                    _bl_db.close()
+                except Exception:
+                    _bl_ucb = {}
+            _bl_recent = {}
+            if cpolicy.env_bool("PI_SRC_RECENT", "backlog.src_recent", True, policy=pol):
+                try:
+                    _bl_recent = recent_source_stats(
+                        cpolicy.env_int("PI_SRC_HISTORY", "backlog.src_history_runs", 8, policy=pol)
+                    )
+                except Exception:
+                    _bl_recent = {}
+
+            def _bl_src_score(_link):
+                _src = _bl_src.get(_link.split("#", 1)[0]) or _bl_src.get(_link) or ""
+                _y = _bl_ucb.get(_src) or {}
+                if _y.get("bloater"):
+                    return -1.0, True
+                _rr = _bl_recent.get(_src)
+                if _rr and _rr[0] >= 15:
+                    _rate = (_rr[1] + 0.5) / (_rr[0] + 20.0)
+                    if _y.get("tested", 0) >= 10:
+                        _rate = 0.3 * float(_y.get("score", 0.25)) + 0.7 * _rate
+                    return _rate, False
+                if _src and _y.get("tested", 0) >= 10:
+                    return float(_y.get("score", 0.25)), False
+                return 0.25, False
+
             _bucket = str(int(time.time() // 28800))
             _now = time.time()
-            _sib, _rot = [], []
+            _sib, _rot, _expl = [], [], []
             _have = set(picked) | set(picked_set)
+            _bloater_skipped = 0
+            _only_env = os.environ.get("PI_BACKLOG_ONLY_SRC")
+            if _only_env is not None:
+                _only_src = _only_env
+            else:
+                _only_src = cpolicy.get(pol, "backlog.only_sources", [])
+                if isinstance(_only_src, (list, tuple)):
+                    _only_src = ",".join(str(x) for x in _only_src)
+            _bl_only = {x.strip() for x in str(_only_src or "").split(",") if x.strip()}
+            _ps_div = cpolicy.env_int("PI_BACKLOG_PER_SRC_DIVISOR", "backlog.per_src_divisor", 10, policy=pol)
+            _ps_min = cpolicy.env_int("PI_BACKLOG_PER_SRC_MIN", "backlog.per_src_min", 40, policy=pol)
+            _ps_default = max(_ps_min, _bl_n // max(1, _ps_div))
+            try:
+                _ps_cfg = os.environ.get("PI_BACKLOG_PER_SRC")
+                _per_src_cap = int(_ps_cfg) if _ps_cfg else _ps_default
+            except Exception:
+                _per_src_cap = _ps_default
+            _expl_cap = max(40, _bl_n // 5)
+            _bl_proto, _bl_proto_mode = backlog_proto_caps(_bl_n)
+            _proto_used = {}
             if os.path.exists(_allp):
                 for _l in json.load(open(_allp, encoding="utf-8")):
                     if not isinstance(_l, str):
                         continue
                     _l = _l.strip()
-                    if _l in _have or "://" not in _l:
+                    if _l in _have or _l in known_ru or "://" not in _l:
                         continue
-                    if not _l.startswith(("vless://", "trojan://", "ss://", "anytls://", "vmess://")):
+                    if not _l.startswith(("vless://", "trojan://", "ss://", "anytls://", "vmess://", "hy2://", "hysteria2://")):
                         continue
                     _ts = _tested.get(_l) or _tested.get(_l.split("#", 1)[0]) or 0
                     if _ts and _now - float(_ts) < 48 * 3600:
@@ -935,28 +1290,102 @@ def pick_candidates():
                     _a = sa._host_of(_l)
                     if not _a:
                         continue
+                    _f = fam(_l)
+                    if _f == "hy2":
+                        _low = _l.lower()
+                        if _a[1] == 443 and "obfs=" not in _low and "salamander" not in _low:
+                            continue
                     _h = str(_a[0]).lower()
-                    if (fam(_l), _h, _a[1]) in _seen_hp:
+                    if _host_blocked(_h):
+                        continue
+                    if (_f, _h, _a[1]) in _seen_hp:
                         continue
                     _nk = _net24(_h)
                     if _net_seen.get(_nk, 0) >= PER_NET:
                         continue
+                    _lsrc = _bl_src.get(_l.split("#", 1)[0]) or _bl_src.get(_l) or ""
+                    if _bl_only and _lsrc not in _bl_only:
+                        continue
+                    _sc, _is_bl = _bl_src_score(_l)
+                    if _is_bl:
+                        _bloater_skipped += 1
+                        continue
                     _key = hashlib.md5((_l + _bucket).encode("utf-8")).hexdigest()
-                    _is_sib = _h in _good_hosts or (".".join(_h.split(".")[:3]) in _good_nets if (_h.count(".") == 3 and _h.replace(".", "").isdigit()) else False)
-                    (_sib if _is_sib else _rot).append((_key, _nk, _l))
+                    _cr = _cred_of(_l)
+                    _is_sib = (_h in _good_hosts or
+                               (".".join(_h.split(".")[:3]) in _good_nets if (_h.count(".") == 3 and _h.replace(".", "").isdigit()) else False) or
+                               (len(_cr) >= 8 and _cr in _good_creds))
+                    _fr = {"hy2": 0, "anytls": 1, "vless": 2, "ss": 3, "vmess": 4, "trojan": 5}.get(_f, 6)
+                    _src = _bl_src.get(_l.split("#", 1)[0]) or _bl_src.get(_l) or ""
+                    _yinfo = _bl_ucb.get(_src) or {}
+                    _unexp = (not _src) or _yinfo.get("tested", 0) < 10
+                    (_sib if _is_sib else (_expl if _unexp else _rot)).append((-round(_sc, 2), _fr, _key, _nk, _l))
             _sib.sort()
             _rot.sort()
-            _add, _sib_added = [], 0
-            for _arr, _isf in ((_sib, True), (_rot, False)):
-                for _k, _nk, _l in _arr:
-                    if len(_add) >= _bl_n:
+            _expl.sort()
+            if _bloater_skipped:
+                print(f"  бэклог: пропущено {_bloater_skipped} из блоатер-источников", flush=True)
+            _add, _tally = [], {}
+            _src_used = {}
+
+            def _bl_src_of(_link):
+                return _bl_src.get(_link.split("#", 1)[0]) or _bl_src.get(_link) or ""
+
+            _src_cap_cache = {}
+
+            def _src_cap(_s):
+                if not _s:
+                    return _per_src_cap
+                if _s in _src_cap_cache:
+                    return _src_cap_cache[_s]
+                _y = _bl_ucb.get(_s) or {}
+                _t = int(_y.get("tested", 0))
+                _sc = float(_y.get("score", 0.25))
+                cap = _per_src_cap
+                # Низкоотдачные источники (pattn_all и т.п.) ограничиваем жёстко,
+                # высокоотдачным даём больше слотов — иначе 150k-фид с 1–2% съедает бэклог.
+                if _t >= 50:
+                    if _sc < 0.08:
+                        cap = max(20, _bl_n // 40)
+                    elif _sc < 0.15:
+                        cap = max(30, _bl_n // 25)
+                if _sc >= 0.30:
+                    cap = min(600, int(_per_src_cap * 1.5))
+                _rr = _bl_recent.get(_s)
+                if _rr and _rr[0] >= 30:
+                    _rate = _rr[1] / _rr[0]
+                    if _rate < 0.02:
+                        cap = min(cap, max(15, _bl_n // 100))
+                    elif _rate >= 0.15:
+                        cap = max(cap, min(600, int(_per_src_cap * 2)))
+                _src_cap_cache[_s] = cap
+                return cap
+
+            def _take_bl(_arr, _limit, _tag):
+                _got = 0
+                for _sc, _fr, _k, _nk, _l in _arr:
+                    if len(_add) >= _bl_n or _got >= _limit:
                         break
                     if _net_seen.get(_nk, 0) >= PER_NET:
                         continue
+                    _s = _bl_src_of(_l)
+                    if _s and _src_used.get(_s, 0) >= _src_cap(_s):
+                        continue
+                    _pf = fam(_l)
+                    if _bl_proto and _proto_used.get(_pf, 0) >= _bl_proto.get(_pf, 0):
+                        continue
+                    if _s:
+                        _src_used[_s] = _src_used.get(_s, 0) + 1
+                    _proto_used[_pf] = _proto_used.get(_pf, 0) + 1
                     _net_seen[_nk] = _net_seen.get(_nk, 0) + 1
                     _add.append(_l)
-                    if _isf:
-                        _sib_added += 1
+                    _got += 1
+                    _tally[_tag] = _tally.get(_tag, 0) + 1
+
+            _take_bl(_sib, _bl_n, "sib")
+            _take_bl(_expl, _expl_cap, "explore")
+            _take_bl(_rot, _bl_n, "rot")
+            _take_bl(_expl, _bl_n, "explore2")
             if _add:
                 _cnt = 0
                 for _l in _add:
@@ -965,7 +1394,7 @@ def pick_candidates():
                         picked_set.add(_l)
                         _cnt += 1
                 if _cnt:
-                    print(f"  бэклог all_links -> Yota: +{_cnt} уникальных сетей (родственные {_sib_added}, ротация {_cnt - _sib_added})", flush=True)
+                    print(f"  бэклог all_links -> Yota: +{_cnt} уникальных сетей (родственные {_tally.get('sib', 0)}, explore {_tally.get('explore', 0) + _tally.get('explore2', 0)}, ротация {_tally.get('rot', 0)}, cap/источник {_per_src_cap})", flush=True)
         except Exception as _e:
             print(f"  бэклог all_links пропущен: {_e}", flush=True)
 
@@ -975,9 +1404,10 @@ def pick_candidates():
         if l.startswith("vless://") and "security=none" in l.lower():
             continue
         a = sa._host_of(l)
-        pr = ffv.link_to_proxy(l, "x") or {}
-        cred = str(pr.get("uuid") or pr.get("password") or pr.get("auth") or "")
-        ck = (fam(l), a[0], a[1], cred) if a else (l,)
+        pr = ffv.link_to_proxy(sa._norm_link_scheme(l), "x") or {}
+        # Единый умный ключ: учитывает протокол/transport/SNI/flow/путь/Reality,
+        # но игнорирует имя, порядок query и hy2/hysteria2-алиас.
+        ck = sa.proxy_identity(pr, a[0] if a else None) if pr else ((sa.connection_key(l) or (l,)))
         if ck in seen_conn:
             continue
         seen_conn.add(ck)
@@ -990,6 +1420,15 @@ def pick_candidates():
     picked = diverse_by_net(picked)
     if len(picked) < before:
         print(f"  разнообразие по /24: {before} -> {len(picked)} кандидатов")
+    # PI_BUDGET_TOTAL — жёсткий верхний лимит кандидатов (важно для YOTA_LIGHT:
+    # бюджеты семейств считаются от total, но добор/бэклог раньше его игнорировали).
+    try:
+        total_cap = cpolicy.env_int("PI_BUDGET_TOTAL", "budgets.total", 360, policy=pol)
+    except Exception:
+        total_cap = 360
+    if total_cap > 0 and len(picked) > total_cap:
+        print(f"  лимит кандидатов PI_BUDGET_TOTAL: {len(picked)} -> {total_cap}")
+        picked = picked[:total_cap]
     return picked
 
 
@@ -1123,6 +1562,13 @@ def build_sb_config(pairs):
 
 
 def main():
+    pol = cpolicy.active()
+    mode_info = detect_yota_mode()
+    yota_mode = mode_info.get("mode", "unknown")
+    print(f"  режим сети с малины: {yota_mode} {mode_info.get('checks', {})}", flush=True)
+    if yota_mode == "down":
+        print("  Yota недоступна (down) — прогон отменён, подписка не меняется", flush=True)
+        return 75
     links = pick_candidates()
     if not links:
         print("нет кандидатов: alive.json пуст — сначала домашний прогон")
@@ -1151,6 +1597,7 @@ def main():
     sb_nodes_f = os.path.join(tmp, "sb_nodes.json")
     json.dump(sb_cfg, open(sb_f, "w"), ensure_ascii=False)
     json.dump(sb_nodes, open(sb_nodes_f, "w"), ensure_ascii=False)
+    shutil.rmtree(tmp, ignore_errors=True)
 
     r = ssh(f"mkdir -p {WORK} /opt/vpntest && rm -f {WORK}/out.json && cat > {WORK}/sb.json",
             input_bytes=json.dumps(sb_cfg).encode())
@@ -1167,11 +1614,20 @@ def main():
         print("не залил скрипт проверки:", r.stderr.decode()[:200])
         return 2
 
-    pi_sp_bytes = int(os.environ.get("PI_SPEED_BYTES", "524288"))
+    pi_sp_bytes = int(os.environ.get("PI_SPEED_BYTES", "262144"))
     pi_sp_top = int(os.environ.get("PI_SPEED_TOP", "80"))
     pi_budget_mb = os.environ.get("PI_BUDGET_MB", "55")
-    print(f"проверяю через Yota (малинка, sing-box, нод {sb_used}, speed={pi_sp_bytes // 1024}KB top={pi_sp_top} budget={pi_budget_mb}MB)…")
-    r = ssh(f"BUDGET_MB={pi_budget_mb} SPEED_URL='https://speed.cloudflare.com/__down?bytes={pi_sp_bytes}' SPEED_TOP={pi_sp_top} "
+    _pi_par = os.environ.get("PI_PROBE_PAR", "")
+    _pi_tries = os.environ.get("PI_PROBE_TRIES", "")
+    _pi_extra = ""
+    if _pi_par:
+        try: _pi_extra += f" PI_PROBE_PAR={int(_pi_par)}"
+        except ValueError: pass
+    if _pi_tries:
+        try: _pi_extra += f" PI_PROBE_TRIES={int(_pi_tries)}"
+        except ValueError: pass
+    print(f"проверяю через Yota (малинка, sing-box, нод {sb_used}, speed={pi_sp_bytes // 1024}KB top={pi_sp_top} budget={pi_budget_mb}MB{(' par=' + str(_pi_par)) if _pi_par else ''})…")
+    r = ssh(f"BUDGET_MB={pi_budget_mb} SPEED_URL='https://speed.cloudflare.com/__down?bytes={pi_sp_bytes}' SPEED_TOP={pi_sp_top}{_pi_extra} "
             f"python3 /opt/vpntest/pi_sb_verify.py {WORK}/sb.json {WORK}/sb_nodes.json "
             f"{WORK}/out.json", timeout=int(os.environ.get("PI_TIMEOUT", "4200")))
     _pi_out = r.stdout.decode(errors="ignore") or ""
@@ -1231,9 +1687,16 @@ def main():
     if dropped_ru:
         print(f"отфильтровано RU-выходов (Yota): {dropped_ru}")
     rows = filtered_rows
-    MIN_SPEED = float(os.environ.get("PI_MIN_SPEED", "0.03"))
-    live = [x for x in rows if x.get("delay")
-            and not (x.get("speed_measured") and (x.get("speed") or 0) < MIN_SPEED)]
+    MIN_SPEED = cpolicy.env_float("PI_MIN_SPEED", "speed.min_speed", 0.15, policy=pol)
+    _rescue_zero = cpolicy.env_bool("PI_SPEED_RESCUE_ZERO", "gates.speed_gate_rescue_zero", True, policy=pol)
+    if _rescue_zero:
+        live = [x for x in rows if cpolicy.speed_gate_ok(x, MIN_SPEED)]
+        rescued = [x for x in live if x.get("speed_measured") and float(x.get("speed") or 0) <= 0.0]
+        if rescued:
+            print(f"скоростной гейт: оставлено нулевых с сильными пробами: {len(rescued)}", flush=True)
+    else:
+        live = [x for x in rows if x.get("delay")
+                and not (x.get("speed_measured") and (x.get("speed") or 0) < MIN_SPEED)]
     dead_slow = [x for x in rows if x.get("delay") and x not in live]
     if dead_slow:
         print(f"отсеяно «живых без скорости»: {len(dead_slow)}")
@@ -1244,7 +1707,31 @@ def main():
     for x in rows:
         link = x["link"]
         is_live = link in live_set
+        is_alive_slow = bool(x.get("delay")) and not is_live
         prev = hist.get(link, {})
+        if is_alive_slow:
+            # Живая по delay, но не прошла MIN_SPEED: не считаем её мёртвой и
+            # не теряем — сохраняем для повторной проверки в следующих прогонах.
+            sp = x.get("speed") if x.get("speed") is not None else 0.0
+            hist[link] = {
+                "ts": now, "speed": sp, "delay": x.get("delay"),
+                "gemini": x.get("gemini") or prev.get("gemini") or "",
+                "ag": (x.get("ag") or prev.get("ag") or ""),
+                "cc": x.get("cc", ""), "ip": x.get("ip", ""),
+                "stage": x.get("stage") or prev.get("stage") or "",
+                "udp": bool(x.get("udp")),
+                "yt_ms": int(x.get("yt_ms") or 0),
+                "yt_media_ok": bool(x.get("yt_media_ok")),
+                "gcountry": str(x.get("gcountry") or ""),
+                "high_port": bool(x.get("high_port")),
+                "tg_ok": bool(x.get("tg_ok")), "rt_ok": bool(x.get("rt_ok")),
+                "speed_measured": bool(x.get("speed_measured")),
+                "runs_ok": int(prev.get("runs_ok") or 0),
+                "runs_total": int(prev.get("runs_total") or 0),
+                "consecutive_fails": 0, "retest_only": True,
+                "score": round(float(prev.get("score") or 0.0), 4),
+            }
+            continue
         prev_ok = prev.get("runs_ok", 1 if prev.get("ts") else 0)
         prev_total = prev.get("runs_total", 1 if prev.get("ts") else 0)
         runs_ok = prev_ok + (1 if is_live else 0)
@@ -1266,6 +1753,12 @@ def main():
                 "ts": now, "speed": sp, "delay": x.get("delay"),
                 "gemini": gem, "ag": (x.get("ag") or prev.get("ag") or ""), "cc": x.get("cc", ""), "ip": x.get("ip", ""),
                 "stage": x.get("stage") or prev.get("stage") or "",
+                "udp": bool(x.get("udp")),
+                "yt_ms": int(x.get("yt_ms") or 0),
+                "yt_media_ok": bool(x.get("yt_media_ok")),
+                "gcountry": str(x.get("gcountry") or ""),
+                "high_port": bool(x.get("high_port")),
+                "tg_ok": bool(x.get("tg_ok")), "rt_ok": bool(x.get("rt_ok")),
                 "runs_ok": runs_ok, "runs_total": runs_total,
                 "consecutive_fails": 0, "score": sc
             }
@@ -1273,36 +1766,49 @@ def main():
             hist[link]["runs_total"] = runs_total
             hist[link]["consecutive_fails"] = fails
             hist[link]["score"] = sc
+    _keep_days = cpolicy.env_float("PI_HIST_KEEP_DAYS", "history.keep_days", 7.0, policy=pol)
+    _keep_fails = cpolicy.env_int("PI_HIST_KEEP_FAILS", "history.keep_max_fails", 5, policy=pol)
     hist = {k: v for k, v in hist.items()
-            if now - v.get("ts", 0) < 7 * 86400
-            and v.get("consecutive_fails", 0) < 5
+            if now - v.get("ts", 0) < _keep_days * 86400
+            and v.get("consecutive_fails", 0) < _keep_fails
             and (allow_ru or str(v.get("cc", "")).upper() != "RU")}
-    with open(hist_p, "w", encoding="utf-8") as hf:
-        json.dump(hist, hf, ensure_ascii=False, indent=1)
+    wl_mode = (yota_mode == "whitelist")
+    if wl_mode:
+        print("  режим белых списков: результаты не пишутся в mobile_history/mobile_tested/UCB — "
+              "чтобы не портить обычную статистику", flush=True)
+    # mobile_results нужен в обоих режимах: по нему публикуется подписка
     with open(OUT, "w", encoding="utf-8") as of:
         json.dump(rows, of, ensure_ascii=False, indent=1)
-    tf = os.path.join(CACHE, "mobile_tested.json")
-    hist_t = json.load(open(tf, encoding="utf-8")) if os.path.exists(tf) else {}
-    for x in rows:
-        hist_t[x["link"]] = int(time.time())
-    for item in sb_nodes:
-        lk = item.get("link") if isinstance(item, dict) else item
-        if lk:
-            hist_t.setdefault(lk, int(time.time()))
-    with open(tf, "w", encoding="utf-8") as tff:
-        json.dump(hist_t, tff)
-    if cdb is not None:
-        try:
-            lsrc_p = os.path.join(CACHE, "link_sources.json")
-            lsrc = json.load(open(lsrc_p, encoding="utf-8")) if os.path.exists(lsrc_p) else {}
-            db = cdb.CollectorDB()
-            db.sync_history("yota", hist)
-            tested_y = [x["link"] for x in rows]
-            db.mark_tested("yota", tested_y, ok_urls=live_set)
-            db.record_source_outcomes(lsrc, tested_y, alive_urls=live_set, verified_urls=live_set, scope="yota")
-            db.close()
-        except Exception:
-            pass
+    if not wl_mode:
+        with open(hist_p, "w", encoding="utf-8") as hf:
+            json.dump(hist, hf, ensure_ascii=False, indent=1)
+        tf = os.path.join(CACHE, "mobile_tested.json")
+        hist_t = json.load(open(tf, encoding="utf-8")) if os.path.exists(tf) else {}
+        for x in rows:
+            hist_t[x["link"]] = int(time.time())
+        for item in sb_nodes:
+            lk = item.get("link") if isinstance(item, dict) else item
+            if lk:
+                hist_t.setdefault(lk, int(time.time()))
+        with open(tf, "w", encoding="utf-8") as tff:
+            json.dump(hist_t, tff)
+        if cdb is not None:
+            try:
+                lsrc_p = os.path.join(CACHE, "link_sources.json")
+                lsrc = json.load(open(lsrc_p, encoding="utf-8")) if os.path.exists(lsrc_p) else {}
+                db = cdb.CollectorDB()
+                db.sync_history("yota", hist)
+                # В UCB источника учитываем ВСЕ отправленные ссылки: мёртвые на фазе 0/1
+                # тоже должны снижать score источника (иначе источник с кучей трупов
+                # выглядит «победителем» по выжившим и забивает бэклог).
+                _sent_links = [it.get("link") for it in sb_nodes
+                               if isinstance(it, dict) and it.get("link")]
+                tested_y = list(dict.fromkeys([x["link"] for x in rows] + _sent_links))
+                db.mark_tested("yota", tested_y, ok_urls=live_set)
+                db.record_source_outcomes(lsrc, tested_y, alive_urls=live_set, verified_urls=live_set, scope="yota")
+                db.close()
+            except Exception:
+                pass
     gem_ok = [x for x in live if x.get("gemini") == "ok"]
     print(f"из Yota живых: {len(live)} из {len(rows)} -> {OUT}")
     print(f"из них проверено для Gemini/Antigravity: {len(gem_ok)} из {len(live)}")
@@ -1314,4 +1820,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--show-policy" in sys.argv[1:]:
+        print(json.dumps(cpolicy.describe(), ensure_ascii=False, indent=2))
+        raise SystemExit(0)
     raise SystemExit(main())

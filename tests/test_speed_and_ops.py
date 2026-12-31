@@ -38,7 +38,7 @@ class TestRouterRefreshCandidatePool(unittest.TestCase):
             json.dump({
                 "vless://hist_ok@6.6.6.6:443": {"cc": "DE", "speed": 1.8, "runs_ok": 5, "consecutive_fails": 0, "ts": now - 3600},
                 "vless://hist_fail@7.7.7.7:443": {"cc": "US", "speed": 3.0, "runs_ok": 5, "consecutive_fails": 1, "ts": now - 1000},
-                "vless://hist_stale@8.8.8.8:443": {"cc": "US", "speed": 3.0, "runs_ok": 5, "consecutive_fails": 0, "ts": now - 60 * 3600},
+                "vless://hist_stale@8.8.8.8:443": {"cc": "US", "speed": 3.0, "runs_ok": 5, "consecutive_fails": 0, "ts": now - 8 * 24 * 3600},
                 "vless://hist_ru@9.9.9.9:443": {"cc": "RU", "speed": 3.0, "runs_ok": 5, "consecutive_fails": 0, "ts": now - 1000},
             }, open(hist_p, "w", encoding="utf-8"))
 
@@ -49,6 +49,7 @@ class TestRouterRefreshCandidatePool(unittest.TestCase):
                 local_reliable=rel_p,
                 local_verified=ver_p,
                 local_history=hist_p,
+                local_alive=None,
                 fetch_remote_reliable=False,
                 now=now,
             )
@@ -78,6 +79,7 @@ class TestRouterRefreshCandidatePool(unittest.TestCase):
                 local_reliable=None,
                 local_verified=None,
                 local_history=hist_p,
+                local_alive=None,
                 fetch_remote_reliable=False,
                 now=now,
             )
@@ -121,6 +123,22 @@ class TestScanAnySpeedMode(unittest.TestCase):
         self.assertEqual(by_ip["2.2.2.2"]["speed_MBps"], 0.0)
         self.assertFalse(by_ip["2.2.2.2"]["speed_measured"])
 
+    def test_partial_sb_probe_forces_fallback(self):
+        fake_sbv = mock.MagicMock()
+        fake_sbv.build_probe_nodes.return_value = [
+            {"tag": "v0", "link": "vless://a@1.1.1.1:443", "proto": "vless", "outbound": {}},
+            {"tag": "v1", "link": "vless://b@2.2.2.2:443", "proto": "vless", "outbound": {}},
+        ]
+        fake_sbv.run_sb_probe_sharded.return_value = [
+            {"tag": "v0", "alive": True, "ip": "1.1.1.1", "delay": 250},
+        ]
+        with mock.patch.object(sa, "_dead_zero_nets_from_history", return_value=set()):
+            res = sa._verify_batch_sb_probe(
+                [("vless://a@1.1.1.1:443", 250), ("vless://b@2.2.2.2:443", 310)],
+                {}, set(), 2, fake_sbv)
+        self.assertIsNone(res)
+        fake_sbv.run_sb_probe.assert_not_called()
+
 
 class TestGoProbeAndShellInvariants(unittest.TestCase):
     def test_go_probe_speed_fixes_present(self):
@@ -137,6 +155,10 @@ class TestGoProbeAndShellInvariants(unittest.TestCase):
         ]:
             r = subprocess.run([sh_bin, "-n", os.path.join(ROOT, rel)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f"{rel} syntax error: {r.stderr}")
+
+    def test_refresh_yota_whitelist_preserves_subscription(self):
+        src = open(os.path.join(ROOT, "scripts", "refresh_yota.sh"), encoding="utf-8").read()
+        self.assertIn("Yota whitelist-режим: результаты невалидны, подписку не меняю", src)
 
 
 
@@ -164,6 +186,12 @@ class TestYotaPrefilterAndDirtyNodes(unittest.TestCase):
             self.assertEqual(b["tuic"], 5)
             self.assertGreaterEqual(b["trojan"], 80)
             self.assertGreaterEqual(b["anytls"], 80)
+
+    def test_prefilter_live_n100_disabled_keeps_yota_candidates(self):
+        import mobile_push as mp
+        links = ["vless://a@1.1.1.1:443", "hy2://b@2.2.2.2:443", "ss://c@3.3.3.3:443"]
+        with mock.patch.object(mp, "N100_SB_PREFILTER", False):
+            self.assertEqual(mp.prefilter_live_n100(links), links)
 
     def test_prefilter_live_n100_filters_dead_and_sorts_by_delay(self):
         import mobile_push as mp

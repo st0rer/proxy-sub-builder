@@ -56,6 +56,8 @@ type ProbeResult struct {
 	AG            string  `json:"ag,omitempty"`
 	GCountry      string  `json:"gcountry,omitempty"`
 	YtMs          int     `json:"yt_ms,omitempty"`
+	YTMediaOK     bool    `json:"yt_media_ok,omitempty"`
+	UDPOK         bool    `json:"udp_ok,omitempty"`
 	TgOK          bool    `json:"tg_ok,omitempty"`
 	RtOK          bool    `json:"rt_ok,omitempty"`
 	TlsMITM       bool    `json:"tls_mitm,omitempty"`
@@ -400,8 +402,111 @@ func checkYouTube(ctx context.Context, client *http.Client, timeout time.Duratio
 	return ttfb
 }
 
+func checkYouTubeMedia(ctx context.Context, client *http.Client, timeout time.Duration) bool {
+	// Медиа-CDN YouTube (googlevideo): одного 204 youtube.com недостаточно —
+	// видео идёт с redirector.googlevideo.com, который может резаться отдельно.
+	for _, u := range []string{
+		"https://redirector.googlevideo.com/generate_204",
+		"https://www.youtube.com/generate_204",
+	} {
+		cctx, cancel := context.WithTimeout(ctx, timeout)
+		req, err := http.NewRequestWithContext(cctx, http.MethodGet, u, nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		setBrowserHeaders(req)
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			continue
+		}
+		code := resp.StatusCode
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		cancel()
+		if code == 204 || code == 200 {
+			return true
+		}
+	}
+	return false
+}
+
+func checkUDP(ctx context.Context, d N.Dialer, timeout time.Duration) bool {
+	// Реальный UDP-relay: DNS-запрос к 1.1.1.1:53 через outbound ноды.
+	// Нужен для Telegram-звонков/QUIC/игр; TCP-проба этого не показывает.
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	conn, err := dialWithCtx(cctx, d, "udp", M.ParseSocksaddr("1.1.1.1:53"))
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	if dl, ok := cctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	query := []byte{0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1}
+	if _, err := conn.Write(query); err != nil {
+		return false
+	}
+	buf := make([]byte, 512)
+	// SetDeadline у UDP-обёрток sing-box не всегда прерывает Read: ждём
+	// ответ отдельным горутином и выходим по cctx, иначе одна нода вешает
+	// весь батч (наблюдали >300 с на verify).
+	ch := make(chan bool, 1)
+	go func() {
+		n, err := conn.Read(buf)
+		ch <- (err == nil && n >= 12 && buf[0] == 0x12 && buf[1] == 0x34 && (buf[3]&0x0f) == 0)
+	}()
+	select {
+	case <-cctx.Done():
+		return false
+	case ok := <-ch:
+		return ok
+	}
+}
+
+func checkGeminiPage(ctx context.Context, client *http.Client, timeout time.Duration) string {
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, "https://gemini.google.com/app", nil)
+	if err != nil {
+		return "err"
+	}
+	setBrowserHeaders(req)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "err"
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 32768))
+	loc := strings.ToLower(resp.Header.Get("Location"))
+	if strings.Contains(loc, "sorry") {
+		return "sorry"
+	}
+	if resp.StatusCode == 403 {
+		return "geoblock"
+	}
+	if resp.StatusCode == 302 && strings.Contains(loc, "accounts.google") {
+		return "ok"
+	}
+	if resp.StatusCode == 200 {
+		// geoblock-заглушка Google отдаёт 200 и короткий HTML; приложение — десятки КБ.
+		if len(body) < 4096 {
+			return "geoblock"
+		}
+		low := strings.ToLower(string(body))
+		if strings.Contains(low, "not available in your country") || strings.Contains(low, "unsupported country") {
+			return "geoblock"
+		}
+		return "ok"
+	}
+	return fmt.Sprintf("http-%d", resp.StatusCode)
+}
+
 func checkGeminiAndAG(ctx context.Context, client *http.Client, timeout time.Duration) (string, string) {
-	// Единый запрос loadCodeAssist даёт сразу и ag-код (401/200/400/403/000), и базу для Gemini.
+	// Единый запрос loadCodeAssist даёт ag-код; страну и Gemini проверяем отдельно.
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	req, _ := http.NewRequestWithContext(cctx, http.MethodPost,
 		"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
@@ -409,59 +514,18 @@ func checkGeminiAndAG(ctx context.Context, client *http.Client, timeout time.Dur
 	req.Header.Set("Content-Type", "application/json")
 	setBrowserHeaders(req)
 	resp, err := client.Do(req)
-	cancel()
 	ag := "000"
 	if err == nil {
 		ag = fmt.Sprintf("%d", resp.StatusCode)
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
 		resp.Body.Close()
 		if resp.StatusCode == 400 || resp.StatusCode == 403 {
+			cancel()
 			return "geoblock", ag
 		}
-		if resp.StatusCode == 401 {
-			// Double-check anti-bot sorry on gemini.google.com/app
-			gctx, gcancel := context.WithTimeout(ctx, timeout)
-			greq, _ := http.NewRequestWithContext(gctx, http.MethodGet, "https://gemini.google.com/app", nil)
-			setBrowserHeaders(greq)
-			gresp, gerr := client.Do(greq)
-			gcancel()
-			if gerr != nil {
-				return "ok", ag
-			}
-			_, _ = io.Copy(io.Discard, io.LimitReader(gresp.Body, 2048))
-			gresp.Body.Close()
-			loc := strings.ToLower(gresp.Header.Get("Location"))
-			if strings.Contains(loc, "sorry") {
-				return "sorry", ag
-			}
-			if gresp.StatusCode == 403 {
-				return "geoblock", ag
-			}
-			return "ok", ag
-		}
 	}
-	// Fallback direct gemini.google.com/app
-	gctx, gcancel := context.WithTimeout(ctx, timeout)
-	defer gcancel()
-	greq, _ := http.NewRequestWithContext(gctx, http.MethodGet, "https://gemini.google.com/app", nil)
-	setBrowserHeaders(greq)
-	gresp, gerr := client.Do(greq)
-	if gerr != nil {
-		return "err", ag
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(gresp.Body, 2048))
-	gresp.Body.Close()
-	loc := strings.ToLower(gresp.Header.Get("Location"))
-	if strings.Contains(loc, "sorry") {
-		return "sorry", ag
-	}
-	if gresp.StatusCode == 403 {
-		return "geoblock", ag
-	}
-	if gresp.StatusCode == 200 || (gresp.StatusCode == 302 && strings.Contains(loc, "accounts.google")) {
-		return "ok", ag
-	}
-	return fmt.Sprintf("http-%d", gresp.StatusCode), ag
+	cancel()
+	return checkGeminiPage(ctx, client, timeout), ag
 }
 
 // checkGoogleCountry — честный оракул страны egress по версии Google.
@@ -616,10 +680,20 @@ func measureSpeedOnce(ctx context.Context, client *http.Client, speedURL string,
 	return float64(int(mbps*100+0.5)) / 100.0, resp.StatusCode
 }
 
-func measureSpeed(ctx context.Context, client *http.Client, speedURL string, timeout time.Duration) float64 {
-	sp, _ := measureSpeedOnce(ctx, client, speedURL, timeout, "")
-	if sp > 0 {
-		return sp
+func measureSpeed(ctx context.Context, client *http.Client, speedURL string, timeout time.Duration, samples int) float64 {
+	if samples < 1 {
+		samples = 1
+	}
+	vals := []float64{}
+	for i := 0; i < samples; i++ {
+		sp, _ := measureSpeedOnce(ctx, client, speedURL, timeout, "")
+		if sp > 0 {
+			vals = append(vals, sp)
+		}
+	}
+	if len(vals) > 0 {
+		sort.Float64s(vals)
+		return (vals[(len(vals)-1)/2] + vals[len(vals)/2]) / 2
 	}
 	// Rescue proxies whose exit IP gets WAF-blocked, reset, or timed out on speed.cloudflare.com
 	if strings.Contains(speedURL, "cloudflare") {
@@ -642,11 +716,14 @@ func main() {
 	check16k := flag.Bool("check-16k", true, "verify 16KB body download")
 	needIP := flag.Bool("ip", true, "probe exit IP and CF trace CC")
 	needGemini := flag.Bool("gemini", false, "probe Gemini/Antigravity gate")
+	needUDP := flag.Bool("udp", true, "probe UDP relay")
 	tlsCheck := flag.Bool("tls-check", false, "probe Telegram/RuTracker TLS integrity")
 	speedTop := flag.Int("speed-top", 25, "measure download speed for top N alive nodes (0 = skip)")
 	speedPar := flag.Int("speed-par", 6, "speed download concurrency")
+	speedSamples := flag.Int("speed-samples", 1, "download samples per node (median, default 1)")
 	speedBytes := flag.Int("speed-bytes", 1048576, "speed download size in bytes")
 	speedTimeout := flag.Int("speed-timeout", 12, "speed download timeout seconds")
+	nodeTimeoutSec := flag.Int("node-timeout", 45, "max seconds for all verify checks of one node (0 = unlimited)")
 	flag.Parse()
 
 	var rawIn []byte
@@ -744,12 +821,18 @@ func main() {
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
+				nodeCtx := baseCtx
+				if *nodeTimeoutSec > 0 {
+					var cancel context.CancelFunc
+					nodeCtx, cancel = context.WithTimeout(baseCtx, time.Duration(*nodeTimeoutSec)*time.Second)
+					defer cancel()
+				}
 				var nodeBytes atomic.Int64
 				dialer := countedDialer{Dialer: a.outbound, n: &nodeBytes}
-				client := makeClient(baseCtx, a.outbound, passTmo, &nodeBytes)
+				client := makeClient(nodeCtx, a.outbound, passTmo, &nodeBytes)
 				defer client.CloseIdleConnections()
 
-				delay, stage, reason := probe204(baseCtx, dialer, client, urls, passTmo, false)
+				delay, stage, reason := probe204(nodeCtx, dialer, client, urls, passTmo, false)
 				if delay <= 0 {
 					results[i].Alive = false
 					results[i].Reason = reason
@@ -758,9 +841,9 @@ func main() {
 					return
 				}
 				if *mode != "latency" && *check16k && stage != "body16k" {
-					d16, _, r16 := probe204(baseCtx, a.outbound, client, []string{"https://speed.cloudflare.com/__down?bytes=16384"}, passTmo+2*time.Second, true)
+					d16, _, r16 := probe204(nodeCtx, a.outbound, client, []string{"https://speed.cloudflare.com/__down?bytes=16384"}, passTmo+2*time.Second, true)
 					if d16 <= 0 && r16 != "http-short" {
-						d16_2, _, r16_2 := probe204(baseCtx, a.outbound, client, []string{"http://cachefly.cachefly.net/1mb.test"}, passTmo+2*time.Second, true)
+						d16_2, _, r16_2 := probe204(nodeCtx, a.outbound, client, []string{"http://cachefly.cachefly.net/1mb.test"}, passTmo+2*time.Second, true)
 						if d16_2 > 0 {
 							d16, r16 = d16_2, ""
 						} else if r16_2 != "" {
@@ -780,13 +863,20 @@ func main() {
 				results[i].Stage = stage
 				results[i].Reason = ""
 
-				if *mode != "latency" && (*needIP || *needGemini || *tlsCheck) {
+				if *mode != "latency" && (*needIP || *needGemini || *tlsCheck || *needUDP) {
 					var inner sync.WaitGroup
+					if *needUDP {
+						inner.Add(1)
+						go func() {
+							defer inner.Done()
+							results[i].UDPOK = checkUDP(nodeCtx, dialer, passTmo)
+						}()
+					}
 					if *needIP {
 						inner.Add(1)
 						go func() {
 							defer inner.Done()
-							ip, cc := fetchCFTrace(baseCtx, client, passTmo)
+							ip, cc := fetchCFTrace(nodeCtx, client, passTmo)
 							results[i].IP = ip
 							results[i].CC = cc
 						}()
@@ -795,17 +885,17 @@ func main() {
 						inner.Add(1)
 						go func() {
 							defer inner.Done()
-							gem, ag := checkGeminiAndAG(baseCtx, client, passTmo+2*time.Second)
+							gem, ag := checkGeminiAndAG(nodeCtx, client, passTmo+2*time.Second)
 							results[i].Gemini = gem
 							results[i].AG = ag
-							results[i].GCountry = checkGoogleCountry(baseCtx, client, passTmo+2*time.Second)
+							results[i].GCountry = checkGoogleCountry(nodeCtx, client, passTmo+2*time.Second)
 						}()
 					}
 					if *tlsCheck {
 						inner.Add(1)
 						go func() {
 							defer inner.Done()
-							tg, rt, mitm := checkTLSSites(baseCtx, client, passTmo+2*time.Second)
+							tg, rt, mitm := checkTLSSites(nodeCtx, client, passTmo+2*time.Second)
 							results[i].TgOK = tg
 							results[i].RtOK = rt
 							results[i].TlsMITM = mitm
@@ -815,12 +905,13 @@ func main() {
 							defer inner.Done()
 							// нестандартный порт: HA-extern живёт на 8443, ноды,
 							// режущие всё кроме 443, для него бесполезны
-							results[i].HighPortOK = checkHighPort(baseCtx, client, passTmo)
+							results[i].HighPortOK = checkHighPort(nodeCtx, client, passTmo)
 						}()
 						inner.Add(1)
 						go func() {
 							defer inner.Done()
-							results[i].YtMs = checkYouTube(baseCtx, client, passTmo+4*time.Second)
+							results[i].YtMs = checkYouTube(nodeCtx, client, passTmo+4*time.Second)
+							results[i].YTMediaOK = checkYouTubeMedia(nodeCtx, client, passTmo+4*time.Second)
 						}()
 					}
 					inner.Wait()
@@ -894,7 +985,7 @@ func main() {
 				var nodeBytes atomic.Int64
 				client := makeClient(baseCtx, actives[i].outbound, spTmo, &nodeBytes)
 				defer client.CloseIdleConnections()
-				sp := measureSpeed(baseCtx, client, speedURL, spTmo)
+				sp := measureSpeed(baseCtx, client, speedURL, spTmo, *speedSamples)
 				results[i].SpeedMBps = sp
 				results[i].SpeedMeasured = true
 				results[i].BytesUsed += nodeBytes.Load()

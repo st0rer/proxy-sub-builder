@@ -60,7 +60,7 @@ build_xray() {
     python3 "$B/yota_fallback.py" || { echo "fallback: нечего собрать"; exit 1; }
     SUB_FROM=$VPN_OUT/mobile_fallback.json \
     SUB_OUT="$OUT" \
-    SUB_CAPS="anytls=60,tuic=35,ss=100,hy2=55,vless=120,trojan=25,vmess=0" \
+    SUB_CAPS="anytls=60,tuic=35,ss=100,hy2=55,vless=120,trojan=25,vmess=50" \
     SUB_MAX_PER_PANEL=3 \
     SUB_ORDER=tcp \
     SUB_MIN_SPEED=0.03 \
@@ -72,7 +72,7 @@ build_xray() {
     GATE_ENGINE=none \
     SINGBOX_TLS_FRAGMENT=1 \
     python3 "$B/publish_sub.py" || { echo "fallback: публикация не собралась"; exit 1; }
-    build_xray
+    if [ "${YOTA_LIGHT:-0}" != "1" ]; then build_xray; fi
     python3 "$B/make_best_sub.py" || echo "best sub failed (не критично)"
     python3 "$B/publish_pub.py"        || echo "repo publish yota (fallback) failed"
     python3 "$B/publish_pub.py" --gist || echo "gist publish yota (fallback) failed"
@@ -83,28 +83,58 @@ build_xray() {
 
   # пул: добавляем и домашние списки history/alive (раньше отключены: 7% живых, но с Google-гейтом
   # на выходе это +20% кандидатов — 112 против 93)
+  # Yota-light: промежуточный 4ч-прогон между полными 8ч — меньше кандидатов и мягче параллельность,
+  # чтобы не мешать YouTube на общем мобильном канале; полный прогон остаётся 2/10/18:45.
+  if [ "${YOTA_LIGHT:-0}" = "1" ]; then
+    _def_backlog=260; _def_total=220; _def_mb=25; _def_par=20
+  else
+    _def_backlog=600; _def_total=360; _def_mb=55; _def_par=40
+  fi
+  PI_BACKLOG=${PI_BACKLOG:-$_def_backlog} \
+  PI_BUDGET_TOTAL=${PI_BUDGET_TOTAL:-$_def_total} \
+  PI_BUDGET_MB=${PI_BUDGET_MB:-$_def_mb} \
+  PI_PROBE_PAR=${PI_PROBE_PAR:-$_def_par} \
   PI_SKIP_HOME_LISTS=${PI_SKIP_HOME_LISTS:-0} \
-  PI_MIN_SPEED=0.02 python3 "$B/mobile_push.py" || { echo "проверка на малинке не удалась"; exit 1; }
+  PI_MIN_SPEED=${PI_MIN_SPEED:-0.15} python3 "$B/mobile_push.py"
+  _mrc=$?
+  if [ "$_mrc" -eq 75 ]; then
+    echo "=== $(date -Is) Yota down: прогон пропущен, подписка не меняется ==="
+    exit 0
+  elif [ "$_mrc" -ne 0 ]; then
+    echo "проверка на малинке не удалась (rc=$_mrc)"
+    exit 1
+  fi
+  MODE_NET=$(python3 -c "import json;print(json.load(open('$VPN_CACHE/yota_mode.json')).get('mode',''))" 2>/dev/null || echo normal)
+  if [ "$MODE_NET" = "whitelist" ]; then
+    echo "=== $(date -Is) Yota whitelist-режим: результаты невалидны, подписку не меняю ==="
+    python3 "$B/gc_engine.py" || echo "gc failed"
+    exit 0
+  fi
 
   SUB_FROM=$VPN_OUT/mobile_results.json \
   SUB_OUT="$OUT" \
-  SUB_CAPS="anytls=100,tuic=35,ss=60,hy2=45,vless=180,trojan=100,vmess=0" \
+  SUB_CAPS="anytls=100,tuic=35,ss=60,hy2=45,vless=180,trojan=100,vmess=50" \
   SUB_MAX_PER_PANEL=8 \
   SUB_PANEL_ADAPTIVE_MIN=25 \
   SUB_NO_SEC_NONE=1 \
   SUB_MAX_CF=24 \
   SUB_ORDER=tcp \
-  SUB_MIN_SPEED=0.02 \
+  SUB_MIN_SPEED=${SUB_MIN_SPEED:-0.15} \
   SUB_MIN_NODES=${SUB_MIN_NODES:-3} \
   SUB_ALLOW_SHRINK=1 \
   SUB_NODES=nodes-yota.txt \
   SUB_V2RAY=yota.txt \
   SUB_REQUIRE_GEMINI=${SUB_REQUIRE_GEMINI:-0} \
   SUB_REQUIRE_GOOGLE=${SUB_REQUIRE_GOOGLE:-1} \
+  SUB_YT_MAX_MS=${SUB_YT_MAX_MS:-5000} \
   GATE_ENGINE=none \
   SINGBOX_TLS_FRAGMENT=1 \
   python3 "$B/publish_sub.py" || echo "публикация yota не удалась"
-  build_xray
+  if [ "${YOTA_LIGHT:-0}" = "1" ]; then
+    echo "--- yota-light: xhttp/sing-box пересборка пропущена (полный прогон через 4 ч)"
+  else
+    build_xray
+  fi
 
   # публикация в repo и gist: без этого шага клиент продолжает тянуть старый файл,
   # а локальные 13 нод остаются на диске (так и получилось 16.11 — в gist висели
@@ -113,11 +143,34 @@ build_xray() {
   python3 "$B/publish_pub.py"        || echo "repo publish yota failed"
   python3 "$B/publish_pub.py" --gist || echo "gist publish yota failed"
 
+  # Перезагрузить sb-checker на малине, чтобы он сразу проверял новый список,
+  # а не ждал 15-минутный интервал (иначе mobile-watch видит старый gist).
+  if timeout 20 sshpass -p "${PI_PASS:?}" ssh -o StrictHostKeyChecking=no \
+       -o PubkeyAuthentication=no -o ConnectTimeout=8 "$PI_HOST" \
+       "systemctl restart sb-checker" >/dev/null 2>&1; then
+    echo "sb-checker reloaded on Pi"
+  else
+    echo "sb-checker reload failed (не критично)"
+  fi
+
   # снимок мобильной подписки: своя история, отдельно от домашней
   SUB_DIR="$OUT" SUB_GOOD=$VPN_OUT/good-yota SUB_FILES=nodes-yota.txt,yota.txt,clash.yaml,singbox.json,index.json SUB_MIN_NODES=3 \
     python3 "$B/sub_snapshot.py" save || echo "снимок yota не снят"
 
+  if [ -x "$B/awg_free_refresh.py" ]; then
+    (timeout 420 python3 "$B/awg_free_refresh.py" --group yota) \
+      >> "$VPN_OUT/router/awg_free_refresh.log" 2>&1 || echo "awg_free_refresh yota failed (не критично)"
+  fi
+
   python3 "$B/gc_engine.py" || echo "gc failed"
+
+  # Второй reload после доставки/снимка: Gist raw иногда отдаёт старый файл ещё
+  # 30–60 секунд после PATCH, и первый restart подхватывает старый список.
+  if timeout 20 sshpass -p "${PI_PASS:?}" ssh -o StrictHostKeyChecking=no \
+       -o PubkeyAuthentication=no -o ConnectTimeout=8 "$PI_HOST" \
+       "systemctl restart sb-checker" >/dev/null 2>&1; then
+    echo "sb-checker reloaded on Pi (post-delivery)"
+  fi
 
   # hy2-подписку для мобильного не публикуем: QUIC там не проходит
   echo "=== $(date -Is) done yota ==="

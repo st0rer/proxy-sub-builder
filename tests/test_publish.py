@@ -2,6 +2,7 @@
 """Тесты генерации подписок, разделения по протоколам и флагов стран (publish_sub)."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -155,6 +156,7 @@ class TestPublish(unittest.TestCase):
     def test_gemini_filtering_in_publish_sub(self):
         # Тестируем отбор нод по SUB_REQUIRE_GEMINI=1
         tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         sub_from = os.path.join(tmp, "mobile_results.json")
         out_dir = os.path.join(tmp, "out")
 
@@ -221,6 +223,7 @@ class TestPublish(unittest.TestCase):
         # Проверяем добор из mobile_history при сетевом голодании (< min_nodes)
         import time
         tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         sub_from = os.path.join(tmp, "mobile_results.json")
         out_dir = os.path.join(tmp, "out")
         hist_p = os.path.join(tmp, "mobile_history.json")
@@ -278,6 +281,7 @@ class TestPublish(unittest.TestCase):
         # Проверяем расширение пула кандидатов из all_links.json и исключение RU-выходов
         import mobile_push as mp
         tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
 
         # 1. verified.json с 1 немецкой и 1 российской нодой
         verif = [
@@ -377,6 +381,7 @@ class TestPublish(unittest.TestCase):
     def test_score_ranking_in_publish_sub(self):
         import time
         tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         sub_from = os.path.join(tmp, "mobile_results.json")
         out_dir = os.path.join(tmp, "out")
         hist_p = os.path.join(tmp, "mobile_history.json")
@@ -428,6 +433,7 @@ class TestPublish(unittest.TestCase):
     def test_mobile_push_history_decay_and_score_update(self):
         import time
         tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         hist_p = os.path.join(tmp, "mobile_history.json")
 
         # Предыдущая история: NodeA уже имела 2 успешных прогона
@@ -496,6 +502,7 @@ class TestPublish(unittest.TestCase):
     def test_ru_nodes_in_countries_only_not_main_or_yota(self):
         import base64
         tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         out_main = os.path.join(tmp, "sub")
         out_yota = os.path.join(tmp, "sub-yota")
 
@@ -558,8 +565,27 @@ class TestPublish(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(out_yota, "countries")))
 
 
+    def test_below_min_nodes_does_not_shrink_even_with_allow_shrink(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        out_dir = os.path.join(tmp, "sub-yota")
+        os.makedirs(out_dir, exist_ok=True)
+        old_link = "hy2://pass@1.2.3.4:443?sni=a.com#Old"
+        new_link = "hy2://pass@5.6.7.8:443?sni=b.com#New"
+        with open(os.path.join(out_dir, "nodes-yota.txt"), "w", encoding="utf-8") as f:
+            f.write(old_link + "\n")
+        env = {"SUB_OUT": out_dir, "SUB_MIN_NODES": "3", "SUB_ALLOW_SHRINK": "1",
+               "SUB_NODES": "nodes-yota.txt", "NO_MERGE": "1", "SKIP_XRAY_GATE": "1"}
+        with patch.dict(os.environ, env), patch("publish_sub.CACHE", tmp), \
+                patch("publish_sub.load_links", return_value=[new_link]), \
+                patch("publish_sub.owned_links", return_value=[]):
+            self.assertEqual(ps.main(), 3)
+        nodes = [l.strip() for l in open(os.path.join(out_dir, "nodes-yota.txt"), encoding="utf-8") if l.strip()]
+        self.assertEqual(nodes, [old_link])
+
     def test_singbox_gate_preserves_fresh_and_prunes_stale(self):
         tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         out_dir = os.path.join(tmp, "sub")
         fresh_link = "hy2://pass@1.2.3.4:443?sni=a.com#FreshHy2"
         stale_alive = "vless://11111111-1111-1111-1111-111111111111@2.2.2.2:443?security=reality&pbk=abc#StaleAlive"
@@ -584,6 +610,54 @@ class TestPublish(unittest.TestCase):
         self.assertIn(fresh_link, out_nodes)
         self.assertIn(stale_alive, out_nodes)
         self.assertNotIn(stale_dead, out_nodes)
+
+    def test_singbox_gate_failure_or_missing_row_keeps_nodes(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        out_dir = os.path.join(tmp, "sub")
+        fresh_link = "hy2://pass@1.2.3.4:443?sni=a.com#FreshHy2"
+        stale1 = "vless://11111111-1111-1111-1111-111111111111@2.2.2.2:443?security=reality&pbk=abc#Stale1"
+        stale2 = "vless://22222222-2222-2222-2222-222222222222@3.3.3.3:443?security=reality&pbk=abc#Stale2"
+        with open(os.path.join(tmp, "verified.json"), "w", encoding="utf-8") as f:
+            json.dump([{"link": fresh_link, "cc": "DE", "delay": 40, "speed_MBps": 4.0}], f)
+        with open(os.path.join(tmp, "history.json"), "w", encoding="utf-8") as f:
+            json.dump({}, f)
+        env = {"SUB_OUT": out_dir, "SUB_MIN_NODES": "1", "NO_MERGE": "1", "GATE_ENGINE": "singbox"}
+
+        def mock_failed_gate(cmd, *args, **kwargs):
+            m = MagicMock()
+            m.stdout = ""
+            m.stderr = "sb-probe failed"
+            m.returncode = 1
+            return m
+
+        with patch.dict(os.environ, env), patch("publish_sub.CACHE", tmp), \
+                patch("publish_sub.load_links", return_value=[fresh_link, stale1, stale2]), \
+                patch("publish_sub.owned_links", return_value=[]), \
+                patch("os.path.exists", side_effect=lambda p: True if str(p).endswith("sing-box") else os.path.isfile(p) or os.path.isdir(p)), \
+                patch("subprocess.run", side_effect=mock_failed_gate):
+            self.assertEqual(ps.main(), 0)
+        out_nodes = [l.strip() for l in open(os.path.join(out_dir, "nodes.txt"), encoding="utf-8") if l.strip()]
+        self.assertEqual(set(out_nodes), {fresh_link, stale1, stale2})
+
+        # Частичный ответ: одна нода без строки не должна считаться мёртвой.
+        def mock_partial_gate(cmd, *args, **kwargs):
+            m = MagicMock()
+            m.stdout = json.dumps({"link": stale1, "alive": True}) + "\n"
+            m.stderr = ""
+            m.returncode = 0
+            return m
+
+        with patch.dict(os.environ, env), patch("publish_sub.CACHE", tmp), \
+                patch("publish_sub.load_links", return_value=[fresh_link, stale1, stale2]), \
+                patch("publish_sub.owned_links", return_value=[]), \
+                patch("os.path.exists", side_effect=lambda p: True if str(p).endswith("sing-box") else os.path.isfile(p) or os.path.isdir(p)), \
+                patch("subprocess.run", side_effect=mock_partial_gate):
+            self.assertEqual(ps.main(), 0)
+        out_nodes2 = [l.strip() for l in open(os.path.join(out_dir, "nodes.txt"), encoding="utf-8") if l.strip()]
+        self.assertIn(fresh_link, out_nodes2)
+        self.assertIn(stale1, out_nodes2)
+        self.assertIn(stale2, out_nodes2)
 
 
 if __name__ == "__main__":

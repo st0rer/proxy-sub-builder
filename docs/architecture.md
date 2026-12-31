@@ -26,6 +26,12 @@ telegram       ┘   (дедуп)          (TCP/url-test) (трафик+скор
 список ссылок целиком). Дальше — дедуп: сначала по строке, потом по
 идентичности подключения.
 
+Качество источников учитывается автоматически: `collector.db` хранит свежие
+`source_roi_recent` и накопительные `source_roi` для профилей `home` (N100) и
+`yota` (Pi); новые/непроверенные и bloater-фиды ограничиваются cap, а обходить
+его могут только источники с достаточной свежей долей verified. Подробности:
+[source-quality.md](source-quality.md).
+
 **2. Проверка** (`scan_any.py latency|verify`, `sb_verify.py`, `pi_sb_verify.py`).
 Один процесс sing-box поднимает N socks-inbound'ов, каждому соответствует свой
 outbound. Проверка идёт `curl --socks5-hostname` через нужный порт. Так

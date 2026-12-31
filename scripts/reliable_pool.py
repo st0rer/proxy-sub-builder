@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -122,29 +123,37 @@ def check_live(parsed, socks_port=18181, clash_port=19191, timeout=12):
                             "-H", "Content-Type: application/json",
                             "-d", json.dumps({"name": tag}),
                             f"http://127.0.0.1:{clash_port}/proxies/sel"], capture_output=True)
-            time.sleep(0.2)
 
-            def probe(url, tmo=timeout, head=False):
-                cmd = ["curl", "-s"] + (["-I"] if head else []) + [
+            def _curl(cmd):
+                return subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
+
+            def _probe_cmd(url, tmo=timeout, head=False):
+                return ["curl", "-s"] + (["-I"] if head else []) + [
                     "-m", str(tmo), "--socks5-hostname", f"127.0.0.1:{socks_port}",
                     "-o", "/dev/null", "-w", "%{http_code}:%{size_download}", url,
                 ]
-                return subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
 
-            tg = probe("https://api.telegram.org/", 10)
-            gem = probe("https://gemini.google.com/app", timeout, head=True)
-            k16 = probe("https://speed.cloudflare.com/__down?bytes=16384", timeout)
-            ag_out = subprocess.run(
-                ["curl", "-s", "-m", str(timeout), "--socks5-hostname", f"127.0.0.1:{socks_port}",
-                 "-X", "POST", "-H", "Content-Type: application/json", "-d", "{}",
-                 "-o", "/dev/null", "-w", "%{http_code}",
-                 "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"],
-                capture_output=True, text=True,
-            ).stdout.strip()
-            gh = subprocess.run(["curl", "-s", "-m", str(timeout), "-L", "--socks5-hostname",
-                                 f"127.0.0.1:{socks_port}", "-o", "/dev/null",
-                                 "-w", "%{url_effective}", "https://www.google.com/"],
-                                capture_output=True, text=True).stdout.strip()
+            cmds = {
+                "tg": _probe_cmd("https://api.telegram.org/", 10),
+                "gem": _probe_cmd("https://gemini.google.com/app", timeout, head=True),
+                "k16": _probe_cmd("https://speed.cloudflare.com/__down?bytes=16384", timeout),
+                "ag": ["curl", "-s", "-m", str(timeout), "--socks5-hostname", f"127.0.0.1:{socks_port}",
+                       "-X", "POST", "-H", "Content-Type: application/json", "-d", "{}",
+                       "-o", "/dev/null", "-w", "%{http_code}",
+                       "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"],
+                "gh": ["curl", "-s", "-m", str(timeout), "-L", "--socks5-hostname", f"127.0.0.1:{socks_port}",
+                       "-o", "/dev/null", "-w", "%{url_effective}", "https://www.google.com/"],
+            }
+            # 5 проверок одной ноды параллельно: раньше на мёртвой ноде 5 curl'ов
+            # складывались по таймауту (до 5×12с), и 10 нод занимали ~1 минуту.
+            with ThreadPoolExecutor(max_workers=5) as ex:
+                futs = {k: ex.submit(_curl, c) for k, c in cmds.items()}
+                vals = {k: f.result() for k, f in futs.items()}
+            tg = vals["tg"]
+            gem = vals["gem"]
+            k16 = vals["k16"]
+            ag_out = vals["ag"]
+            gh = vals["gh"]
             host = gh.split("://", 1)[-1].split("/", 1)[0].lower()
             code16, _, size16 = k16.partition(":")
             res[link] = {

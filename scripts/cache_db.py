@@ -25,6 +25,15 @@ import urllib.parse
 import paths
 
 try:
+    import collector_policy as cpolicy
+except Exception:  # старые/урезанные установки без политики — работаем как раньше
+    cpolicy = None
+try:
+    import fast_dns
+except Exception:
+    fast_dns = None
+
+try:
     import maxminddb
 except ImportError:
     maxminddb = None
@@ -227,6 +236,16 @@ CREATE TABLE IF NOT EXISTS source_roi (
     PRIMARY KEY(source, scope)
 );
 
+CREATE TABLE IF NOT EXISTS source_roi_recent (
+    source TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    tested REAL DEFAULT 0,
+    alive REAL DEFAULT 0,
+    verified REAL DEFAULT 0,
+    updated REAL NOT NULL,
+    PRIMARY KEY(source, scope)
+);
+
 CREATE TABLE IF NOT EXISTS ip_geo (
     ip TEXT PRIMARY KEY,
     cc TEXT NOT NULL,
@@ -352,6 +371,11 @@ class CollectorDB:
         if not agg:
             return
         with self.conn() as c:
+            _recent = True
+            _half = 24.0
+            if cpolicy is not None:
+                _recent = cpolicy.env_bool("SOURCE_RECENT", "sources.recent", True)
+                _half = cpolicy.env_float("SOURCE_RECENT_HALF_LIFE_H", "sources.half_life_h", 24.0)
             for src, (t, a, v) in agg.items():
                 c.execute(
                     "INSERT INTO source_roi(source, scope, tested, alive, verified, updated) VALUES(?,?,?,?,?,?) "
@@ -362,6 +386,26 @@ class CollectorDB:
                     "updated=excluded.updated",
                     (src, scope, t, a, v, now),
                 )
+                if _recent:
+                    old = c.execute(
+                        "SELECT tested, alive, verified, updated FROM source_roi_recent "
+                        "WHERE source=? AND scope=?", (src, scope)
+                    ).fetchone()
+                    if old:
+                        dt = max(0.0, now - float(old["updated"] or now))
+                        decay = (0.5 ** (dt / (_half * 3600.0))) if _half > 0 else 1.0
+                        rt = float(old["tested"] or 0) * decay + t
+                        ra = float(old["alive"] or 0) * decay + a
+                        rv = float(old["verified"] or 0) * decay + v
+                    else:
+                        rt, ra, rv = float(t), float(a), float(v)
+                    c.execute(
+                        "INSERT INTO source_roi_recent(source, scope, tested, alive, verified, updated) "
+                        "VALUES(?,?,?,?,?,?) ON CONFLICT(source, scope) DO UPDATE SET "
+                        "tested=excluded.tested, alive=excluded.alive, "
+                        "verified=excluded.verified, updated=excluded.updated",
+                        (src, scope, round(rt, 4), round(ra, 4), round(rv, 4), now),
+                    )
 
     def get_ucb_source_weights(self, scope: str = "home", known_sources=()) -> dict:
         """UCB1 приоритеты по источникам без завышения 0/1-фидов и с отсечкой мегасвалок."""
@@ -369,16 +413,35 @@ class CollectorDB:
             "SELECT source, tested, alive, verified FROM source_roi WHERE scope=?", (scope,)
         ).fetchall()
         stats = {r["source"]: (int(r["tested"]), int(r["alive"]), int(r["verified"])) for r in rows}
-        total_t = max(sum(t for t, _, _ in stats.values()), 1)
+        recent = {}
+        _use_recent = True
+        if cpolicy is not None:
+            try:
+                _use_recent = cpolicy.env_bool("SOURCE_RECENT", "sources.recent", True)
+            except Exception:
+                _use_recent = True
+        if _use_recent:
+            try:
+                for r in self.conn().execute(
+                        "SELECT source, tested, alive, verified FROM source_roi_recent WHERE scope=?", (scope,)
+                ).fetchall():
+                    recent[r["source"]] = (float(r["tested"] or 0), float(r["alive"] or 0), float(r["verified"] or 0))
+            except Exception:
+                recent = {}
+        # Если включено recency-взвешивание, оценка идёт по свежему окну, а bloater — по всей истории.
+        total_t = max(sum((recent.get(s, stats.get(s, (0, 0, 0)))[0] for s in set(stats) | set(recent)), 1), 1)
         out = {}
         for src in set(stats) | set(known_sources):
-            t, a, v = stats.get(src, (0, 0, 0))
+            t_cum, a_cum, v_cum = stats.get(src, (0, 0, 0))
+            t, a, v = recent.get(src, stats.get(src, (0, 0, 0)))
             eff_ok = v * 2.0 + a
             mean = (eff_ok + 0.5) / (t + 20.0)
             bonus = 0.08 * math.sqrt(math.log(total_t + 2.0) / (t + 10.0))
-            bloater = (t >= 150 and v == 0 and a <= 1) or (t >= 500 and (v * 2.0 + a * 0.5) / t < 0.01)
+            bloater = ((t_cum >= 150 and v_cum == 0 and a_cum <= 1)
+                       or (t_cum >= 500 and (v_cum * 2.0 + a_cum * 0.5) / t_cum < 0.01))
             out[src] = {
-                "tested": t, "alive": a, "verified": v,
+                "tested": round(t, 2), "alive": round(a, 2), "verified": round(v, 2),
+                "tested_total": t_cum,
                 "score": round(0.01 if bloater else (mean + bonus), 4),
                 "bloater": bloater,
             }
@@ -461,6 +524,17 @@ class CollectorDB:
             r2 = c.execute("DELETE FROM tested WHERE ts < ?", (now - tested_days * 86400,)).rowcount
             r3 = c.execute("DELETE FROM links WHERE last_seen < ?", (now - links_days * 86400,)).rowcount
             c.execute("PRAGMA optimize;")
+        if (r1 + r2 + r3) > 0:
+            # Удалённые строки не возвращают место файлу без VACUUM; temp_store=FILE,
+            # чтобы не раздувать RSS при обслуживании большого collector.db.
+            try:
+                c = self.conn()
+                c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                c.execute("PRAGMA temp_store=FILE")
+                c.execute("VACUUM")
+                c.execute("PRAGMA temp_store=MEMORY")
+            except Exception:
+                pass
         return {"history": r1, "tested": r2, "links": r3}
 
 
@@ -469,17 +543,42 @@ def _fam_proto(link: str) -> str:
     return "hy2" if p in ("hy2", "hysteria2", "hysteria") else p
 
 
-def compute_yota_budgets(runs_dir: str = None, total_budget: int = 360) -> dict:
+def compute_yota_budgets(runs_dir: str = None, total_budget: int = None, policy: dict = None) -> dict:
     """Адаптивные квоты для Yota (Pi) по конверсии последних прогонов `runs/*/run.json`.
 
     В отличие от захардкоженного `vless=250` (7.9% живых), защищает высококонверсионные
     `anytls` (83%), `tuic` (100%), `ss` (37%), `hy2` non-443 (32%) и ограничивает
     малоэффективный `vless+reality` бюджетно. Любой `PI_N_*` env имеет абсолютный приоритет.
+    Пороги/полы/потолки берутся из профиля `collector_policy` (balanced/explore/strict).
     """
     runs_dir = runs_dir or os.path.join(paths.CACHE, "runs")
-    defaults = {"anytls": 50, "tuic": 30, "ss": 95, "hy2": 50, "vless": 110, "trojan": 25}
+    pol = policy
+    if pol is None and cpolicy is not None:
+        try:
+            pol = cpolicy.active()
+        except Exception:
+            pol = None
+    bcfg = (cpolicy.get(pol, "budgets", {}) if cpolicy is not None and pol else {}) or {}
+    if total_budget is None:
+        total_budget = 360
+        try:
+            if cpolicy is not None:
+                total_budget = cpolicy.env_int("PI_BUDGET_TOTAL", "budgets.total", 360, policy=pol)
+            elif os.environ.get("PI_BUDGET_TOTAL"):
+                total_budget = int(os.environ["PI_BUDGET_TOTAL"])
+        except Exception:
+            total_budget = 360
+
+    defaults = dict(bcfg.get("defaults") or {"anytls": 50, "tuic": 30, "ss": 95, "hy2": 50, "vless": 110, "trojan": 25})
+    floors = dict(bcfg.get("floors") or {"anytls": 25, "tuic": 5, "ss": 10, "hy2": 10, "vless": 45, "trojan": 25})
+    caps = dict(bcfg.get("caps") or {"anytls": 100, "tuic": 40, "ss": 110, "hy2": 50, "vless": 180, "trojan": 100})
+    bonuses = dict(bcfg.get("bonuses") or {"anytls": 1.25, "trojan": 1.25})
+    history_runs = int(bcfg.get("history_runs", 12))
+    min_samples = int(bcfg.get("min_samples", 50))
+    dead_min_checks = int(bcfg.get("dead_min_checks", 15))
+
     checked, alive = {k: 0 for k in defaults}, {k: 0 for k in defaults}
-    files = sorted(glob.glob(os.path.join(runs_dir, "*", "run.json")))[-12:]
+    files = sorted(glob.glob(os.path.join(runs_dir, "*", "run.json")))[-max(1, history_runs):]
     for fp in files:
         try:
             data = json.load(open(fp, encoding="utf-8"))
@@ -495,17 +594,15 @@ def compute_yota_budgets(runs_dir: str = None, total_budget: int = 360) -> dict:
     # Байесовский расчёт отдачи с низкими полами для мёртвых протоколов и высокими потолками для лидеров
     total_chk = sum(checked.values())
     budgets = dict(defaults)
-    if total_chk >= 50:
-        floors = {"anytls": 25, "tuic": 5, "ss": 10, "hy2": 10, "vless": 45, "trojan": 25}
-        caps = {"anytls": 100, "tuic": 40, "ss": 110, "hy2": 50, "vless": 180, "trojan": 100}
+    if total_chk >= min_samples:
         weights = {}
         for f in defaults:
             c, a = checked[f], alive[f]
-            if c >= 15 and a == 0:
+            if c >= dead_min_checks and a == 0:
                 weights[f] = 0.0
                 continue
             rate = (a + 0.5) / (c + 6.0)
-            bonus = 1.25 if f in ("anytls", "trojan") else 1.0
+            bonus = float(bonuses.get(f, 1.0))
             weights[f] = rate * bonus
         wsum = sum(weights.values()) or 1.0
         for f in defaults:
@@ -571,6 +668,21 @@ def async_tcp_tls_prefilter(links, host_of_fn, sni_of_fn=None, check_tls: bool =
         return []
     passthrough = []
     items = []
+    # Резолвим домены пачкой через fast_dns и подключаемся уже к IP.
+    # Иначе asyncio.open_connection(host) на каждый домен дергает системный
+    # getaddrinfo в default executor (8 потоков на N100) и тысячи фейковых
+    # доменов растягивают предфильтр на минуты.
+    domains = set()
+    for l in links:
+        if l.startswith(QUIC_SCHEMES):
+            continue
+        hp = host_of_fn(l)
+        if hp and hp[0] and not fast_dns.re_is_ip(str(hp[0])) and ":" not in str(hp[0]):
+            domains.add(str(hp[0]))
+    ipmap = {}
+    if fast_dns is not None and domains:
+        ipmap = fast_dns.resolve_many(domains)
+    skipped_dns = 0
     for l in links:
         if l.startswith(QUIC_SCHEMES):
             passthrough.append(l)
@@ -588,7 +700,20 @@ def async_tcp_tls_prefilter(links, host_of_fn, sni_of_fn=None, check_tls: bool =
                 needs_tls = True
                 if sni_of_fn:
                     sni = sni_of_fn(l) or hp[0]
-        items.append((l, hp[0], int(hp[1]), needs_tls, sni))
+        connect_host = str(hp[0])
+        if fast_dns is not None and not fast_dns.re_is_ip(connect_host) and ":" not in connect_host:
+            ip = ipmap.get(connect_host)
+            if ip == "":
+                # подтверждённый NXDOMAIN — точно не жилец
+                skipped_dns += 1
+                continue
+            if isinstance(ip, str) and ip:
+                connect_host = ip
+            # None (таймаут/ошибка DNS) оставляем как hostname: пусть пробует
+            # системный resolver, чтобы не терять живые домены на медленном DNS.
+        items.append((l, connect_host, int(hp[1]), needs_tls, sni))
+    if skipped_dns:
+        print(f"предфильтр: NXDOMAIN пропущено до TCP: {skipped_dns}", flush=True)
 
     if not items:
         return passthrough

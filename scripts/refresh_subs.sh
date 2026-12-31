@@ -36,6 +36,8 @@ gh_ok=0
 curl -s -o /dev/null --max-time 6 https://api.github.com/rate_limit && gh_ok=1
 
 {
+  rc=0
+  PUB_FAIL=0
   echo "=== $(date -Is) start (net $net_ok/3, github $gh_ok) ==="
 
   # Свет погас посреди прошлого прогона? Тогда файл мог остаться обрезанным —
@@ -80,12 +82,16 @@ curl -s -o /dev/null --max-time 6 https://api.github.com/rate_limit && gh_ok=1
     fi
     if [ "$gh_ok" -eq 1 ]; then
       python3 "$B/make_best_sub.py" || echo "best sub failed (не критично)"
-      python3 "$B/publish_pub.py"        || echo "repo publish failed"
-      python3 "$B/publish_pub.py" --gist || echo "gist publish failed"
+      python3 "$B/publish_pub.py"        || { echo "repo publish failed"; PUB_FAIL=1; }
+      python3 "$B/publish_pub.py" --gist || { echo "gist publish failed"; PUB_FAIL=1; }
       timeout 180 python3 "$B/reliable_pool.py" --publish || echo "reliable_pool failed (не критично)"
       if [ "${SKIP_ROUTER_REFRESH:-0}" != "1" ] && [ -x "$B/router_refresh.py" ]; then
-        (timeout 300 python3 "$B/router_refresh.py" && [ -x "$B/router_push.sh" ] && timeout 60 "$B/router_push.sh") \
+        (timeout 300 python3 "$B/router_refresh.py") \
           >> "$VPN_OUT/router/refresh.log" 2>&1 || echo "router_refresh failed (не критично)"
+      fi
+      if [ -x "$B/awg_free_refresh.py" ]; then
+        (timeout 420 python3 "$B/awg_free_refresh.py" --group general) \
+          >> "$VPN_OUT/router/awg_free_refresh.log" 2>&1 || echo "awg_free_refresh failed (не критично)"
       fi
     else
       echo "GitHub недоступен — публикую только локально, на GitHub уйдёт на следующем прогоне"
@@ -97,4 +103,8 @@ curl -s -o /dev/null --max-time 6 https://api.github.com/rate_limit && gh_ok=1
 
   python3 "$B/gc_engine.py" || echo "gc failed"
   echo "=== $(date -Is) done (publish rc=$rc) ==="
+  if [ "$PUB_FAIL" -ne 0 ]; then
+    echo "!! публикация в GitHub/gist не удалась (PUB_FAIL=1)" >&2
+    exit 1
+  fi
 } >> "$LOG" 2>&1

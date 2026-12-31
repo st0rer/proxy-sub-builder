@@ -725,6 +725,7 @@ def parse_vmess(url):
         "sni": d.get("sni") or "", "hosthdr": d.get("host") or "",
         "path": d.get("path") or "", "alpn": d.get("alpn") or "",
         "fp": d.get("fp") or "chrome",
+        "insecure": str(d.get("allowInsecure") or d.get("insecure") or "").strip().lower() in ("1", "true"),
     }
 
 
@@ -755,7 +756,7 @@ def parse_trojan(url):
         "serviceName": g('serviceName', '') or '', "alpn": g('alpn', '') or '',
         "fp": g('fp', 'chrome') or 'chrome',
         "ed": g('ed', '') or '', "eh": g('eh', '') or '',
-        "insecure": (g('allowInsecure', '1') in ('1', 'true')),
+        "insecure": (g('allowInsecure', '0') in ('1', 'true')),
         "remark": remark.strip(),
     }
 
@@ -1090,7 +1091,10 @@ def link_to_proxy(link, name):
         if p['tls']:
             proxy["tls"] = True
             proxy["servername"] = p['sni'] or p['hosthdr'] or p['host']
-            proxy["skip-cert-verify"] = True
+            # Только как в ссылке: иначе тест проходит с self-signed, а Hiddify/клиент
+            # проверяет сертификат и нода у пользователя не поднимается.
+            if p.get('insecure'):
+                proxy["skip-cert-verify"] = True
         if p['alpn']:
             proxy["alpn"] = [a for a in re.split(r'[,\s]+', p['alpn']) if a]
         if p.get('fp'):
@@ -1118,7 +1122,9 @@ def link_to_proxy(link, name):
             return None
         proxy = {"name": name, "type": "trojan", "server": p['host'], "port": p['port'],
                  "password": p['password'], "sni": p['sni'] or p['hosthdr'] or p['host'],
-                 "skip-cert-verify": True, "udp": True}
+                 "udp": True}
+        if p.get('insecure'):
+            proxy["skip-cert-verify"] = True
         if p.get('fp'):
             proxy["client-fingerprint"] = p['fp']
         if p['alpn']:

@@ -24,6 +24,7 @@ class TestSbGen(unittest.TestCase):
         # добавляется в outbounds первой и тоже имеет type=vless, из-за чего
         # поиск «первого vless» находил её вместо проверяемой ноды.
         os.environ["SINGBOX_CF_NODE"] = os.path.join(self.tmpdir, "no_cf.json")
+        os.environ["SINGBOX_EXTRA_GCP"] = os.path.join(self.tmpdir, "no_extra.json")
 
     def tearDown(self):
         import shutil
@@ -92,7 +93,10 @@ class TestSbGen(unittest.TestCase):
         self.assertIsNotNone(gcp)
         self.assertEqual(gcp["type"], "selector")
         self.assertNotEqual(gcp["default"], "cf")
-        self.assertTrue(any(t.startswith("hyst") or t.startswith("vles") for t in gcp["outbounds"]))
+        # Сам gcp теперь делегирует в gcp-auto (строгий пул) + auto; имена нод — в gcp-auto.
+        gcp_auto = next((o for o in cfg["outbounds"] if o.get("tag") == "gcp-auto"), None)
+        self.assertIsNotNone(gcp_auto)
+        self.assertTrue(any(t.startswith("hyst") or t.startswith("vles") for t in gcp_auto["outbounds"]))
 
         # By default unified_delay is off for sing-box < 1.14 compatibility
         self.assertNotIn("unified_delay", cfg.get("experimental", {}))
@@ -140,10 +144,10 @@ class TestSbGen(unittest.TestCase):
         # QUIC режется универсально (без domain_suffix): это правило ловит весь UDP/443
         self.assertNotIn("domain_suffix", quic_rule)
 
-        # 3. Проверяем правило направления видеодоменов в outbound video
-        video_rule = next((r for r in cfg["route"]["rules"] if r.get("outbound") == "video"), None)
-        self.assertIsNotNone(video_rule)
-        self.assertIn("googlevideo.com", video_rule.get("domain_suffix", []))
+        # 3. Проверяем правило направления видеодомена в outbound media (video — алиас/селектор)
+        media_rule = next((r for r in cfg["route"]["rules"] if r.get("outbound") == "media"), None)
+        self.assertIsNotNone(media_rule)
+        self.assertIn("googlevideo.com", media_rule.get("domain_suffix", []))
 
         # 4. Проверяем валидность сгенерированного конфига через реальный sing-box check (если бинарник есть)
         import shutil, subprocess, paths

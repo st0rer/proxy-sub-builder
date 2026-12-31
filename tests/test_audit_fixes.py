@@ -294,9 +294,10 @@ class TestAuditFixes(unittest.TestCase):
              patch.dict(os.environ, {"ALLOW_RU": "0"}, clear=False):
             rc = psb.run_native_probe(cfg_p, nodes, out_p, 300)
         self.assertEqual(rc, 0)
-        # Пасс 2 вызван только для N1 (RU N2 отфильтрован, BUDGET_MB=1.5 -> 1 узел 1.2 МБ с приоритетом gemini=ok)
+        # Пасс 2 (добор хвоста 128 КБ) идёт по N1 (gemini=ok) первым, затем N0
         self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[1][0], ["N1"])
+        self.assertEqual(calls[1][0][0], "N1")
+        self.assertIn("N0", calls[1][0])
         saved = json.load(open(out_p))
         self.assertEqual({r["name"] for r in saved}, {"N0", "N1"})
         by_name = {r["name"]: r for r in saved}
@@ -525,7 +526,8 @@ class TestAuditFixes(unittest.TestCase):
         }, open(geo_f, "w"))
         with patch.dict(os.environ, {"SINGBOX_SOURCE": src_f, "SINGBOX_CONFIG": out_f,
                                      "SINGBOX_OWN_NODES": os.path.join(self.tmp, "none.json"),
-                                     "SINGBOX_CF_NODE": os.path.join(self.tmp, "none2.json")}, clear=False):
+                                     "SINGBOX_CF_NODE": os.path.join(self.tmp, "none2.json"),
+                                     "SINGBOX_EXTRA_GCP": os.path.join(self.tmp, "none3.json")}, clear=False):
             with patch.object(sys, "argv", ["sbgen.py", "--geo", geo_f, "--strict"]):
                 sbgen.main()
         cfg = json.load(open(out_f))
@@ -563,8 +565,9 @@ class TestAuditFixes(unittest.TestCase):
         with patch.object(psb, "_invoke_sb_probe", side_effect=fake_invoke),              patch.object(psb, "BUDGET_MB", 1.5),              patch.object(psb, "SPEED_TOP", 1),              patch.dict(os.environ, {"ALLOW_RU": "0"}, clear=False):
             rc = psb.run_native_probe(cfg_p, nodes, out_p, 300)
         self.assertEqual(rc, 0)
-        # N2 (tls_mitm) dropped; SPEED_TOP=1 picks N1 (tg_ok & rt_ok) ahead of faster-delay N0
-        self.assertEqual(calls[1][0], ["N1"])
+        # N2 (tls_mitm) dropped; SPEED_TOP=1 picks N1 (tg_ok & rt_ok) ahead of faster-delay N0;
+        # затем tail-замер добирает N0, но N1 остаётся первым
+        self.assertEqual(calls[1][0][0], "N1")
         saved = {r["name"]: r for r in json.load(open(out_p))}
         self.assertEqual(saved["N2"]["delay"], 0)
         self.assertEqual(saved["N2"]["stage"], "tls_mitm")
