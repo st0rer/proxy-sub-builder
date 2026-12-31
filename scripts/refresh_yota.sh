@@ -88,7 +88,7 @@ build_xray() {
   if [ "${YOTA_LIGHT:-0}" = "1" ]; then
     _def_backlog=260; _def_total=220; _def_mb=25; _def_par=20
   else
-    _def_backlog=600; _def_total=360; _def_mb=55; _def_par=40
+    _def_backlog=600; _def_total=600; _def_mb=55; _def_par=40
   fi
   PI_BACKLOG=${PI_BACKLOG:-$_def_backlog} \
   PI_BUDGET_TOTAL=${PI_BUDGET_TOTAL:-$_def_total} \
