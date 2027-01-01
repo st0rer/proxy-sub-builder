@@ -70,7 +70,7 @@ build_xray() {
     SUB_V2RAY=yota.txt \
     SUB_REQUIRE_GEMINI=1 \
     GATE_ENGINE=none \
-    SINGBOX_TLS_FRAGMENT=1 \
+    SINGBOX_TLS_FRAGMENT=${SINGBOX_TLS_FRAGMENT:-0} \
     python3 "$B/publish_sub.py" || { echo "fallback: публикация не собралась"; exit 1; }
     if [ "${YOTA_LIGHT:-0}" != "1" ]; then build_xray; fi
     python3 "$B/make_best_sub.py" || echo "best sub failed (не критично)"
@@ -130,7 +130,7 @@ build_xray() {
   SUB_REQUIRE_GOOGLE=${SUB_REQUIRE_GOOGLE:-1} \
   SUB_YT_MAX_MS=${SUB_YT_MAX_MS:-5000} \
   GATE_ENGINE=none \
-  SINGBOX_TLS_FRAGMENT=1 \
+  SINGBOX_TLS_FRAGMENT=${SINGBOX_TLS_FRAGMENT:-0} \
   python3 "$B/publish_sub.py" || echo "публикация yota не удалась"
   if [ "${YOTA_LIGHT:-0}" = "1" ]; then
     echo "--- yota-light: xhttp/sing-box пересборка пропущена (полный прогон через 4 ч)"

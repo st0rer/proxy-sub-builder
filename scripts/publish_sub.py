@@ -993,7 +993,7 @@ def main():
             pr = sa.sanitize_proxy(pr) if pr else None
             if not pr:
                 continue
-            ob = sbv.to_singbox(pr, name, enable_fragment=is_mobile_src, is_mobile=is_mobile_src)
+            ob = sbv.to_singbox(pr, name, enable_fragment=(is_mobile_src and os.environ.get("SINGBOX_TLS_FRAGMENT", "0") == "1"), is_mobile=is_mobile_src)
             if not ob:
                 continue
             flow = str(ob.get("flow") or "")
