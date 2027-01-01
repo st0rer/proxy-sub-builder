@@ -804,8 +804,10 @@ def pick_candidates():
     picked_set = set(picked)
     # Снимки good/ не считаем за достаточное «свежее verified»: иначе старые мёртвые
     # ноды раздувают счётчик и отключают бэклог/raw-пул (PI_VERIFIED_ENOUGH).
+    # 500, а не 120: 120 рабочих нод N100 — это ещё не доказательство, что
+    # на Yota хватает пула; иначе полный прогон остаётся без свежего бэклога.
     verified_picked = sum(1 for _l in picked if _l not in _snapshot_links)
-    verif_enough = cpolicy.env_int("PI_VERIFIED_ENOUGH", "backlog.verified_enough", 120, policy=pol)
+    verif_enough = cpolicy.env_int("PI_VERIFIED_ENOUGH", "backlog.verified_enough", 500, policy=pol)
     raw_cap = cpolicy.env_int("PI_RAW_CAP", "backlog.raw_cap", 30, policy=pol)
     total_cap = cpolicy.env_int("PI_BUDGET_TOTAL", "budgets.total", 360, policy=pol)
     try:

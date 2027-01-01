@@ -37,7 +37,7 @@ _BASE = {
         "caps_ratio": {"vless": 0.60, "vmess": 0.40, "hy2": 0.15, "anytls": 0.15, "ss": 0.20},
         "caps_fixed": {"trojan": 20},
         "family_weights": {"vless": 1.0, "vmess": 1.0, "hy2": 1.0, "anytls": 1.0, "ss": 1.0, "trojan": 1.0},
-        "verified_enough": 120,
+        "verified_enough": 500,
         "raw_cap": 30,
         "raw_pool_with_backlog": True,
         "skip_home_lists": True,
