@@ -754,12 +754,44 @@ def pick_candidates():
     for _fam in ("anytls", "tuic", "ss", "trojan", "vmess"):
         groups[_fam].sort(key=lambda item: (0 if item[0] in proven else 1, -item[2], item[1]))
 
+    # Закрепляем все ноды текущей мобильной подписки: они ВСЕГДА проверяются
+    # первыми в следующем прогоне, до новых кандидатов и бюджета/квот. Живые
+    # остаются, мёртвые выпадают по результату свежей проверки, а не по давности.
+    pinned = []
+    _pin_seen = set()
+    _pin_path = os.path.join(os.path.dirname(OUT), "sub-yota", "nodes-yota.txt")
+    if os.path.exists(_pin_path):
+        try:
+            with open(_pin_path, encoding="utf-8") as _pf:
+                for _pl in _pf:
+                    _pl = _pl.strip()
+                    if not _pl or _pl.startswith("#") or "://" not in _pl:
+                        continue
+                    _pl = _pl.split("#", 1)[0]
+                    if _pl in _pin_seen:
+                        continue
+                    if _pl.split("://", 1)[0] not in ("vless", "vmess", "hy2", "hysteria2", "hysteria", "trojan", "ss", "ssr", "tuic", "anytls", "juicity"):
+                        continue
+                    _pin_seen.add(_pl)
+                    pinned.append(_pl)
+        except Exception:
+            pinned = []
+    pinned_set = set(pinned)
     picked, per_addr = [], {}
+    for _pl in pinned:
+        _a = sa._host_of(_pl)
+        if _a:
+            per_addr[_a] = per_addr.get(_a, 0) + 1
+        picked.append(_pl)
+    if pinned:
+        print(f"  закреплены первыми ноды текущей sub-yota: {len(pinned)}", flush=True)
     # Первыми берём протоколы с максимальной конверсией на Yota: anytls, tuic, ss, non-443 hy2, затем vless и trojan
     for f, budget in (("anytls", b_any), ("tuic", b_tuic), ("ss", b_ss),
                       ("hy2", b_hy2), ("vmess", b_vmess), ("vless", b_vless), ("trojan", b_tr)):
         taken = 0
         for link, delay, _sp in groups[f]:
+            if link in pinned_set:
+                continue
             a = sa._host_of(link)
             if not a:
                 continue
@@ -1109,7 +1141,10 @@ def pick_candidates():
 
     if FAST_TCP_PRECHECK:
         before_dns = len(picked)
-        picked = sa.batch_dns_alive(picked)
+        _pin_now = [l for l in picked if l in pinned_set]
+        _rest_now = [l for l in picked if l not in pinned_set]
+        _rest_dns = sa.batch_dns_alive(_rest_now)
+        picked = _pin_now + _rest_dns
         if len(picked) < before_dns:
             print(f"  DNS NXDOMAIN предфильтр: {before_dns} -> {len(picked)} кандидатов")
 
@@ -1419,7 +1454,9 @@ def pick_candidates():
     picked = dedup_picked
 
     before = len(picked)
-    picked = diverse_by_net(picked)
+    _pin_now = [l for l in picked if l in pinned_set]
+    _rest_now = [l for l in picked if l not in pinned_set]
+    picked = _pin_now + diverse_by_net(_rest_now)
     if len(picked) < before:
         print(f"  разнообразие по /24: {before} -> {len(picked)} кандидатов")
     # PI_BUDGET_TOTAL — жёсткий верхний лимит кандидатов (важно для YOTA_LIGHT:
@@ -1430,7 +1467,9 @@ def pick_candidates():
         total_cap = 360
     if total_cap > 0 and len(picked) > total_cap:
         print(f"  лимит кандидатов PI_BUDGET_TOTAL: {len(picked)} -> {total_cap}")
-        picked = picked[:total_cap]
+        _pin_now = [l for l in picked if l in pinned_set]
+        _rest_now = [l for l in picked if l not in pinned_set]
+        picked = _pin_now + _rest_now[:max(0, total_cap - len(_pin_now))]
     return picked
 
 
